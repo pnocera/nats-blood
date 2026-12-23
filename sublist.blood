@@ -1,0 +1,329 @@
+/// Subscriptions by subject: a trie of tokens held in flat tables and named by index, so nothing
+/// points back at a client. `Sublist.find` answers from a cache. A change under a literal subject drops
+/// that subject's answer; a change under a wildcard empties the cache.
+///
+/// Every literal edge lives in one map keyed by parent index and token. Its hash is keyed because
+/// clients choose the tokens.
+namespace nats
+
+/// Index 0 is the root, which is nobody's child, so 0 also means "no node".
+priv const NONE: u32 = 0
+priv const CACHE_MAX: u64 = 4096
+/// Receivers held by all cached answers together: 16 MiB of ids.
+priv const CACHE_IDS_MAX: u64 = 4_194_304
+
+@derive(Copy, Eq)
+priv enum Edge {
+    Literal
+    Star
+    Tail
+}
+
+/// Members of one queue group.
+pub struct Group {
+    pub name: Vec<u8>
+    pub subs: Vec<u32>
+}
+
+priv struct Node {
+    parent: u32
+    edge: Edge
+    /// Key in `Sublist.edges` when `edge` is `Literal`: four bytes of parent, then the token.
+    key: Vec<u8>
+    star: u32 = NONE
+    tail: u32 = NONE
+    literals: u32 = 0
+    plain: Vec<u32>
+    groups: Vec<Group>
+}
+
+/// Who receives a subject: every `plain` subscription, and one member of each group.
+pub struct Match {
+    pub plain: Vec<u32>
+    pub groups: Vec<Group>
+}
+
+/// Where a subscription sits: position `pos` in the list of node `node`.
+@derive(Copy, Eq)
+pub struct Place {
+    pub node: u32
+    pub pos: u32
+}
+
+pub struct Sublist {
+    priv nodes: Vec<Node>
+    priv free: Vec<u32>
+    priv edges: std.SecureMap<Vec<u8>, u32>
+    priv scratch: std.bytes.Bytes
+    /// Subjects with an answer. Entry `i` of the map goes with `results[i]`: both fill the gap of
+    /// a removed entry with the last one.
+    priv cached: std.SecureMap<Vec<u8>, ()>
+    pub results: Vec<Match>
+    /// Receivers added to `results` since it was last emptied.
+    priv cached_ids: u64 = 0
+    pub count: u64 = 0
+}
+
+priv fn new_node(parent: u32, edge: Edge, move key: Vec<u8>) -> Node {
+    Node { parent, edge, key, plain: [], groups: [] }
+}
+
+pub fn Sublist.new(key: std.crypto.SipKey) -> Sublist {
+    Sublist {
+        nodes: [new_node(NONE, .Tail, [])]
+        free: []
+        edges: std.SecureMap.with_key(key)
+        scratch: std.bytes.Bytes.new()
+        cached: std.SecureMap.with_key(key)
+        results: []
+    }
+}
+
+priv fn edge_key(mut out: std.bytes.Bytes, parent: u32, token: [u8]) {
+    out.clear()
+    out.push_u32_le(parent)
+    out.push_bytes(token)
+}
+
+/// Writes the subject that leads to node `id`, or answers false if a wildcard is on the way.
+priv fn literal_subject(nodes: Vec<Node>, id: u32, mut out: std.bytes.Bytes) -> bool {
+    let i = id.to_u64()
+    if nodes[i].edge != .Literal { return false }
+    if nodes[i].parent != NONE {
+        if !literal_subject(nodes, nodes[i].parent, mut out) { return false }
+        out.push_byte('.')
+    }
+    out.push_bytes(nodes[i].key.view_of()[4..nodes[i].key.len()])
+    true
+}
+
+/// Drops the cached answers that a change at `node` makes wrong. A published `*` or `>` is a plain
+/// token that no literal subscription holds, so a literal subject only answers for itself.
+priv fn Sublist.forget(mut s: Sublist, node: u32) {
+    if s.results.is_empty() { return }
+    s.scratch.clear()
+    if !literal_subject(s.nodes, node, mut s.scratch) {
+        s.forget_all()
+    } else if s.cached.index_of_slice_opt(s.scratch.view_of()) is .Some(i) {
+        let _ = s.cached.remove(s.scratch.view_of().to_vec())
+        drop_at(mut s.results, i)
+    }
+}
+
+priv fn Sublist.forget_all(mut s: Sublist) {
+    s.cached.clear()
+    s.results.clear()
+    s.cached_ids = 0
+}
+
+/// Removes item `i`, which must exist; the last item takes its place.
+priv fn drop_at<T>(mut items: Vec<T>, i: u64) {
+    let last = items.len() - 1
+    items.swap(i, last)
+    items.truncate(last)
+}
+
+/// The child of `parent` along `token`, made if missing.
+priv fn Sublist.descend(mut s: Sublist, parent: u32, token: [u8]) -> u32 {
+    let p = parent.to_u64()
+    let edge: Edge = if token.len() == 1 && token[0] == '*' {
+        .Star
+    } else if token.len() == 1 && token[0] == '>' {
+        .Tail
+    } else {
+        .Literal
+    }
+    let key: Vec<u8> = []
+    let found = match edge {
+        .Star => s.nodes[p].star
+        .Tail => s.nodes[p].tail
+        .Literal => {
+            edge_key(mut s.scratch, parent, token)
+            if s.edges.index_of_slice_opt(s.scratch.view_of()) is .Some(i) {
+                s.edges.values_view()[i]
+            } else {
+                key = s.scratch.view_of().to_vec()
+                NONE
+            }
+        }
+    }
+    if found != NONE { return found }
+
+    let node = new_node(parent, edge, key.clone())
+    let id = match (try s.free.pop()) {
+        .Ok(slot) => {
+            s.nodes[slot.to_u64()] = move node
+            slot
+        }
+        .Err(_) => {
+            s.nodes.push(move node)
+            (s.nodes.len() - 1).to_u32()
+        }
+    }
+    match edge {
+        .Star => { s.nodes[p].star = id }
+        .Tail => { s.nodes[p].tail = id }
+        .Literal => {
+            s.nodes[p].literals += 1
+            s.edges.insert(move key, id)
+        }
+    }
+    id
+}
+
+/// Adds `sub` under `subject`, in queue group `queue` unless that is empty. `None` refuses an
+/// invalid subject.
+pub fn Sublist.insert(mut s: Sublist, subject: [u8], queue: [u8], sub: u32) -> Option<Place> {
+    if !valid_filter(subject) { return .None }
+    let node = NONE
+    let start: u64 = 0
+    while start <= subject.len() {
+        let end = std.bytes.find_byte(subject, start, subject.len(), '.')
+        node = s.descend(node, subject[start..end])
+        start = end + 1
+    }
+    let n = node.to_u64()
+    let pos = if queue.len() == 0 {
+        s.nodes[n].plain.push(sub)
+        s.nodes[n].plain.len() - 1
+    } else {
+        let g = group_index(s.nodes[n].groups, queue)
+        if g == s.nodes[n].groups.len() {
+            s.nodes[n].groups.push(Group { name: queue.to_vec(), subs: [] })
+        }
+        s.nodes[n].groups[g].subs.push(sub)
+        s.nodes[n].groups[g].subs.len() - 1
+    }
+    s.count += 1
+    s.forget(node)
+    .Some(Place { node, pos: pos.to_u32() })
+}
+
+/// The group called `name`, or `groups.len()`.
+priv fn group_index(groups: Vec<Group>, name: [u8]) -> u64 {
+    for i in 0..groups.len() {
+        if std.slice.eq(groups[i].name.view_of(), name) { return i }
+    }
+    groups.len()
+}
+
+/// Removes the subscription at `place`. The last member of the list takes its position; the
+/// answer names that member so its owner can update its `Place`. A wrong place traps.
+pub fn Sublist.remove(mut s: Sublist, place: Place, queue: [u8]) -> Option<u32> {
+    let n = place.node.to_u64()
+    let pos = place.pos.to_u64()
+    let moved: Option<u32> = .None
+    if queue.len() == 0 {
+        drop_at(mut s.nodes[n].plain, pos)
+        moved = s.nodes[n].plain.get_cloned(pos)
+    } else {
+        let g = group_index(s.nodes[n].groups, queue)
+        drop_at(mut s.nodes[n].groups[g].subs, pos)
+        moved = s.nodes[n].groups[g].subs.get_cloned(pos)
+        if s.nodes[n].groups[g].subs.is_empty() { drop_at(mut s.nodes[n].groups, g) }
+    }
+    s.count -= 1
+    s.forget(place.node)
+    s.prune(place.node)
+    moved
+}
+
+/// Frees `from` and each ancestor left with no subscription and no child.
+priv fn Sublist.prune(mut s: Sublist, from: u32) {
+    let id = from
+    while id != NONE {
+        let i = id.to_u64()
+        let used = s.nodes[i].plain.len() > 0 || s.nodes[i].groups.len() > 0
+            || s.nodes[i].literals > 0 || s.nodes[i].star != NONE || s.nodes[i].tail != NONE
+        if used { return }
+        let parent = s.nodes[i].parent
+        let p = parent.to_u64()
+        match s.nodes[i].edge {
+            .Star => { s.nodes[p].star = NONE }
+            .Tail => { s.nodes[p].tail = NONE }
+            .Literal => {
+                let key = std.mem.take(mut s.nodes[i].key)
+                let _ = s.edges.remove(key)
+                s.nodes[p].literals -= 1
+            }
+        }
+        s.free.push(id)
+        id = parent
+    }
+}
+
+/// Nodes in use besides the root.
+pub fn Sublist.node_count(s: Sublist) -> u64 { s.nodes.len() - 1 - s.free.len() }
+
+/// A bulk copy costs more than it saves on the usual short list.
+priv fn append(mut out: Vec<u32>, subs: Vec<u32>) {
+    if subs.len() < 16 {
+        for sub in subs { out.push(sub) }
+    } else {
+        out.append_copy(subs)
+    }
+}
+
+priv fn collect(node: Node, mut out: Match) {
+    append(mut out.plain, node.plain)
+    for group in node.groups {
+        let g = group_index(out.groups, group.name.view_of())
+        if g == out.groups.len() {
+            out.groups.push(Group { name: group.name.clone(), subs: group.subs.clone() })
+        } else {
+            append(mut out.groups[g].subs, group.subs)
+        }
+    }
+}
+
+/// Collects what matches `subject[start..]` below `node`. `start > subject.len()` means every
+/// token has been used.
+priv fn walk(
+    nodes: Vec<Node>,
+    edges: std.SecureMap<Vec<u8>, u32>,
+    mut scratch: std.bytes.Bytes,
+    node: u32,
+    subject: [u8],
+    start: u64,
+    mut out: Match,
+) {
+    let id = node
+    let at = start
+    while at <= subject.len() {
+        let i = id.to_u64()
+        let end = std.bytes.find_byte(subject, at, subject.len(), '.')
+        if nodes[i].tail != NONE { collect(nodes[nodes[i].tail.to_u64()], mut out) }
+        if nodes[i].star != NONE { walk(nodes, edges, mut scratch, nodes[i].star, subject, end + 1, mut out) }
+        if nodes[i].literals == 0 { return }
+        edge_key(mut scratch, id, subject[at..end])
+        let .Some(e) = edges.index_of_slice_opt(scratch.view_of()) else { return }
+        id = edges.values_view()[e]
+        at = end + 1
+    }
+    collect(nodes[id.to_u64()], mut out)
+}
+
+priv fn has_empty_token(subject: [u8]) -> bool {
+    let start: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(subject, start, subject.len(), '.')
+        if end == start { return true }
+        if end == subject.len() { return false }
+        start = end + 1
+    }
+}
+
+/// The index in `s.results` of who receives a message on `subject`. It stays valid until the next
+/// `insert`, `remove` or `find`.
+pub fn Sublist.find(mut s: Sublist, subject: [u8]) -> u64 {
+    if s.cached.index_of_slice_opt(subject) is .Some(i) { return i }
+    if s.results.len() >= CACHE_MAX || s.cached_ids >= CACHE_IDS_MAX { s.forget_all() }
+    let out = Match { plain: [], groups: [] }
+    if !has_empty_token(subject) {
+        walk(s.nodes, s.edges, mut s.scratch, NONE, subject, 0, mut out)
+    }
+    s.cached_ids += out.plain.len()
+    for group in out.groups { s.cached_ids += group.subs.len() }
+    s.results.push(move out)
+    s.cached.put(subject.to_vec(), ())
+}

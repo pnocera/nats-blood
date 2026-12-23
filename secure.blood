@@ -1,0 +1,314 @@
+/// TLS: the server's certificate, and the state of one encrypted connection. A connection takes
+/// what the socket received and gives clear text, and the reverse; it never touches the socket.
+namespace nats
+
+/// The most received bytes a handshake may use. The longest record fits.
+priv const HANDSHAKE_INPUT_MAX: u64 = 20_480
+/// Clear text encrypted at a time, once the socket has taken what came before.
+priv const SEAL_MAX: u64 = 131_072
+priv const PEM_MAX: u64 = 1_048_576
+
+pub linear struct Secure {
+    /// The handshake while it lasts, then the session: one of them at most, and none at the end.
+    priv hs: Vec<tls.ServerHandshake>
+    priv session: Vec<tls.Session>
+    /// Received and not handled yet.
+    pub raw: std.bytes.Bytes
+    /// Encrypted, to be sent from `out_off` on.
+    pub out: std.bytes.Bytes
+    pub out_off: u64 = 0
+    /// How much of the clear output `out` stands for. It counts as unsent until `out` is gone.
+    pub sealed: u64 = 0
+    priv used: u64 = 0
+}
+
+pub enum Shake {
+    /// More input is needed.
+    Waiting
+    /// The connection is encrypted; its cipher suite.
+    Done(str)
+    /// The reason. `probe`: the peer did not even try TLS.
+    Refused { why: str, probe: bool }
+}
+
+pub enum Inflow {
+    More
+    /// The peer said that it is done.
+    Closed
+    Broken(str)
+}
+
+pub fn Secure.new() -> Secure {
+    Secure {
+        hs: Vec.new_linear<tls.ServerHandshake>()
+        session: Vec.new_linear<tls.Session>()
+        raw: std.bytes.Bytes.new()
+        out: std.bytes.Bytes.new()
+    }
+}
+
+/// Whether a connection that begins with `first` wants TLS.
+pub fn is_handshake(first: u8) -> bool { first == 0x16 }
+
+/// Begins the handshake. `seed` is 32 fresh random bytes.
+pub fn Secure.start(mut c: Secure, server: tls.TlsServer, seed: [u8; 32]) { c.hs.push_linear(server.handshake(seed)) }
+
+pub fn Secure.is_started(c: Secure) -> bool { !c.hs.is_empty_linear() }
+
+/// Goes on with the handshake as far as `raw` allows. After `Done`, `raw` may hold a first
+/// encrypted record.
+pub fn Secure.shake(mut c: Secure) -> Shake {
+    if c.used == 0 && c.raw.len() > 0 && !is_handshake(c.raw.byte(0)) {
+        return .Refused { why: "the first byte is not that of a TLS handshake", probe: true }
+    }
+    let hs = c.hs.pop_linear() catch { _ => return .Refused { why: "no handshake to go on with", probe: false } }
+    let before = c.raw.len()
+    match move (try hs.step(mut c.raw, mut c.out)) {
+        .Ok(progress) => match move progress {
+            tls.ServerProgress.Established { session, peer } => {
+                c.session.push_linear(move session)
+                .Done(suite_name(peer.suite))
+            }
+            tls.ServerProgress.NeedMore { hs: next } => {
+                c.used += before - c.raw.len()
+                if c.used + c.raw.len() >= HANDSHAKE_INPUT_MAX {
+                    let _ = next.abort()
+                    return .Refused { why: "the client's messages are too long", probe: false }
+                }
+                c.hs.push_linear(move next)
+                .Waiting
+            }
+        }
+        .Err(e) => .Refused { why: tls_problem(e), probe: false }
+    }
+}
+
+/// Decrypts every whole record of `raw` to the end of `clear`. Answers of the protocol itself go
+/// to `out`.
+pub fn Secure.open(mut c: Secure, mut clear: std.bytes.Bytes) -> Inflow {
+    let result: Inflow = .More
+    let at: u64 = 0
+    // `Session.open` moves the rest of its input at each record, so it gets one at a time.
+    let one = std.bytes.Bytes.new()
+    if c.session.is_empty_linear() { return .Broken("the connection is not encrypted") }
+    clear.reserve(c.raw.len())
+    while result is .More {
+        let end = c.raw.len()
+        match (try tls.record_frame(c.raw.view_of()[at..end])) {
+            .Ok(tls.Frame.Partial) => { break }
+            .Ok(tls.Frame.Whole { len, .. }) => { end = at + tls.RECORD_HEADER_LEN + len }
+            // For the session to refuse.
+            .Err(_) => {}
+        }
+        one.clear()
+        one.push_bytes(c.raw.view_of()[at..end])
+        at = end
+        match (try c.session[0].open(mut one, mut clear, mut c.out)) {
+            .Ok(tls.Opened.Data) | .Ok(tls.Opened.Handled) => {}
+            .Ok(tls.Opened.PeerClosed) => { result = .Closed }
+            .Ok(tls.Opened.NeedMore) => { result = .Broken("bad record") }
+            .Err(e) => { result = .Broken(tls_problem(e)) }
+        }
+    }
+    c.raw.consume(at)
+    result
+}
+
+/// Encrypts the start of `clear`, which `out` stands for until it is sent.
+pub fn Secure.seal(mut c: Secure, clear: [u8]) -> bool {
+    if c.session.is_empty_linear() { return false }
+    let n = std.num.min(clear.len, SEAL_MAX)
+    c.out.reserve(tls.sealed_len(n))
+    c.sealed += n
+    c.session[0].seal(clear[0..n], mut c.out) is .Ok(_)
+}
+
+pub fn Secure.waits(c: Secure) -> bool { c.out_off < c.out.len() }
+
+/// Records that the socket took `n` bytes of `out`. Gives how much of the clear output that is.
+pub fn Secure.took(mut c: Secure, n: u64) -> u64 {
+    c.out_off += n
+    let done = if c.waits() { std.num.min(n, if c.sealed > 0 { c.sealed - 1 } else { 0 }) } else { c.sealed }
+    c.sealed -= done
+    if !c.waits() {
+        c.out.clear()
+        c.out_off = 0
+    }
+    done
+}
+
+/// Tells the peer that nothing follows, and forgets the keys.
+pub fn Secure.finish(mut c: Secure) {
+    if (try c.session.pop_linear()) is .Ok(session) { session.close_notify(mut c.out) }
+}
+
+/// Forgets the keys and what waits.
+pub fn Secure.reset(mut c: Secure) {
+    if (try c.hs.pop_linear()) is .Ok(hs) { let _ = hs.abort() }
+    if (try c.session.pop_linear()) is .Ok(session) { session.abort() }
+    c.raw = std.bytes.Bytes.new()
+    c.out = std.bytes.Bytes.new()
+    c.out_off = 0
+    c.sealed = 0
+    c.used = 0
+}
+
+pub fn Secure.wipe(move c: Secure) {
+    let Secure { hs, session, .. } = move c
+    Vec.drain_with<tls.ServerHandshake>(move hs) { move h => let _ = h.abort() }
+    Vec.drain_with<tls.Session>(move session) { move s => s.abort() }
+}
+
+priv fn suite_name(suite: tls.CipherSuite) -> str {
+    match suite {
+        .Aes128GcmSha256 => "TLS_AES_128_GCM_SHA256"
+        .Aes256GcmSha384 => "TLS_AES_256_GCM_SHA384"
+        .ChaCha20Poly1305Sha256 => "TLS_CHACHA20_POLY1305_SHA256"
+    }
+}
+
+/// For the log, in the words of the peer's administrator rather than those of the RFC.
+priv fn tls_problem(e: tls.Error) -> str {
+    match e {
+        .Alert { code, .. } => "the client refused: ${alert_name(code)}"
+        .Protocol { rule, .. } => match rule {
+            .VersionDowngrade => "the client does not offer TLS 1.3"
+            .NoCommonSuite => "no cipher suite in common"
+            .NoCommonGroup => "no key exchange group in common"
+            .NoCommonSignature => "the client does not accept signatures of the certificate's key type"
+            .BadRecordMac => "a record fails its integrity check"
+            other => "protocol error (${"$other".replace("Rule.", "")})"
+        }
+        other => "$other"
+    }
+}
+
+priv fn alert_name(code: u8) -> str {
+    match code {
+        0 => "closed"
+        40 => "handshake failure"
+        42 => "bad certificate"
+        43 => "unsupported certificate"
+        44 => "certificate revoked"
+        45 => "certificate expired"
+        46 => "certificate unknown"
+        48 => "unknown certificate authority"
+        51 => "decrypt error"
+        70 => "protocol version not supported"
+        80 => "internal error"
+        90 => "canceled"
+        112 => "unrecognized name"
+        116 => "certificate required"
+        _ => "alert $code"
+    }
+}
+
+/// The certificate and its key, ready to serve.
+pub linear struct Identity {
+    pub server: tls.TlsServer
+    pub not_after: std.time.Timestamp
+}
+
+pub fn Identity.close(move id: Identity) {
+    let Identity { server, .. } = move id
+    server.close()
+}
+
+/// Reads and checks the files of `t`. A refusal says what to change and never shows the key.
+pub fn load_identity(t: Tls, mut warnings: Vec<str>) -> Result<Identity, str> needs { std.sys.Fs, std.sys.Clock } {
+    if t.cert_file.len() == 0 { return .Err("TLS needs a certificate: set cert_file, or --tlscert") }
+    if t.key_file.len() == 0 { return .Err("TLS needs the certificate's private key: set key_file, or --tlskey") }
+    let chain = match move read_pem("certificate", t.cert_file) {
+        .Ok(b) => b
+        .Err(why) => return .Err(why)
+    }
+    let key = match move read_pem("private key", t.key_file) {
+        .Ok(b) => b
+        .Err(why) => return .Err(why)
+    }
+    defer key.zeroize()
+    make_identity(t, chain.view_of(), key.view_of(), std.sys.Clock.wall(), mut warnings)
+}
+
+priv fn read_pem(what: str, path: str) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
+    match move (try std.sys.Fs.read_regular_bounded(path, PEM_MAX)) {
+        .Ok(b) => .Ok(b)
+        .Err(e) => .Err("cannot read the TLS $what file $path: ${e.kind.message()}")
+    }
+}
+
+priv fn make_identity(t: Tls, chain_pem: [u8], key_pem: [u8], now: std.time.Timestamp, mut warnings: Vec<str>) -> Result<Identity, str> {
+    try {
+        tls.cfg_validate_chain(tls.cfg_chain_pem(chain_pem)?)?
+    } catch {
+        e => return .Err("TLS certificate file ${t.cert_file}: ${chain_problem(e)}")
+    }
+    let id = tls.ServerIdentity.from_pem(chain_pem, key_pem, []) catch {
+        e => return .Err("TLS private key file ${t.key_file}: ${key_problem(e, key_pem, t.cert_file)}")
+    }
+    let is_rsa = id.key.kind() == .Rsa
+    let leaf = try { tls.Cert.parse(id.chain[0].view_of())? } catch {
+        e => {
+            id.wipe()
+            return .Err("TLS certificate file ${t.cert_file}: ${cert_fault(e.fault)}")
+        }
+    }
+    // Years past 2262 do not fit.
+    let last = std.num.clamp(leaf.not_after, 0, 9_223_372_036)
+    let not_after = std.time.Timestamp { ns: last * 1_000_000_000 }
+    let seconds = now.ns / 1_000_000_000
+    if seconds > leaf.not_after {
+        warnings.push("the TLS certificate in ${t.cert_file} expired on ${std.time.format_rfc3339(not_after)}: clients will refuse it")
+    } else if seconds < leaf.not_before {
+        warnings.push("the TLS certificate in ${t.cert_file} is not valid yet: clients will refuse it")
+    }
+    if is_rsa {
+        warnings.push("the TLS key in ${t.key_file} is RSA: each handshake stops the server for about 3 ms; prefer a P-256 or Ed25519 key")
+    }
+    let ids: Vec<tls.ServerIdentity> = [move id]
+    let server = tls.TlsServer.from_config(tls.ServerConfig { identities: move ids, fallback: .Some(0) }) catch {
+        e => return .Err("TLS certificate file ${t.cert_file}: $e")
+    }
+    .Ok(Identity { server, not_after })
+}
+
+priv fn chain_problem(e: tls.ServerConfigError) -> str {
+    match e {
+        .EmptyChain => "no certificate in it"
+        .BadPem => "not PEM certificates (BEGIN CERTIFICATE blocks and no other text, the server's own first)"
+        .ChainTooLarge => "too many or too large certificates"
+        .BadChain { fault, depth } => "certificate number ${depth.to_u64() + 1}: ${cert_fault(fault)}"
+        other => "$other"
+    }
+}
+
+priv fn cert_fault(fault: tls.CertError) -> str {
+    match fault {
+        .UnknownIssuer => "not issued by the next certificate in the file; put the server's own first, then each issuer"
+        .BadSignature => "the next certificate in the file did not sign it"
+        .CaAsLeaf => "it is an authority's certificate, not a server's"
+        .NotCa => "it is not an authority's certificate, and only those may follow the first"
+        .KeyUsage => "its key usage does not allow a TLS server (needs digitalSignature)"
+        .ExtendedKeyUsage => "its extended key usage does not allow a TLS server (needs serverAuth)"
+        .UnsupportedKey => "unsupported key; use P-256, P-384, Ed25519 or RSA from 2048 bits"
+        .UnsupportedSignature => "unsupported signature algorithm"
+        .NotVersion3 => "not an X.509 version 3 certificate"
+        .ChainTooDeep => "more than 8 certificates"
+        .BadEncoding => "not a valid certificate"
+        other => "refused: $other"
+    }
+}
+
+priv fn key_problem(e: tls.ServerConfigError, pem: [u8], cert_file: str) -> str {
+    match e {
+        .BadPem => if std.bytes.find(pem, 0, pem.len, b"BEGIN EC PARAMETERS") < pem.len {
+            "remove the EC PARAMETERS block and keep only the private key"
+        } else {
+            "not one PEM private key (a single BEGIN PRIVATE KEY block and no other text)"
+        }
+        .EncryptedKey => "the key is encrypted; store it without a passphrase"
+        .UnsupportedKey => "unsupported key; use P-256, P-384, Ed25519 or RSA from 2048 to 4096 bits"
+        .KeyMismatch => "the key does not belong to the certificate in $cert_file"
+        other => "$other"
+    }
+}

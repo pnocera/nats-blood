@@ -1,0 +1,440 @@
+namespace nats
+
+priv struct Loaded {
+    cfg: Config
+    problems: Vec<str>
+    warnings: Vec<str>
+}
+
+/// Loads `text` as the file /etc/n.conf, next to `extra`, with $EMPTY and $PASS in the environment.
+priv fn load_with(text: str, extra: Vec<(str, str)>) -> Loaded {
+    let cfg = Config {}
+    let warnings: Vec<str> = []
+    let problems: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("EMPTY", "")
+        std.sys.Env.Test.set("PASS", "'s3cret one'")
+        let written = try {
+            std.sys.Fs.create_dir("/etc")?
+            std.sys.Fs.write("/etc/n.conf", std.bytes.of_str(text))?
+            for (path, body) in extra { std.sys.Fs.write(path, std.bytes.of_str(body))? }
+            true
+        } catch { _ => false }
+        if !written { problems.push("test files not written") }
+        for line in load_config("/etc/n.conf", mut cfg, mut warnings) { problems.push(line.clone()) }
+    }
+    Loaded { cfg, problems, warnings }
+}
+
+priv fn load(text: str) -> Loaded { load_with(text, []) }
+
+/// The only problem of a file, or a text that says how many there are.
+priv fn problem(text: str) -> str {
+    let r = load(text)
+    if r.problems.len() == 1 { r.problems[0].clone() } else { "${r.problems.len()} problems" }
+}
+
+priv fn warned(text: str) -> bool {
+    let r = load(text)
+    r.problems.len() == 0 && r.warnings.len() == 1 && r.warnings[0].starts_with("/etc/n.conf:")
+}
+
+priv const UKEY: str = "UDXU4RCSJNZOIQHZNWXHXORDPRTGNJAHAHFRGZNEEJCPQTT2M7NLCNF4"
+priv const UKEY2: str = "UB57IEMPG4KOTPFV5A66QKE2HZ3XBXFHVRCCVMJEWKECMVN2HSH3VTSJ"
+
+test "every key of Config, under each of its names" {
+    let r = load("listen: 127.0.0.1:4333\nserver_name: n1\nmax_connections: 10\nmax_payload: 2MB\nmax_control_line: 8KB\nmax_pending: 128m\nmax_subscriptions: 7\nmax_sub_tokens: 9\nping_interval: '30s'\nping_max: 5\nwrite_deadline: \"1.5s\"\nno_fast_producer_stall: true\nhttp: 'localhost:8222'\ndebug: yes\nlogfile: '/l'\npidfile: '/p'\nno_auth_user: a\nauthorization { users: [{user: a, password: b}], timeout: 0.5 }")
+    assert r.problems == []
+    assert r.warnings == []
+    let c = r.cfg
+    assert c.host == "127.0.0.1" && c.port == 4333 && c.name == "n1"
+    assert c.max_connections == 10 && c.max_payload == 2_097_152 && c.max_control_line == 8192 && c.max_pending == 128_000_000
+    assert c.max_subscriptions == 7 && c.max_sub_tokens == 9
+    assert c.ping_interval_ns == 30 * SECOND && c.max_pings_out == 5 && c.write_deadline_ns == 1_500_000_000
+    assert c.no_fast_producer_stall && c.debug && c.log_file == "/l" && c.pid_file == "/p"
+    assert c.http_host == "localhost" && c.http_port == .Some(8222)
+    assert c.no_auth_user == "a" && c.auth_timeout_ns == 500_000_000
+    assert c.users.len() == 1 && c.users[0].name == "a" && c.users[0].password == "b"
+    assert check_config(c).len() == 0
+
+    let s = load("NET: '::1'; Port: 1; max_conn: 2; max_subs: 3; max_subscription_tokens: 4; monitor_port: 5; log_file: a; pid_file: b").cfg
+    assert s.host == "::1" && s.port == 1 && s.max_connections == 2 && s.max_subscriptions == 3 && s.max_sub_tokens == 4
+    assert s.http_port == .Some(5) && s.http_host == "" && s.log_file == "a" && s.pid_file == "b"
+}
+
+test "zero means Go's default, and -1 a free port" {
+    let c = load("port: 0; max_payload: 0; max_control_line: 0; max_pending: 0; ping_interval: '0'; ping_max: 0; write_deadline: '0s'; http_port: 0").cfg
+    let d = Config {}
+    assert c.port == 4222 && c.max_payload == d.max_payload && c.max_control_line == d.max_control_line && c.max_pending == d.max_pending
+    assert c.ping_interval_ns == d.ping_interval_ns && c.max_pings_out == d.max_pings_out && c.write_deadline_ns == d.write_deadline_ns
+    assert c.http_port is .None
+    let f = load("port: -1; http: -1").cfg
+    assert f.port == 0 && f.http_port == .Some(0)
+    // Go refuses every client then.
+    let none = load("max_connections: 0")
+    assert none.cfg.max_connections == 0 && none.warnings.len() == 1
+    assert load("max_subs: -1").cfg.max_subscriptions == 0
+}
+
+test "listen takes a port or a host and a port" {
+    assert load("listen: 4333").cfg.port == 4333
+    assert load("listen: ':4333'").cfg.host == "0.0.0.0"
+    assert load("listen: '[::1]:4333'").cfg.host == "::1"
+    for text in ["localhost", "'a:b'", "'::1:4222'", "'[::1]'", "'[::1:4222'", "'a:'", "true", "'h:70000'", "70000", "-2", "[4222]"] {
+        assert problem("\n listen: $text").starts_with("/etc/n.conf:2:2: ")
+    }
+}
+
+test "durations read as Go's ParseDuration" {
+    let cases: Vec<(str, i64)> = [
+        ("0", 0), ("5s", 5_000_000_000), ("1h30m", 5_400_000_000_000), ("1.5h", 5_400_000_000_000), ("-1.5ms", -1_500_000), ("+2us", 2_000)
+        ("3\u{b5}s", 3_000), ("3\u{3bc}s", 3_000), ("7ns", 7), (".5s", 500_000_000), ("1.s", 1_000_000_000), ("0.000000001s", 1), ("0.3333333333333333333h", 1_200_000_000_000)
+    ]
+    for (text, ns) in cases {
+        let got = parse_duration(text) ?? 42
+        assert got == ns || (ns == 1_200_000_000_000 && got > ns - 10 && got <= ns)
+    }
+    for text in ["", "-", "3", ".", ".s", "1x", "s", "1s2", "9999999h", "1 s", "99999999999999999999s", "1s\u{e9}"] { assert parse_duration(text) is .None }
+}
+
+test "wrong types and ranges are refused, at the key" {
+    for text in ["port: '4222'", "port: 65536", "server_name: 5", "server_name: 'a b'", "max_payload: '5MB'", "max_payload: 3g", "max_payload: -1", "max_control_line: 3g", "max_pending: -1", "max_sub_tokens: 0", "max_sub_tokens: 256", "ping_interval: x", "ping_interval: 1.5", "ping_interval: '-1s'", "ping_max: -1", "write_deadline: true", "write_timeout: x", "debug: 1", "logfile: 1", "max_connections: many", "http: x", "http_port: 99999", "no_auth_user: 1", "authorization: x", "authorization { user: 5, password: a }", "authorization { timeout: x, token: t }", "authorization { timeout: -1, token: t }"] {
+        assert problem(text).starts_with("/etc/n.conf:1:")
+    }
+}
+
+test "numbers of seconds still work, with a warning" {
+    let r = load("ping_interval: 30\nwrite_deadline: 2")
+    assert r.cfg.ping_interval_ns == 30 * SECOND && r.cfg.write_deadline_ns == 2 * SECOND && r.warnings.len() == 2
+    assert load("authorization { token: t, timeout: 3 }").cfg.auth_timeout_ns == 3 * SECOND
+    assert load("authorization { token: t, timeout: 0 }").cfg.auth_timeout_ns == 2 * SECOND
+    assert warned("authorization { token: t, timeout: 90 }")
+}
+
+test "a check refuses what Go's own check refuses, and no more" {
+    for (text, count) in [("", 1u64), ("ping_interval: 30", 1), ("write_deadline: 2", 1), ("authorization { token: t, timeout: 90 }", 1), ("trace: true; max_connections: 0", 0), ("authorization { user: a }", 0)] {
+        let cfg = Config {}
+        let warnings: Vec<str> = []
+        let problems: u64 = 42
+        provide { std.sys.MemFs, std.sys.Env.Test } {
+            if (try std.sys.Fs.write("/n.conf", std.bytes.of_str(text))) is .Ok(_) { problems = load_config("/n.conf", mut cfg, mut warnings, true).len() }
+        }
+        assert problems == count
+    }
+}
+
+test "features that this server lacks are refused by name" {
+    let cases: Vec<(str, str)> = [
+        ("accounts {}", "accounts"), ("mappings {}", "subject mapping"), ("operator: '/o'", "operator mode")
+        ("resolver: MEMORY", "operator mode"), ("resolver_preload {}", "operator mode"), ("trusted_keys: O", "operator mode"), ("default_sentinel: x", "operator mode")
+        ("https: 1", "HTTPS"), ("https_port: 1", "HTTPS"), ("ocsp: true", "OCSP"), ("ocsp_cache: true", "OCSP"), ("cluster {}", "clustering")
+        ("gateway {}", "gateways"), ("leafnodes {}", "leaf nodes"), ("leaf {}", "leaf nodes"), ("jetstream: true", "JetStream"), ("JetStream {}", "JetStream")
+        ("websocket {}", "WebSocket"), ("ws {}", "WebSocket"), ("mqtt {}", "MQTT"), ("proxy_protocol: true", "PROXY"), ("proxies {}", "PROXY")
+        ("authorization { token: t, auth_callout {} }", "auth callout"), ("authorization { token: t, proxy_required: true }", "PROXY")
+        ("authorization { users: [{user: a, password: b, proxy_required: true}] }", "PROXY")
+    ]
+    for (text, feature) in cases {
+        let why = problem(text)
+        assert why.contains(feature) && why.contains("not supported")
+    }
+    // Turned off is what this server does.
+    assert load("jetstream: false; proxy_protocol: false; https_port: 0").problems.len() == 0
+}
+
+test "harmless settings that this server lacks give a warning" {
+    for text in ["trace: true", "logtime: false", "syslog: true", "prof_port: 6060", "lame_duck_duration: '30s'", "client_advertise: 'a:1'", "write_timeout: retry", "server_tags: [a]", "log_size_limit: 1m", "store_dir: '/x'", "http_base_path: '/m'", "max_connect_line: 1m", "system_account: S"] { assert warned(text) }
+    assert load("trace: false; logtime: true; write_timeout: close").warnings.len() == 0
+    assert load("").warnings.len() == 1
+}
+
+test "unknown keys are refused, unless a variable reads them" {
+    assert problem("a = 1\n prot = 4222") == "2 problems"
+    assert problem("\n prot = 4222") == "/etc/n.conf:2:2: unknown field \"prot\""
+    assert problem("s3cret: x") == "/etc/n.conf:1:1: unknown field"
+    assert problem("authorization { token: t, hunter: x }") == "/etc/n.conf:1:27: unknown field"
+    let r = load("P = 4333; port = $$P; authorization { PW = b, users = [{user: a, password: $$PW}] }")
+    assert r.problems.len() == 0 && r.cfg.port == 4333 && r.cfg.users[0].password == "b"
+}
+
+test "a single user, a token, and what excludes what" {
+    let one = load("authorization { username: a, pass: b }").cfg
+    assert one.user == "a" && one.password == "b" && one.users.len() == 0
+    assert load("AUTHORIZATION { Token: t }").cfg.token == "t"
+    assert load("authorization { token: $$PASS }").cfg.token == "s3cret one"
+    for text in ["user: a, password: b, token: t", "token: t, users: [{user: a, password: b}]", "user: a, password: b, users: [{user: c, password: d}]"] { assert problem("authorization { $text }").contains("exclude") }
+}
+
+test "an authorization block never leaves the server open" {
+    for text in ["", "users: []", "timeout: 1", "token: \"\"", "token: $$EMPTY", "password: b", "user: '', password: b", "user: $$EMPTY, password: b", "users: [{user: '', password: b}]", "users: [{user: $$EMPTY, password: b}]", "users: [{password: b}]", "users: [{}]", "users: [{nkey: ''}]", "users: [{nkey: $$EMPTY}]", "permissions: {}", "users: x"] {
+        assert load("authorization { $text }").problems.len() > 0
+    }
+    assert warned("authorization { user: a }")
+    assert warned("authorization { user: a, password: $$EMPTY }")
+    assert warned("authorization { users: [{user: a}] }")
+}
+
+test "users with nkeys, names, permissions and defaults" {
+    let r = load("P = {publish: [a, 'b.>'], subscribe: {allow: 'c', deny: ['d', ' e.*\\t q ']}}\nauthorization {\n default_permissions: $$P\n users = [\n {user: a, password: b}\n {nkey: $UKEY, permissions: {}}\n {nkey: $UKEY2}\n {user: c, password: d, permissions: {publish: {deny: 'x'}, allow_responses: true}}\n ]\n}".replace("' e.*\\t q '", "\" e.*\\t q \""))
+    assert r.problems == []
+    assert r.warnings == []
+    assert r.cfg.users.len() == 4 && check_config(r.cfg).len() == 0
+    for i in [0u64, 2] {
+        let p = r.cfg.users[i].permissions ?? Permissions {}
+        assert (p.publish_allow ?? []).len() == 2 && p.publish_deny.len() == 0 && p.responses is .None
+        assert p.subscribe_allow.len() == 1 && p.subscribe_deny.len() == 2 && p.subscribe_deny[1] == "e.* q"
+    }
+    let own = r.cfg.users[1].permissions
+    assert own is .Some(_)
+    let empty = own ?? Permissions {}
+    assert empty.publish_allow is .None && empty.subscribe_allow.len() == 0
+    let last = r.cfg.users[3].permissions ?? Permissions {}
+    assert last.publish_allow is .None && last.publish_deny.len() == 1 && last.subscribe_allow.len() == 0 && last.responses is .Some(_)
+}
+
+priv fn permissions_of(text: str) -> Permissions {
+    let r = load("authorization { users: [{user: a, password: b, permissions: {$text}}] }")
+    if r.problems.len() > 0 || r.cfg.users.len() != 1 { return Permissions { publish_deny: ["failed"] } }
+    r.cfg.users[0].permissions.clone() ?? Permissions { publish_deny: ["none"] }
+}
+
+test "empty lists allow every subject, with a warning" {
+    for text in ["publish: []", "publish: {allow: []}", "subscribe: []", "sub: {allow: []}"] {
+        let p = permissions_of(text)
+        assert p.publish_allow is .None && p.publish_deny.len() == 0 && p.subscribe_allow.len() == 0
+        assert warned("authorization { users: [{user: a, password: b, permissions: {$text}}] }")
+    }
+    assert load("authorization { users: [{user: a, password: b, permissions: {publish: {}}}] }").warnings.len() == 0
+}
+
+test "allow_responses: defaults, limits and none" {
+    let cases: Vec<(str, i64, i64)> = [
+        ("true", 1, 120_000_000_000), ("{}", 1, 120_000_000_000), ("{max: 0}", 1, 120_000_000_000), ("{max: 5, expires: '1m'}", 5, 60_000_000_000)
+        ("{max_msgs: -1, ttl: '0s'}", -1, 120_000_000_000), ("{expiration: '-1s'}", 1, -1_000_000_000)
+    ]
+    for (text, max, expires) in cases {
+        let r = permissions_of("allow_responses: $text").responses ?? Responses { max: 42 }
+        assert r.max == max && r.expires_ns == expires
+    }
+    assert permissions_of("allow_responses: false").responses is .None
+    for text in ["1", "{expires: 5}", "{expires: x}", "{max: x}", "{other: 1}"] { assert load("authorization { users: [{user: a, password: b, permissions: {allow_responses: $text}}] }").problems.len() == 1 }
+}
+
+test "bad users and permissions are refused" {
+    for text in ["{user: a, password: b}, {user: a, password: c}", "{nkey: $UKEY}, {nkey: $UKEY}", "{nkey: UABC}", "{nkey: $UKEY, user: a}", "{nkey: $UKEY, password: a}", "a", "{user: a, password: b, account: x}", "{user: a, password: 5}", "{user: a, password: b, permissions: x}", "{user: a, password: b, permissions: {publish: 'a..b'}}", "{user: a, password: b, permissions: {publish: 'a q'}}", "{user: a, password: b, permissions: {publish: ' a'}}", "{user: a, password: b, permissions: {subscribe: 'a q r'}}", "{user: a, password: b, permissions: {subscribe: ''}}", "{user: a, password: b, permissions: {publish: '>.a'}}", "{user: a, password: b, permissions: {publish: [5]}}", "{user: a, password: b, permissions: {publish: {alow: x}}}", "{user: a, password: b, permissions: {pubish: x}}", "{user: a, password: b, allowed_connection_types: [WEBSOCKET]}", "{user: a, password: b, allowed_connection_types: [X, STANDARD]}"] {
+        assert load("authorization { users: [$text] }").problems.len() == 1
+    }
+    assert load("authorization { users: [{user: a, password: b, allowed_connection_types: [standard, mqtt]}] }").problems.len() == 0
+    // Go drops these permissions without a word.
+    assert warned("authorization { user: a, password: b, permissions: {publish: x} }")
+}
+
+test "bcrypt hashes are refused, quoted or not" {
+    for kind in ["a", "b", "x", "y"] {
+        for quote in ["", "'"] {
+            let hash = "$quote$$2$kind$$11$$s3cret$quote"
+            for text in ["user: a, password: $hash", "token: $hash", "users: [{user: a, password: $hash}]"] {
+                let why = problem("authorization { $text }")
+                assert why.contains("bcrypt") && !why.contains("s3cret") && !why.contains("$$11")
+            }
+        }
+    }
+}
+
+test "no message holds a secret" {
+    let bodies: Vec<str> = ["token: s3cret, user: s3cret", "token: s3cret, users: s3cret", "password: s3cret", "s3cret: 1", "token: [s3cret]", "users: [{nkey: SUs3cret}]", "users: [s3cret]", "users: [{user: a, password: [s3cret]}]", "users: [{user: a, password: s3cret, s3cret: 1}]", "users: [{user: s3cret, password: s3cret}, {user: s3cret, password: s3cret}]", "timeout: s3cret", "token: s3cret x", "token: $$s3cret", "users: [{user: s3cret}]", "users: [{user: a, password: s3cret, permissions: {publish: 's3cret..'}}]"]
+    for body in bodies {
+        let r = load("authorization { $body }")
+        assert r.problems.len() + r.warnings.len() > 0
+        for line in r.problems { assert !line.contains("s3cret") }
+        for line in r.warnings { assert !line.contains("s3cret") }
+    }
+}
+
+test "files are included from their own directory, and read errors have a place" {
+    let r = load_with("include sub.conf\nport: 1", [("/etc/sub.conf", "authorization { include 'auth.conf' }"), ("/etc/auth.conf", "users: [{user: a, password: $$PASS}]")])
+    assert r.problems.len() == 0 && r.cfg.users[0].password == "s3cret one" && r.cfg.port == 1
+    let bad = load_with("port: 1\n include sub.conf", [("/etc/sub.conf", "\nport: x")])
+    assert bad.problems[0].starts_with("/etc/sub.conf:2:1: ")
+    assert problem("port: 1\n include none.conf").starts_with("/etc/n.conf:2:2: cannot read /etc/none.conf")
+    let cfg = Config {}
+    let warnings: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Env.Test } { assert load_config("/none", mut cfg, mut warnings).len() == 1 }
+}
+
+test "all problems of a file are reported" {
+    let r = load("port: x\ncluster {}\nfoo: 1\nauthorization { users: [{user: 5}, {nkey: x}] }")
+    assert r.problems.len() == 5
+}
+
+test "values that many users share cannot take all time or memory" {
+    let subjects = std.text.repeat("a,", 100_000)
+    let users = ""
+    let own = ""
+    for i in 0..3000 {
+        users.push("{user: u$i, password: p}\n")
+        own.push("{user: u$i, password: p, permissions: $$P}\n")
+    }
+    assert problem("authorization { permissions: {publish: [$subjects]}\nusers: [$users] }").contains("more than 2000000 entries")
+    assert problem("P = {publish: [$subjects]}\nauthorization { users: [$own] }").contains("more than 2000000 entries")
+    let keys = ""
+    for i in 0..5000 { keys.push("k$i = 1\n") }
+    assert load("P = {$keys}\nauthorization { users: [$own] }").problems.len() == 100
+}
+
+priv const PAIR: str = "cert_file: c.pem, key_file: '/k.pem'"
+
+priv fn tls_of(text: str) -> Tls {
+    let r = load("tls { $PAIR, $text }")
+    if r.problems.len() == 0 { r.cfg.tls ?? Tls {} } else { Tls {} }
+}
+
+test "a tls block: files, timeout and handshake_first" {
+    let r = load("TLS { Cert_File: c.pem, KEY_FILE: '/k.pem' }")
+    let t = r.cfg.tls ?? Tls {}
+    assert r.problems == [] && r.warnings == [] && check_config(r.cfg) == []
+    assert t.cert_file == "c.pem" && t.key_file == "/k.pem" && t.timeout_ns == 2 * SECOND && t.handshake_first is .None
+    for (text, ns) in [("3", 3 * SECOND), ("0.5", 500_000_000), ("'1m'", 60 * SECOND), ("0", 2 * SECOND), ("'0s'", 2 * SECOND)] {
+        let got = tls_of("timeout: $text")
+        assert got.timeout_ns == ns && got.key_file == "/k.pem"
+    }
+    for key in ["handshake_first", "first", "immediate"] {
+        let cases: Vec<(str, Option<u64>)> = [("true", .Some(0)), ("on", .Some(0)), ("'True'", .Some(0)), ("'ON'", .Some(0)), ("'0s'", .Some(0)), ("auto", .Some(50_000_000)), ("Auto_Fallback", .Some(50_000_000)), ("'300ms'", .Some(300_000_000)), ("false", .None), ("'off'", .None), ("'False'", .None)]
+        for (text, want) in cases {
+            let got = tls_of("$key: $text")
+            assert got.handshake_first == want && got.key_file == "/k.pem"
+        }
+    }
+}
+
+test "a tls block that cannot be served as written is refused" {
+    for text in ["", "cert_file: c", "key_file: k", "cert_file: '', key_file: k", "cert_file: c, key_file: ''", "cert_file: $$EMPTY, key_file: k"] { assert load("tls { $text }").problems.len() > 0 }
+    for text in ["true", "false", "c.pem", "[]"] { assert problem("tls: $text").contains("expected a block") }
+    for text in ["cert_file: 5", "timeout: -1", "timeout: '-1s'", "timeout: x", "timeout: true", "first: 1", "first: x", "first: '-1s'", "first: ''", "min_version: '1.1'", "min_version: 1.3", "min_version: '1.4'", "ca_file: 1", "insecure: 1", "certfile: x", "allow_insecure_cipher_suites: 1", "cipher_suites: []", "cipher_suites: TLS_AES_128_GCM_SHA256", "cipher_suites: [5]", "cipher_suites: [tls_aes_128_gcm_sha256]", "curve_preferences: []", "curve_preferences: [X448]"] {
+        let r = load("tls { $PAIR, $text }")
+        assert r.problems.len() == 1 && r.cfg.tls is .None
+        assert r.problems[0].starts_with("/etc/n.conf:1:")
+    }
+    // Go refuses a variable here, unlike in other blocks.
+    assert problem("tls { cert_file: c, K: k, key_file: $$K }").contains("unknown field \"k\"")
+}
+
+test "features of the tls block that this server lacks are refused by name" {
+    let cases: Vec<(str, str)> = [
+        ("verify: true", "checking client"), ("verify: optional", "checking client"), ("verify_and_map: true", "mapping"), ("verify_cert_and_check_known_urls: true", "known URLs")
+        ("pinned_certs: [aa]", "pinning"), ("ca_certs_match: x", "certificate store"), ("ocsp_peer: true", "OCSP"), ("ocsp_peer {}", "OCSP")
+        ("cert_store: WindowsLocalMachine", "certificate store"), ("cert_match: x", "certificate store"), ("cert_match_by: Subject", "certificate store"), ("cert_match_skip_invalid: true", "certificate store")
+        ("certs: [{cert_file: a, key_file: b}]", "list of certificates"), ("certificates: []", "list of certificates"), ("connection_rate_limit: 5", "rate")
+    ]
+    for (text, feature) in cases {
+        let why = problem("tls { $PAIR, $text }")
+        assert why.contains(feature) && why.contains("not supported")
+    }
+    let off = load("tls { $PAIR, verify: false, insecure: false, verify_and_map: false, verify_cert_and_check_known_urls: false, ocsp_peer: false, pinned_certs: [], connection_rate_limit: 0, cert_match_skip_invalid: false, ca_file: '', min_version: '1.3' }")
+    assert off.problems == [] && off.warnings == [] && off.cfg.tls is .Some(_)
+    // No client certificate is asked for, so the authority has nothing to check.
+    assert warned("tls { $PAIR, ca_file: ca.pem }")
+    assert warned("tls { $PAIR, insecure: true }")
+    assert warned("tls { $PAIR, min_version: '1.2' }")
+}
+
+test "lists of cipher suites and curves are never narrowed without a word" {
+    for text in ["cipher_suites: [TLS_AES_256_GCM_SHA384]", "cipher_suites: [TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256]", "allow_insecure_cipher_suites: true, cipher_suites: [TLS_RSA_WITH_RC4_128_SHA, TLS_AES_128_GCM_SHA256]", "curve_preferences: [X25519]", "curve_preferences: [CurveP521, CurveP256]"] { assert warned("tls { $PAIR, $text }") }
+    for text in ["cipher_suites: [TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256]", "curve_preferences: [CurveP384, X25519MLKEM768]", "allow_insecure_cipher_suites: true, cipher_suites: [TLS_RSA_WITH_RC4_128_SHA]"] { assert problem("tls { $PAIR, $text }").contains("nothing in this list can be served") }
+    assert problem("tls { $PAIR, cipher_suites: [TLS_RSA_WITH_RC4_128_SHA, TLS_AES_128_GCM_SHA256] }").contains("insecure")
+}
+
+test "allow_non_tls says what stays in clear text" {
+    let alone = load("allow_non_tls: true")
+    assert alone.problems == [] && alone.warnings.len() == 1 && alone.cfg.allow_non_tls && alone.cfg.tls is .None
+    assert load("allow_non_tls: false").warnings == []
+    assert problem("allow_non_tls: 1").contains("expected true or false")
+    let mixed = "tls { $PAIR }\nallow_non_tls: true"
+    assert load(mixed).warnings == [] && load(mixed).cfg.allow_non_tls
+    for text in ["user: a, password: s3cret", "token: s3cret", "users: [{nkey: $UKEY}, {user: a, password: s3cret}]"] {
+        for file in ["authorization { $text }\n$mixed", "$mixed\nauthorization { $text }"] {
+            let r = load(file)
+            assert r.problems == [] && r.warnings.len() == 1 && r.warnings[0].contains("clear text") && !r.warnings[0].contains("s3cret")
+        }
+    }
+    assert load("$mixed\nauthorization { users: [{nkey: $UKEY}] }").warnings == []
+    assert load("allow_non_tls: true, authorization { token: t }\ntls { $PAIR, first: true }").warnings[0].contains("handshake_first")
+}
+
+test "the time to log in follows the tls timeout, unless it is set" {
+    assert load("tls { $PAIR }").cfg.auth_timeout_ns == 3 * SECOND
+    assert load("authorization { token: t, timeout: 0 }\ntls { $PAIR, timeout: 5 }").cfg.auth_timeout_ns == 6 * SECOND
+    assert load("authorization { token: t, timeout: 1 }\ntls { $PAIR, timeout: 5 }").cfg.auth_timeout_ns == SECOND
+    let longest = load("tls { $PAIR, timeout: 9000000000 }").cfg
+    assert longest.auth_timeout_ns == 9_000_000_001 * SECOND && check_config(longest) == []
+}
+
+test "a tls block cut anywhere never opens the server in clear text" {
+    let text = "port: 4333\ntls {\n  cert_file: '/c.pem'\n  key_file: k.pem\n  timeout: 2\n  first: auto\n}\n"
+    let block = text.find("tls")?
+    for cut in 0..text.len() + 1 {
+        let r = load(text[0..cut])
+        assert r.problems.len() > 0 || r.cfg.tls is .Some(_) || cut <= block
+    }
+}
+
+test "check_config refuses what flags can break" {
+    assert check_config(Config {}).len() == 0
+    let user = User { name: "a", password: "b" }
+    let allow = Permissions { publish_allow: .Some(["a b"]) }
+    let queue = Permissions { subscribe_deny: ["a b c"] }
+    let cases: Vec<Config> = [
+        Config { name: "a b" }, Config { max_payload: 3_000_000_000, max_pending: 4_000_000_000 }, Config { max_payload: 11, max_pending: 10 }
+        Config { max_control_line: 0 }, Config { max_sub_tokens: 256 }, Config { ping_interval_ns: 0 }, Config { write_deadline_ns: 0 }, Config { auth_timeout_ns: 0 }
+        Config { password: "b" }, Config { user: "a", token: "t" }, Config { users: [user.clone()], token: "t" }, Config { users: [user.clone()], user: "a" }
+        Config { user: "a", password: "$$2a$$11$$x" }, Config { token: "$$2y$$11$$x" }, Config { users: [User { name: "a", password: "$$2b$$11$$x" }] }
+        Config { users: [User { nkey: "UABC" }] }, Config { users: [User { nkey: UKEY, name: "a" }] }, Config { users: [User {}] }, Config { users: [user.clone(), user.clone()] }
+        Config { users: [User { name: "a", password: "b", permissions: .Some(allow) }] }, Config { users: [User { name: "a", password: "b", permissions: .Some(queue) }] }
+        Config { tls: .Some(Tls { cert_file: "c" }) }, Config { tls: .Some(Tls { key_file: "k" }) }
+        Config { tls: .Some(Tls { cert_file: "c", key_file: "k", timeout_ns: 0 }) }, Config { tls: .Some(Tls { cert_file: "c", key_file: "k", handshake_first: .Some(18_000_000_000_000_000_000) }) }
+        Config { no_auth_user: "a" }, Config { user: "a", password: "b", no_auth_user: "a" }, Config { users: [user.clone()], no_auth_user: "z" }
+    ]
+    for c in cases { assert check_config(c).len() == 1 }
+    assert check_config(Config { users: [user.clone(), User { nkey: UKEY }], no_auth_user: UKEY }).len() == 0
+}
+
+test "a valid file cut anywhere never opens the server" {
+    let text = "port: 4333\nauthorization {\n  timeout: '2s'\n  users = [\n    {user: bob, password: 'x y', permissions: {publish: [a, 'b.>']}}\n    {user: al, password: z}\n  ]\n}\n"
+    let block = text.find("authorization")?
+    for cut in 0..text.len() + 1 {
+        let r = load(text[0..cut])
+        assert r.problems.len() > 0 || r.cfg.users.len() > 0 || cut <= block
+    }
+}
+
+test "damaged files never crash the loader, open the server or leak a secret" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let parts: Vec<str> = ["{", "}", "[", "]", "\n", " ", "=", ",", ";", "'", "\"", "\\", "#", "//", "$$", "$$PW", "$$EMPTY", "users", "token: ", "user: ", "1", "-", "true", "''", "[]", "{}", "tls ", "publish: ", "first: ", "verify: ", "\u{e9}", "allow_responses: "]
+    let text = "authorization {\n  PW = 's3cret'\n  timeout: 2\n  users = [\n    {user: bob, password: s3cret, permissions: {publish: [a, 'b.>'], allow_responses: {max: 2}}}\n    {nkey: $UKEY}\n    {user: al, password: $$PW}\n  ]\n  default_permissions { subscribe { deny: 'x q' } }\n}\ntls {\n  cert_file: c\n  key_file: k\n  first: auto\n  cipher_suites: [TLS_AES_128_GCM_SHA256]\n}\nallow_non_tls: true\n"
+    for _ in 0..t.pick(4) {
+        let at = t.pick(text.len() + 1)
+        if !text.is_char_boundary(at) { continue }
+        let skip = if at < text.len() && text.byte(at) < 128 { t.pick(2) } else { 0 }
+        text = "${text[0..at]}${parts[t.pick(parts.len())]}${text[at + skip..]}"
+    }
+    // Without the test services, which the VM that runs seeds does not have.
+    let p = ConfParser.new("n.conf", text.clone())
+    let r = Loaded { cfg: Config {}, problems: [], warnings: [] }
+    loop {
+        match move p.run() {
+            .Done => { break }
+            .Failed(why) => { r.problems.push(why) }
+            .File(_) => { r.problems.push("no file") }
+            .Env(name) => {
+                p.give_env(if name == "EMPTY" { .Some("") } else { .None })
+                continue
+            }
+        }
+        break
+    }
+    if r.problems.len() == 0 { r.problems = fill_config(p.tree.clone(), mut r.cfg, mut r.warnings, false) }
+    for line in r.problems { assert !line.contains("s3cret") }
+    for line in r.warnings { assert !line.contains("s3cret") }
+    let locked = r.cfg.users.len() > 0 || r.cfg.user.len() > 0 || r.cfg.token.len() > 0
+    assert r.problems.len() > 0 || (locked && r.cfg.tls is .Some(_))
+    if r.problems.len() == 0 { for line in check_config(r.cfg) { assert line == "" } }
+}

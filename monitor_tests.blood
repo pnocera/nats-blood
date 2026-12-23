@@ -1,0 +1,256 @@
+namespace nats
+
+priv const MON_NOW: u64 = 10_000_000_000
+
+priv struct MonServer {
+    m: Monitor
+    b: Broker
+}
+
+priv fn mon_server(move cfg: Config) -> MonServer {
+    let secret: [u8; 32] = [9; 32]
+    MonServer {
+        m: Monitor.new(1_000_000_000, std.time.Timestamp { ns: 1_700_000_000_000_000_000 })
+        b: Broker.new(move cfg, "NID", std.crypto.SipKey.from_bytes([7; 16]), 42, secret)
+    }
+}
+
+priv fn mon_raw(mut s: MonServer, request: str) -> str {
+    let machine = Machine { now: MON_NOW, wall: std.time.Timestamp { ns: 1_700_000_009_000_000_000 }, memory: 4_096, cores: 3 }
+    std.bytes.Bytes.into_str_lossy(s.m.answer(mut s.b, request, machine))
+}
+
+priv fn mon_get(mut s: MonServer, target: str) -> str { mon_raw(mut s, "GET $target HTTP/1.1\r\nHost: x\r\n\r\n") }
+
+priv fn mon_body(reply: str) -> str {
+    let at = reply.find("\r\n\r\n") ?? 0
+    reply[at + 4..].clone()
+}
+
+priv fn mon_json(mut s: MonServer, target: str) -> std.json.Value {
+    let reply = mon_get(mut s, target)
+    if !reply.starts_with("HTTP/1.1 200 OK\r\n") { return .Null }
+    std.json.Value.parse(mon_body(reply)) catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn mon_num(v: std.json.Value, key: str) -> i64 {
+    let .Some(field) = field_of(v, key) else { return -1 }
+    field.as_i64() ?? -1
+}
+
+priv fn mon_text(v: std.json.Value, key: str) -> str {
+    let .Some(field) = field_of(v, key) else { return "(missing)" }
+    if field.as_str() is .Some(text) { text } else { "(not text)" }
+}
+
+/// One member of every entry of a list, joined by spaces.
+priv fn mon_column(v: std.json.Value, list: str, key: str) -> str {
+    let out = ""
+    let .Some(field) = field_of(v, list) else { return "(missing)" }
+    match field {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items.get(i)
+                if out.len() > 0 { out.push(" ") }
+                let n = mon_num(item, key)
+                if n >= 0 { out.push("$n") } else { out.push(mon_text(item, key)) }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn mon_client(mut s: MonServer, input: str) -> u64 {
+    let slot = s.b.open("10.0.0.1", 2_000_000_000)
+    mon_send(mut s, slot, input)
+    slot
+}
+
+priv fn mon_send(mut s: MonServer, slot: u64, input: str) {
+    s.b.clients[slot].rx.push_str(input)
+    while s.b.process(slot, 3_000_000_000) { s.b.queued = 0 }
+}
+
+test "a request is complete after its blank line, or when it is too long" {
+    let whole = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+    for n in 0..whole.len() { assert !request_complete(whole[..n], 0) }
+    assert request_complete(whole, 0)
+    assert request_complete(whole, whole.len() - 1)
+    assert request_complete("GET / HTTP/1.0\n\n", 0)
+    let long = "a".repeat(8_193)
+    assert !request_complete(long[..8_192], 0)
+    assert request_complete(long, 0)
+}
+
+test "only well formed requests for known pages are served" {
+    let s = mon_server(Config {})
+    assert mon_get(mut s, "/healthz").starts_with("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n")
+    assert mon_body(mon_get(mut s, "/healthz")) == "{\"status\":\"ok\"}"
+    let head = mon_raw(mut s, "HEAD /healthz HTTP/1.1\r\n\r\n")
+    assert head.contains("Content-Length: 15\r\n") && head.ends_with("\r\n\r\n")
+    // As in Go, the method does not matter.
+    assert mon_raw(mut s, "POST /healthz HTTP/1.1\r\n\r\n").ends_with("{\"status\":\"ok\"}")
+    for target in ["/nope", "/varz/", "/subz", "//varz", "/VARZ", "/../varz"] {
+        assert mon_get(mut s, target).starts_with("HTTP/1.1 404 ")
+    }
+    for request in ["\r\n\r\n", "GET\r\n\r\n", " /varz HTTP/1.1\r\n\r\n", "GET \r\n\r\n", "GET /varz\r\n\r\n", "GET /%zz HTTP/1.1\r\n\r\n", "GET varz HTTP/1.1\r\n\r\n", "GET /varz HTTP/2\r\n\r\n", "\n\n"] {
+        assert mon_raw(mut s, request).starts_with("HTTP/1.1 400 ")
+    }
+    assert mon_get(mut s, "/%68ealthz").starts_with("HTTP/1.1 200 ")
+    let long = "x".repeat(9_000)
+    assert mon_raw(mut s, "GET /varz?$long HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 431 ")
+    assert mon_get(mut s, "/").contains("<a href=\"./varz\">")
+}
+
+test "varz reports settings and counters" {
+    let s = mon_server(Config { name: "n1", port: 4_333, auth_timeout_ns: 500_000_000 })
+    let a = mon_client(mut s, "SUB x 1\r\nPUB x 3\r\nabc\r\n")
+    let v = mon_json(mut s, "/varz")
+    assert mon_text(v, "server_id") == "NID" && mon_text(v, "server_name") == "n1"
+    assert mon_num(v, "port") == 4_333 && mon_num(v, "connections") == 1 && mon_num(v, "subscriptions") == 1
+    assert mon_num(v, "in_msgs") == 1 && mon_num(v, "out_bytes") == 3 && mon_num(v, "mem") == 4_096
+    assert mon_text(v, "uptime") == "9s"
+    assert mon_text(v, "start") == "2023-11-14T22:13:20Z" && mon_text(v, "now") == "2023-11-14T22:13:29Z"
+    assert mon_get(mut s, "/varz").contains("\"auth_timeout\": 0.5,")
+    s.b.close(a)
+    let after = mon_json(mut s, "/varz")
+    assert mon_num(after, "connections") == 0 && mon_num(after, "total_connections") == 1
+    let .Some(hits) = field_of(after, "http_req_stats") else { assert false; return }
+    assert mon_num(hits, "/varz") == 3 && mon_num(hits, "/connz") == -1
+}
+
+test "connz sorts, filters and pages" {
+    let s = mon_server(Config {})
+    let a = mon_client(mut s, "SUB a 1\r\n")
+    let _ = mon_client(mut s, "SUB a 1\r\nSUB b 2\r\nSUB c 3\r\n")
+    let _ = mon_client(mut s, "PUB zz 5\r\nhello\r\n")
+    s.b.clients[a].port = 77
+    s.b.clients[a].rtt_ns = 604_321
+    let all = mon_json(mut s, "/connz")
+    assert mon_column(all, "connections", "cid") == "1 2 3"
+    assert mon_num(all, "num_connections") == 3 && mon_num(all, "total") == 3 && mon_num(all, "limit") == 1_024
+    assert mon_column(all, "connections", "subscriptions") == "1 3 0"
+    assert mon_column(mon_json(mut s, "/connz?sort=subs"), "connections", "cid") == "2 1 3"
+    assert mon_column(mon_json(mut s, "/connz?sort=bytes_from"), "connections", "cid") == "3 2 1"
+    let page = mon_json(mut s, "/connz?limit=1&offset=1")
+    assert mon_column(page, "connections", "cid") == "2" && mon_num(page, "total") == 3 && mon_num(page, "num_connections") == 1
+    let one = mon_json(mut s, "/connz?cid=1")
+    assert mon_column(one, "connections", "port") == "77" && mon_column(one, "connections", "rtt") == "604µs"
+    assert mon_num(mon_json(mut s, "/connz?cid=9"), "total") == 0
+    assert mon_num(mon_json(mut s, "/connz?acc=other"), "total") == 0
+    assert mon_column(mon_json(mut s, "/connz?offset=-4&limit=-1"), "connections", "cid") == "1 2 3"
+    assert mon_column(mon_json(mut s, "/connz?offset=9223372036854775807"), "connections", "cid") == ""
+    assert mon_num(mon_json(mut s, "/connz?limit=1000000"), "limit") == 1_000_000
+    assert mon_column(mon_json(mut s, "/connz?limit=9223372036854775807&offset=1"), "connections", "cid") == "2 3"
+    let names = mon_body(mon_get(mut s, "/connz?subs=1&cid=2"))
+    assert names.contains("\"subscriptions_list\": [\n        \"a\",\n        \"b\",\n        \"c\"\n      ]")
+    assert mon_get(mut s, "/connz?subs=detail&cid=1").contains("\"subscriptions_list_detail\"")
+}
+
+test "a bad parameter is refused" {
+    let s = mon_server(Config {})
+    for target in [
+        "/connz?limit=x", "/connz?offset=1.5", "/connz?cid=-1", "/connz?auth=yes", "/connz?subs=2", "/connz?sort=bad", "/connz?sort=stop",
+        "/connz?state=closed", "/connz?state=zz", "/connz?offset=9223372036854775808", "/connz?cid=18446744073709551616", "/connz?limit=99999999999999999999", "/subsz?subs=x", "/healthz?details=x", "/subsz?limit=q",
+        "/subsz?test=foo.*", "/subsz?test=a..b", "/accountz?acc=x",
+    ] {
+        assert mon_get(mut s, target).starts_with("HTTP/1.1 400 ")
+    }
+    // As in Go, a pair that cannot be decoded is ignored.
+    assert mon_get(mut s, "/connz?auth=%zz").starts_with("HTTP/1.1 200 ")
+}
+
+test "subsz lists every subscription once, or those that match a subject" {
+    let s = mon_server(Config {})
+    let _ = mon_client(mut s, "SUB foo.* 1\r\nSUB foo.x q 2\r\nUNSUB 2 5\r\n")
+    let _ = mon_client(mut s, "SUB bar 1\r\nSUB foo.> 2\r\n")
+    let plain = mon_json(mut s, "/subsz")
+    assert mon_num(plain, "num_subscriptions") == 4 && mon_column(plain, "subscriptions_list", "sid") == "(missing)"
+    let all = mon_json(mut s, "/subscriptionsz?subs=1")
+    assert mon_num(all, "total") == 4 && mon_column(all, "subscriptions_list", "subject") == "foo.* foo.x bar foo.>"
+    let page = mon_json(mut s, "/subsz?subs=1&offset=1&limit=2")
+    assert mon_num(page, "total") == 4 && mon_column(page, "subscriptions_list", "subject") == "foo.x bar"
+    let hit = mon_json(mut s, "/subsz?subs=1&test=foo.x")
+    assert mon_num(hit, "total") == 3 && mon_column(hit, "subscriptions_list", "qgroup").contains("q")
+    let second = mon_json(mut s, "/subsz?subs=1&test=foo.x&offset=2&limit=5")
+    assert mon_num(second, "total") == 3 && mon_column(second, "subscriptions_list", "subject") == "foo.x"
+    assert mon_num(mon_json(mut s, "/subsz?subs=1&acc=other"), "total") == 0
+    // The largest numbers accepted still add up.
+    for query in ["", "&test=foo.x"] {
+        assert mon_column(mon_json(mut s, "/subsz?subs=1$query&offset=9223372036854775807&limit=9223372036854775807"), "subscriptions_list", "sid") == "(missing)"
+        assert mon_column(mon_json(mut s, "/subsz?subs=1$query&offset=1&limit=9223372036854775807"), "subscriptions_list", "sid").len() > 0
+    }
+}
+
+test "client text cannot break out of JSON or HTML" {
+    let s = mon_server(Config {})
+    let _ = mon_client(mut s, "CONNECT {\"name\":\"</script>\\\"\\\\\\n\\u0001\\u2028&é\",\"lang\":\"<b>\",\"verbose\":false}\r\nSUB <img>\"\\ 1\r\n")
+    let reply = mon_get(mut s, "/connz?subs=detail")
+    assert !reply.contains("<") && !reply.contains(">") && !reply.contains("&")
+    assert reply.contains("\"name\": \"\\u003c/script\\u003e\\\"\\\\\\n\\u0001\\u2028\\u0026é\"")
+    let v = mon_json(mut s, "/connz")
+    assert mon_column(v, "connections", "lang") == "<b>"
+    assert mon_column(mon_json(mut s, "/subsz?subs=1"), "subscriptions_list", "subject") == "<img>\"\\"
+}
+
+test "no page shows a secret" {
+    let key = "UDXU4RCSJNZOIQHZNWXHXORDPRTGNJAHAHFRGZNEEJCPQTT2M7NLCNF4"
+    let users: Vec<User> = [User { name: "bob", password: "hunter2" }, User { nkey: key }]
+    let by_user = mon_server(Config { users })
+    let by_token = mon_server(Config { token: "hunter2" })
+    let _ = mon_client(mut by_user, "CONNECT {\"user\":\"bob\",\"pass\":\"hunter2\",\"verbose\":false}\r\nSUB x 1\r\n")
+    let _ = mon_client(mut by_token, "CONNECT {\"auth_token\":\"hunter2\",\"verbose\":false}\r\nSUB x 1\r\n")
+    let nonce = by_user.b.clients[0].nonce.clone()
+    assert nonce.len() > 0
+    for page in PAGES {
+        for query in ["", "?auth=1&subs=detail", "?subs=1", "?hunter2=1"] {
+            for reply in [mon_get(mut by_user, "$page$query"), mon_get(mut by_token, "$page$query")] {
+                assert !reply.contains("hunter2") && !reply.contains(nonce)
+            }
+        }
+    }
+    assert mon_column(mon_json(mut by_user, "/connz?auth=1&user=bob"), "connections", "authorized_user") == "bob"
+    assert mon_get(mut by_user, "/varz").contains("\"auth_required\": true")
+}
+
+test "varz and connz tell about TLS" {
+    let s = mon_server(Config { tls: .Some(Tls { timeout_ns: 500_000_000 }) })
+    s.m.cert_not_after = .Some(std.time.Timestamp { ns: 1_800_000_000_000_000_000 })
+    let v = mon_get(mut s, "/varz")
+    assert v.contains("\"tls_required\": true") && v.contains("\"tls_timeout\": 0.5,") && v.contains("\"tls_cert_not_after\": \"2027-01-15T08:00:00Z\"")
+    for _ in 0..3 { let _ = mon_client(mut s, "") }
+    s.b.begin(0, .Some(TlsInfo { cipher: "TLS_A", first: true }), 0)
+    s.b.begin(1, .Some(TlsInfo { cipher: "TLS_B", first: false }), 0)
+    let c = mon_json(mut s, "/connz")
+    assert mon_column(c, "connections", "tls_version") == "1.3 1.3 (missing)"
+    assert mon_column(c, "connections", "tls_cipher_suite") == "TLS_A TLS_B (missing)"
+    assert mon_get(mut s, "/connz?limit=1").contains("\"tls_first\": true") && !mon_get(mut s, "/connz?offset=1").contains("tls_first")
+
+    let both = mon_server(Config { tls: .Some(Tls {}), allow_non_tls: true })
+    assert !mon_get(mut both, "/varz").contains("tls_required")
+    let plain = mon_get(mut mon_server(Config {}), "/varz")
+    assert !plain.contains("tls_required") && !plain.contains("tls_cert") && plain.contains("\"tls_timeout\": 2,")
+}
+
+test "an answer stays short whatever clients hold" {
+    let s = mon_server(Config {})
+    let subject = "<".repeat(4_000)
+    for _ in 0..3 {
+        let slot = mon_client(mut s, "")
+        for sid in 0..200 { mon_send(mut s, slot, "SUB $subject.$sid $sid\r\n") }
+    }
+    for target in ["/connz?subs=1", "/connz?subs=detail", "/subsz?subs=1"] {
+        assert mon_get(mut s, target).len() < 1_100_000
+        assert mon_num(mon_json(mut s, target), "total") > 0
+    }
+}
+
+test "durations read as in Go" {
+    assert uptime(59 * SECOND) == "59s" && uptime(61 * SECOND) == "1m1s"
+    assert uptime(400 * 86_400 * SECOND + 3_661 * SECOND) == "1y35d1h1m1s"
+    assert round_trip(0) == "0s" && round_trip(999) == "999ns" && round_trip(604_999) == "604µs"
+    assert round_trip(4_999_500) == "4.9995ms" && round_trip(2 * SECOND) == "2s" && round_trip(1_500_000_000) == "1.5s"
+    assert round_trip(3_661 * SECOND) == "1h1m1s" && round_trip(90 * SECOND + 1) == "1m30.000000001s"
+    assert seconds(2 * SECOND) == "2" && seconds(250_000_000) == "0.25"
+}

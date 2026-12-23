@@ -1,0 +1,180 @@
+/// Who may connect and what they may do: nkeys, password checks and subject permissions. Pure.
+namespace nats
+
+priv const USER_PREFIX: u8 = 160
+priv const NKEY_LEN: u64 = 35
+
+/// CRC-16/XMODEM, the checksum at the end of an nkey.
+@overflow(wrap)
+priv fn crc16(data: [u8]) -> u16 {
+    let crc: u16 = 0
+    for byte in data {
+        crc = crc ^ (byte.to_u16() << 8)
+        for _ in 0..8 { crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x1021 } else { crc << 1 } }
+    }
+    crc
+}
+
+/// The Ed25519 key inside a public user nkey (`U...`).
+pub fn nkey_public(text: str) -> Option<[u8; 32]> {
+    // 56 characters are exactly 35 bytes, so there is one way to write each key.
+    if text.len() != 56 { return .None }
+    let .Ok(raw) = (try std.enc.base32_decode_vec(text, .StandardNoPad)) else { return .None }
+    if raw.len() != NKEY_LEN || raw[0] != USER_PREFIX { return .None }
+    if (raw[33].to_u16() | (raw[34].to_u16() << 8)) != crc16(raw.view_of()[0..33]) { return .None }
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = raw[i + 1] }
+    .Some(key)
+}
+
+/// Checks a base64 signature of `nonce`: URL alphabet without padding, or the standard one.
+pub fn signed_by(key: [u8; 32], nonce: str, signature: str) -> bool {
+    let raw: Vec<u8> = match (try std.enc.base64_decode_vec(signature, .UrlNoPad)) {
+        .Ok(bytes) => bytes
+        .Err(_) => (try std.enc.base64_decode_vec(signature, .Standard)).ok() ?? []
+    }
+    raw.len() == 64 && std.crypto.ed25519_verify_bytes(key, nonce, raw.view_of()) == .Valid
+}
+
+/// Compares secrets without telling where they differ.
+pub fn same_secret(expected: str, given: str) -> bool {
+    std.crypto.ct_eq(expected, given)
+}
+
+pub fn is_bcrypt(password: str) -> bool {
+    password.starts_with("$$2a$$") || password.starts_with("$$2b$$") || password.starts_with("$$2x$$") || password.starts_with("$$2y$$")
+}
+
+/// One entry of a subscribe list: a subject, and a queue unless `queue` is empty.
+priv struct Rule {
+    subject: Vec<u8>
+    queue: Vec<u8>
+}
+
+/// A user's permissions in the form the broker checks. Users share theirs among all their clients.
+pub struct Rules {
+    /// Every subject is allowed, whatever `publish_allow` holds.
+    priv publish_any: bool
+    priv publish_allow: Sublist
+    priv publish_deny: Sublist
+    priv subscribe_allow: Vec<Rule>
+    priv subscribe_deny: Vec<Rule>
+    /// `subscribe_deny` again, to filter what a wildcard subscription receives.
+    priv delivery_deny: Sublist
+    pub responses: Option<Responses>
+}
+
+priv fn read_rule(text: str) -> Rule {
+    let a = split_args(text, 0, text.len(), true)
+    Rule {
+        subject: std.bytes.of_str(text[a.from[0]..a.to[0]])
+        queue: if a.count > 1 { std.bytes.of_str(text[a.from[1]..a.to[1]]) } else { [] }
+    }
+}
+
+priv fn list_of(entries: Vec<Rule>, key: std.crypto.SipKey) -> Sublist {
+    let s = Sublist.new(key)
+    for i in 0..entries.len() { let _ = s.insert(entries[i].subject.view_of(), entries[i].queue.view_of(), i.to_u32()) }
+    s
+}
+
+priv fn read_rules(entries: Vec<str>) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    for text in entries { out.push(read_rule(text)) }
+    out
+}
+
+/// `check_config` has already refused invalid subjects.
+pub fn Rules.new(p: Permissions, key: std.crypto.SipKey) -> Rules {
+    let none: Vec<str> = []
+    let deny = read_rules(p.subscribe_deny)
+    Rules {
+        // Leave to answer replaces the leave to publish anywhere.
+        publish_any: p.publish_allow is .None && p.responses is .None
+        publish_allow: list_of(read_rules(p.publish_allow ?? none), key)
+        publish_deny: list_of(read_rules(p.publish_deny), key)
+        subscribe_allow: read_rules(p.subscribe_allow)
+        delivery_deny: list_of(deny, key)
+        subscribe_deny: move deny
+        responses: p.responses
+    }
+}
+
+/// Whether every subject that `inner` matches is also matched by `outer`.
+pub fn covers(outer: [u8], inner: [u8]) -> bool {
+    let i: u64 = 0
+    let o: u64 = 0
+    while o <= outer.len() && i <= inner.len() {
+        let oe = std.bytes.find_byte(outer, o, outer.len(), '.')
+        let ie = std.bytes.find_byte(inner, i, inner.len(), '.')
+        if oe == o || ie == i { return false }
+        let any = oe - o == 1 && outer[o] == '*'
+        if oe - o == 1 && outer[o] == '>' { return true }
+        if ie - i == 1 && inner[i] == '>' { return false }
+        if !any && !std.slice.eq(outer[o..oe], inner[i..ie]) { return false }
+        o = oe + 1
+        i = ie + 1
+    }
+    o > outer.len() && i > inner.len()
+}
+
+/// What a list says about a subscription: a plain entry covers it, an entry with a queue covers its
+/// subject, and one of those also names its queue.
+@derive(Copy)
+priv struct Verdict {
+    plain: bool = false
+    queued: bool = false
+    named: bool = false
+}
+
+priv fn judge(entries: Vec<Rule>, subject: [u8], queue: [u8]) -> Verdict {
+    let v = Verdict {}
+    // No entry speaks of an invalid subject, not even `>`.
+    if has_empty_token(subject) { return v }
+    for r in entries {
+        if !covers(r.subject.view_of(), subject) { continue }
+        if r.queue.is_empty() {
+            v.plain = true
+        } else {
+            v.queued = true
+            if queue.len() > 0 && covers_queue(r.queue.view_of(), queue) { v.named = true }
+        }
+    }
+    v
+}
+
+priv fn covers_queue(pattern: [u8], queue: [u8]) -> bool { std.slice.eq(pattern, queue) || covers(pattern, queue) }
+
+pub fn Rules.may_subscribe(r: Rules, subject: [u8], queue: [u8]) -> bool {
+    if r.subscribe_allow.len() > 0 {
+        let v = judge(r.subscribe_allow, subject, queue)
+        // Entries that name queues decide alone for a queue subscription.
+        if !(if queue.len() > 0 && v.queued { v.named } else { v.plain }) { return false }
+    }
+    let v = judge(r.subscribe_deny, subject, queue)
+    !v.plain && !v.named
+}
+
+/// Whether what a subscription to `subject` receives must be checked again at delivery.
+pub fn Rules.filters(r: Rules, subject: [u8]) -> bool { r.delivery_deny.count > 0 && !valid_literal(subject) }
+
+pub fn Rules.may_receive(mut r: Rules, subject: [u8], queue: [u8]) -> bool {
+    let at = r.delivery_deny.find(subject)
+    if r.delivery_deny.results[at].plain.len() > 0 { return false }
+    if queue.len() > 0 {
+        for g in r.delivery_deny.results[at].groups {
+            if covers_queue(g.name.view_of(), queue) { return false }
+        }
+    }
+    true
+}
+
+pub fn Rules.may_publish(mut r: Rules, subject: [u8]) -> bool {
+    (r.publish_any || lists(mut r.publish_allow, subject)) && !lists(mut r.publish_deny, subject)
+}
+
+priv fn lists(mut s: Sublist, subject: [u8]) -> bool {
+    if s.count == 0 { return false }
+    let at = s.find(subject)
+    s.results[at].plain.len() > 0
+}

@@ -1,0 +1,1184 @@
+/// The server without its sockets: clients, subscriptions and routing. The caller appends received
+/// bytes to `clients[slot].rx`, calls `process`, and writes whatever each `next_dirty` client holds
+/// in `tx`. No service is used and time is an argument, so every rule here can be tested directly.
+namespace nats
+
+priv const HEADER_LINE: str = "NATS/1.0 503\r\nNats-Subject: "
+priv const RTT_INTERVAL_NS: u64 = 3_600_000_000_000
+/// A sent prefix this long is cut from `tx` once it is also half of it.
+priv const COMPACT_AT: u64 = 65_536
+/// Output queued before the caller should write some of it.
+pub const FLUSH_AT: u64 = 1_048_576
+/// Pause of a publisher whose consumer has three quarters of `max_pending` waiting.
+priv const STALL_NS: u64 = 5_000_000
+/// Leaves to answer that a client may hold before the finished ones are looked for.
+priv const LEAVES_MAX: u64 = 4096
+priv const KEEP_CAPACITY: u64 = 1_048_576
+
+@derive(Copy, Eq)
+pub enum Phase {
+    Free
+    Open
+    /// Write what is pending once, then close.
+    Closing
+    /// Close now; nothing more is written.
+    Dropped
+}
+
+pub struct Client {
+    pub rx: std.bytes.Bytes
+    pub tx: std.bytes.Bytes
+    pub tx_off: u64 = 0
+    pub phase: Phase = .Open
+    pub cid: u64
+    pub ip: str
+    /// The peer's port, 0 if unknown. The caller sets it.
+    pub port: u16 = 0
+    pub started: u64
+    pub last_in: u64
+    /// From CONNECT.
+    pub name: str = ""
+    pub lang: str = ""
+    pub version: str = ""
+    /// Who the client authenticated as: a user name or a public nkey, never a secret.
+    pub user: str = ""
+    pub traffic: Traffic
+    /// The last measured round trip, 0 before the first.
+    pub rtt_ns: u64 = 0
+    /// Do not read from this client before then.
+    pub paused_until: u64 = 0
+    /// Why the server ended the connection, empty when the peer left.
+    pub closed_because: str = ""
+    /// The handshake may still come, so no timer runs. The caller ends this with `begin`.
+    pub before_tls: bool = false
+    /// Set once the connection is encrypted.
+    pub tls: Option<TlsInfo> = .None
+    /// When the client could first send CONNECT.
+    priv auth_from: u64
+    priv credentials: Credentials = Credentials {}
+    priv nonce: str
+    /// Index in `Broker.rules`, when the user has permissions.
+    priv rules: Option<u32> = .None
+    /// Reply subjects this client may answer, when its rules give that leave.
+    priv replies: std.SecureMap<Vec<u8>, Leave>
+    priv last_prune: u64 = 0
+    priv dirty: bool = false
+    /// `rx` length below which `process` has nothing to do.
+    priv need: u64 = 0
+    // Until CONNECT says otherwise, a client is verbose and pedantic.
+    priv verbose: bool = true
+    priv pedantic: bool = true
+    priv echo: bool = true
+    priv headers: bool = false
+    priv no_responders: bool = false
+    priv protocol: i64 = 0
+    priv connected: bool = false
+    priv greeted: bool = false
+    /// The message being received was already checked against the pedantic rule.
+    priv warned: bool = false
+    priv subs: Vec<u32>
+    priv next_ping: u64
+    priv last_ping: Option<u64> = .None
+    priv pings_out: u64 = 0
+    /// When output started waiting for the peer, or last moved.
+    priv blocked_since: Option<u64> = .None
+}
+
+/// What monitoring tells about an encrypted connection.
+pub struct TlsInfo {
+    /// `TLS_AES_128_GCM_SHA256`, for instance.
+    pub cipher: str
+    /// The handshake came before `INFO`.
+    pub first: bool
+}
+
+/// As sent in CONNECT. A later CONNECT changes only the fields it names.
+priv struct Credentials {
+    user: str = ""
+    password: str = ""
+    token: str = ""
+    nkey: str = ""
+    signature: str = ""
+}
+
+@derive(Copy)
+priv struct Leave {
+    since: u64
+    used: i64 = 0
+}
+
+priv struct Subscription {
+    /// False once removed; the entry waits in `free_subs`.
+    live: bool = true
+    client: u32
+    subject: Vec<u8>
+    sid: Vec<u8>
+    queue: Vec<u8>
+    place: Place
+    /// What it receives must pass the user's rules once more.
+    filtered: bool
+    /// Index in the client's `subs`.
+    at: u32
+    max: u64 = 0
+    delivered: u64 = 0
+}
+
+/// Messages and payload bytes, `in` meaning received by the server.
+@derive(Copy)
+pub struct Traffic {
+    pub in_msgs: u64 = 0
+    pub in_bytes: u64 = 0
+    pub out_msgs: u64 = 0
+    pub out_bytes: u64 = 0
+}
+
+@derive(Copy)
+pub struct Totals {
+    pub connections: u64 = 0
+    pub traffic: Traffic = Traffic {}
+    pub slow_consumers: u64 = 0
+}
+
+pub struct Broker {
+    pub cfg: Config
+    pub clients: Vec<Client>
+    pub dirty: Vec<u32>
+    pub totals: Totals
+    /// Output queued since the caller last reset it: its cue to flush in the middle of a batch.
+    pub queued: u64 = 0
+    pub open_count: u64 = 0
+    pub server_id: str
+    priv free: Vec<u32>
+    priv subs: Vec<Subscription>
+    priv free_subs: Vec<u32>
+    priv sublist: Sublist
+    /// Subscription ids by client id and sid.
+    priv sids: std.SecureMap<Vec<u8>, u32>
+    priv scratch: std.bytes.Bytes
+    /// Subscriptions that reached their maximum during the current publish.
+    priv spent: Vec<u32>
+    priv random: u64
+    priv key: std.crypto.SipKey
+    /// Makes nonces that nobody else can predict.
+    priv nonce_secret: Vec<u8>
+    priv rules: Vec<Rules>
+    /// For each of `cfg.users`, its place in `rules`.
+    priv user_rules: Vec<Option<u32>>
+    /// A consumer lagged during the current `process`, so its publisher should pause.
+    priv lagging: bool = false
+}
+
+/// `nonce_secret` is 32 random bytes.
+pub fn Broker.new(move cfg: Config, server_id: str, key: std.crypto.SipKey, seed: u64, nonce_secret: [u8]) -> Broker {
+    let rules: Vec<Rules> = []
+    let user_rules: Vec<Option<u32>> = []
+    for user in cfg.users {
+        if user.permissions is .Some(p) {
+            rules.push(Rules.new(p, key))
+            user_rules.push(.Some((rules.len() - 1).to_u32()))
+        } else {
+            user_rules.push(.None)
+        }
+    }
+    Broker {
+        cfg
+        key
+        nonce_secret: nonce_secret.to_vec()
+        rules
+        user_rules
+        clients: []
+        dirty: []
+        totals: Totals {}
+        server_id: server_id.clone()
+        free: []
+        subs: []
+        free_subs: []
+        sublist: Sublist.new(key)
+        sids: std.SecureMap.with_key(key)
+        scratch: std.bytes.Bytes.new()
+        spent: []
+        random: seed | 1
+    }
+}
+
+pub fn Broker.subscription_count(b: Broker) -> u64 { b.sublist.count }
+
+pub fn Broker.client_subscriptions(b: Broker, slot: u64) -> u64 { b.clients[slot].subs.len() }
+
+/// One subscription, for display.
+pub struct SubInfo {
+    pub subject: str
+    pub queue: str
+    pub sid: str
+    pub delivered: u64
+    pub max: u64
+}
+
+/// The `i`th of a client's `client_subscriptions`, in no particular order.
+pub fn Broker.subscription_at(b: Broker, slot: u64, i: u64) -> SubInfo {
+    let sub = b.subs[b.clients[slot].subs[i].to_u64()]
+    SubInfo {
+        subject: std.text.from_utf8_lossy(sub.subject.view_of())
+        queue: std.text.from_utf8_lossy(sub.queue.view_of())
+        sid: std.text.from_utf8_lossy(sub.sid.view_of())
+        delivered: sub.delivered
+        max: sub.max
+    }
+}
+
+priv fn count_in(mut t: Traffic, bytes: u64) {
+    t.in_msgs += 1
+    t.in_bytes += bytes
+}
+
+priv fn count_out(mut t: Traffic, bytes: u64) {
+    t.out_msgs += 1
+    t.out_bytes += bytes
+}
+
+@overflow(wrap)
+priv fn next_random(mut state: u64) -> u64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    state
+}
+
+priv fn mark_dirty(mut clients: Vec<Client>, mut dirty: Vec<u32>, slot: u64) {
+    if !clients[slot].dirty {
+        clients[slot].dirty = true
+        dirty.push(slot.to_u32())
+    }
+}
+
+/// Takes one client whose output or phase changed.
+pub fn Broker.next_dirty(mut b: Broker) -> Option<u64> {
+    let .Ok(id) = (try b.dirty.pop()) else { return .None }
+    let slot = id.to_u64()
+    b.clients[slot].dirty = false
+    .Some(slot)
+}
+
+priv fn Broker.say(mut b: Broker, slot: u64, text: str) {
+    if b.clients[slot].phase is .Open {
+        b.clients[slot].tx.push_str(text)
+        b.queued += text.len()
+        mark_dirty(mut b.clients, mut b.dirty, slot)
+    }
+}
+
+priv fn Broker.say_err(mut b: Broker, slot: u64, text: str) { b.say(slot, "-ERR '$text'\r\n") }
+
+priv fn Broker.say_ok(mut b: Broker, slot: u64) {
+    if b.clients[slot].verbose { b.say(slot, "+OK\r\n") }
+}
+
+priv fn Broker.finish(mut b: Broker, slot: u64, why: str) {
+    if b.clients[slot].phase is .Open {
+        b.clients[slot].phase = .Closing
+        b.clients[slot].closed_because = why.clone()
+        mark_dirty(mut b.clients, mut b.dirty, slot)
+    }
+}
+
+priv fn Broker.refuse(mut b: Broker, slot: u64, text: str) {
+    b.say_err(slot, text)
+    b.finish(slot, text)
+}
+
+@derive(Copy, Eq)
+priv enum InfoKind {
+    Greeting
+    /// The client did not start the handshake that could have come first.
+    LateGreeting
+    AfterConnect
+}
+
+priv fn Broker.info_line(b: Broker, slot: u64, kind: InfoKind) -> str {
+    let after_connect = kind == .AfterConnect
+    let c = b.clients[slot]
+    let name = std.json.encode(if b.cfg.name.len() == 0 { b.server_id.clone() } else { b.cfg.name.clone() })
+    let host = std.json.encode(b.cfg.host)
+    let line = "INFO {\"server_id\":\"${b.server_id}\",\"server_name\":$name,\"version\":\"$PROTOCOL_VERSION\",\"proto\":1,\"go\":\"blood\",\"host\":$host,\"port\":${b.cfg.port},\"headers\":true,\"max_payload\":${b.cfg.max_payload},\"client_id\":${c.cid}"
+    if c.ip.len() > 0 { line.push(",\"client_ip\":\"${c.ip}\"") }
+    // The one sent after CONNECT states the plain rule and has no nonce.
+    if b.auth_required() && (after_connect || b.cfg.no_auth_user.len() == 0) { line.push(",\"auth_required\":true") }
+    if !after_connect && c.nonce.len() > 0 { line.push(",\"nonce\":\"${c.nonce}\"") }
+    if b.cfg.tls is .Some(tls) {
+        let first = kind == .Greeting && tls.handshake_first is .Some(_)
+        if first || !b.cfg.allow_non_tls { line.push(",\"tls_required\":true") }
+        if b.cfg.allow_non_tls { line.push(",\"tls_available\":true") }
+    }
+    if after_connect { line.push(",\"connect_info\":true,\"remote_account\":\"$$G\"") }
+    // The Go server puts a space there.
+    line.push("} \r\n")
+    line
+}
+
+pub fn Broker.auth_required(b: Broker) -> bool {
+    b.cfg.users.len() > 0 || b.cfg.user.len() > 0 || b.cfg.token.len() > 0
+}
+
+priv fn Broker.new_nonce(b: Broker, cid: u64) -> str {
+    for user in b.cfg.users {
+        if user.nkey.len() > 0 {
+            let input = std.bytes.Bytes.new()
+            input.push_bytes(b.nonce_secret.view_of())
+            input.push_u64_le(cid)
+            let digest = std.crypto.sha256(input.view_of())
+            return std.enc.base64_str(digest[0..11], .UrlNoPad)
+        }
+    }
+    ""
+}
+
+/// Registers a connection and queues its `INFO`.
+pub fn Broker.open(mut b: Broker, ip: str, now: u64) -> u64 {
+    b.totals.connections += 1
+    let client = Client {
+        rx: std.bytes.Bytes.new()
+        tx: std.bytes.Bytes.new()
+        cid: b.totals.connections
+        nonce: b.new_nonce(b.totals.connections)
+        replies: std.SecureMap.with_key(b.key)
+        ip: ip.clone()
+        subs: []
+        traffic: Traffic {}
+        started: now
+        auth_from: now
+        before_tls: b.cfg.tls is .Some(_)
+        last_in: now
+        next_ping: now + b.cfg.ping_interval_ns
+    }
+    let slot = match (try b.free.pop()) {
+        .Ok(id) => {
+            b.clients[id.to_u64()] = move client
+            id.to_u64()
+        }
+        .Err(_) => {
+            b.clients.push(move client)
+            b.clients.len() - 1
+        }
+    }
+    b.open_count += 1
+    let full = b.open_count > b.cfg.max_connections
+    // A refusal goes out in clear text, before a first handshake and so without `INFO`.
+    let first = if b.cfg.tls is .Some(tls) { tls.handshake_first is .Some(_) } else { false }
+    if !(full && first) {
+        let line = b.info_line(slot, .Greeting)
+        b.say(slot, line)
+    }
+    if full { b.refuse(slot, "maximum connections exceeded") }
+    slot
+}
+
+/// The connection is ready for the client's CONNECT: encrypted, or to stay in clear text.
+pub fn Broker.begin(mut b: Broker, slot: u64, move tls: Option<TlsInfo>, now: u64) {
+    b.clients[slot].before_tls = false
+    b.clients[slot].tls = tls
+    b.clients[slot].auth_from = now
+    b.clients[slot].next_ping = now + b.cfg.ping_interval_ns
+}
+
+/// Writes `INFO` anew for a client that let the time for a first handshake pass. Nothing may have
+/// been sent to it yet.
+pub fn Broker.greet_late(mut b: Broker, slot: u64) {
+    if !(b.clients[slot].phase is .Open) { return }
+    b.queued -= std.num.min(b.queued, b.clients[slot].tx.len())
+    b.clients[slot].tx.clear()
+    let line = b.info_line(slot, .LateGreeting)
+    b.say(slot, line)
+}
+
+/// Forgets a client and its subscriptions. The slot may be reused at once.
+pub fn Broker.close(mut b: Broker, slot: u64) {
+    if b.clients[slot].phase is .Free { return }
+    b.drop_subs(slot)
+    b.clients[slot].credentials = Credentials {}
+    b.clients[slot].replies.clear()
+    if b.clients[slot].dirty {
+        let id = slot.to_u32()
+        b.dirty.retain { d => d != id }
+        b.clients[slot].dirty = false
+    }
+    b.clients[slot].rx = std.bytes.Bytes.new()
+    b.clients[slot].tx = std.bytes.Bytes.new()
+    b.clients[slot].tx_off = 0
+    b.clients[slot].phase = .Free
+    b.free.push(slot.to_u32())
+    b.open_count -= 1
+}
+
+/// Bytes still missing for the message being received, or 0 if that is not known.
+pub fn Broker.want_read(b: Broker, slot: u64) -> u64 {
+    let have = b.clients[slot].rx.len()
+    if b.clients[slot].need > have { b.clients[slot].need - have + 1 } else { 0 }
+}
+
+/// Records that `n` pending bytes were written.
+pub fn Broker.sent(mut b: Broker, slot: u64, n: u64, now: u64) {
+    b.clients[slot].tx_off += n
+    let off = b.clients[slot].tx_off
+    if off >= b.clients[slot].tx.len() {
+        if b.clients[slot].tx.cap() > KEEP_CAPACITY {
+            b.clients[slot].tx = std.bytes.Bytes.new()
+        } else {
+            b.clients[slot].tx.clear()
+        }
+        b.clients[slot].tx_off = 0
+        b.clients[slot].blocked_since = .None
+        return
+    }
+    if n > 0 || b.clients[slot].blocked_since is .None { b.clients[slot].blocked_since = .Some(now) }
+    if off >= COMPACT_AT && off * 2 >= b.clients[slot].tx.len() {
+        b.clients[slot].tx.consume(off)
+        b.clients[slot].tx_off = 0
+    }
+}
+
+/// How often to call `tick`: a tenth of the shortest delay it watches, and at least once a second.
+pub fn Broker.tick_every(b: Broker) -> u64 {
+    let shortest = std.num.min(b.cfg.ping_interval_ns, b.cfg.write_deadline_ns)
+    if b.auth_required() { shortest = std.num.min(shortest, b.cfg.auth_timeout_ns) }
+    std.num.clamp(shortest / 10, SECOND / 100, SECOND)
+}
+
+/// Timers.
+pub fn Broker.tick(mut b: Broker, now: u64) {
+    for slot in 0..b.clients.len() {
+        if !(b.clients[slot].phase is .Open) { continue }
+        if b.clients[slot].blocked_since is .Some(since) && now >= since + b.cfg.write_deadline_ns {
+            b.drop_slow(slot)
+            continue
+        }
+        if b.clients[slot].before_tls { continue }
+        if b.awaits_auth(slot) && now >= b.clients[slot].auth_from + b.cfg.auth_timeout_ns {
+            b.refuse(slot, "Authentication Timeout")
+            continue
+        }
+        if now >= b.clients[slot].next_ping { b.ping(slot, now) }
+    }
+}
+
+priv fn Broker.drop_slow(mut b: Broker, slot: u64) {
+    b.totals.slow_consumers += 1
+    b.clients[slot].phase = .Dropped
+    b.clients[slot].closed_because = "Slow Consumer"
+    mark_dirty(mut b.clients, mut b.dirty, slot)
+}
+
+priv fn Broker.ping(mut b: Broker, slot: u64, now: u64) {
+    let interval = b.cfg.ping_interval_ns
+    let measured = match b.clients[slot].last_ping {
+        .Some(at) => now - at <= RTT_INTERVAL_NS
+        .None => false
+    }
+    if !measured || now - b.clients[slot].last_in >= interval {
+        if b.clients[slot].pings_out + 1 > b.cfg.max_pings_out {
+            b.refuse(slot, "Stale Connection")
+            return
+        }
+        b.clients[slot].pings_out += 1
+        b.clients[slot].last_ping = .Some(now)
+        b.say(slot, "PING\r\n")
+    }
+    b.clients[slot].next_ping = now + interval
+}
+
+@derive(Copy)
+priv enum Step {
+    /// The message is incomplete; it needs at least this many bytes in all (0: unknown).
+    Wait(u64)
+    /// The next message starts here.
+    At(u64)
+    /// The line is incomplete and what follows this point can be forgotten.
+    Trim(u64)
+    /// The client is closing.
+    Stop
+}
+
+/// Handles the complete messages in the client's `rx`. True when it stopped early because
+/// `FLUSH_AT` bytes wait to be written: flush, set `queued` to 0 and call again.
+pub fn Broker.process(mut b: Broker, slot: u64, now: u64) -> bool {
+    b.clients[slot].last_in = now
+    if b.clients[slot].rx.len() < b.clients[slot].need { return false }
+    // Taken out so that delivery, even to this same client, can borrow the payload.
+    let rx = std.mem.take(mut b.clients[slot].rx)
+    let at: u64 = 0
+    let need: u64 = 0
+    let more = false
+    while at < rx.len() && b.clients[slot].phase is .Open {
+        if b.queued >= FLUSH_AT {
+            more = true
+            break
+        }
+        match b.step(slot, rx.view_of(), at, now) {
+            .At(next) => { at = next }
+            .Wait(n) => {
+                need = n
+                break
+            }
+            .Trim(end) => {
+                rx.truncate(end)
+                break
+            }
+            .Stop => {
+                at = rx.len()
+                break
+            }
+        }
+    }
+    if at >= rx.len() { rx.clear() } else { rx.consume(at) }
+    if b.lagging {
+        b.lagging = false
+        if !b.cfg.no_fast_producer_stall { b.clients[slot].paused_until = now + STALL_NS }
+    }
+    b.clients[slot].need = need
+    b.clients[slot].rx = move rx
+    more
+}
+
+priv fn Broker.step(mut b: Broker, slot: u64, buf: [u8], at: u64, now: u64) -> Step {
+    if b.awaits_auth(slot) && buf[at] != 'C' && buf[at] != 'c' {
+        // Only a named user, not an nkey, may skip CONNECT.
+        if !(b.user_named(b.cfg.no_auth_user) is .Some(_)) || !b.authenticate(slot) {
+            b.refuse(slot, "Authorization Violation")
+            return .Stop
+        }
+        b.clients[slot].connected = true
+    }
+    match next_verb(buf, at) {
+        .More => .Wait(0)
+        .Bad => {
+            b.refuse(slot, "Unknown Protocol Operation")
+            .Stop
+        }
+        .Found { verb, next } => {
+            let from = next
+            while from < buf.len() && is_blank(buf[from]) { from += 1 }
+            let end = std.bytes.find_byte(buf, from, buf.len(), '\n')
+            let to = if end > from && buf[end - 1] == '\r' { end - 1 } else { end }
+            if verb == .Ping || verb == .Pong || verb == .Ok {
+                // The rest of the line means nothing and has no limit, so none of it is kept.
+                if end == buf.len() { return .Trim(next) }
+            } else if to - from > b.cfg.max_control_line {
+                b.refuse(slot, "maximum control line exceeded")
+                return .Stop
+            }
+            if end == buf.len() { return .Wait(0) }
+            let after = end + 1
+            let good = match verb {
+                .Pub => return b.on_pub(slot, buf, at, from, to, after, false, now)
+                .Hpub => return b.on_pub(slot, buf, at, from, to, after, true, now)
+                .Ping => { b.on_ping(slot); true }
+                .Pong => {
+                    b.clients[slot].pings_out = 0
+                    // As in Go, the least that can be told apart from "not measured yet".
+                    if b.clients[slot].last_ping is .Some(sent) { b.clients[slot].rtt_ns = std.num.max(now - sent, 1) }
+                    true
+                }
+                .Ok => true
+                .Sub => b.on_sub(slot, buf, from, to)
+                .Unsub => b.on_unsub(slot, buf, from, to)
+                .Connect => b.on_connect(slot, buf[from..to], now)
+                .Info => (try std.json.Value.parse_bytes(buf[from..to])) is .Ok(_)
+                .Err => false
+            }
+            if !good { b.finish(slot, "Protocol Error") }
+            if b.clients[slot].phase is .Open { .At(after) } else { .Stop }
+        }
+    }
+}
+
+priv fn Broker.on_ping(mut b: Broker, slot: u64) {
+    b.say(slot, "PONG\r\n")
+    if b.clients[slot].connected && !b.clients[slot].greeted {
+        b.clients[slot].greeted = true
+        if b.clients[slot].protocol >= 1 {
+            let line = b.info_line(slot, .AfterConnect)
+            b.say(slot, line)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct BadConnect {}
+
+priv fn Broker.awaits_auth(b: Broker, slot: u64) -> bool { !b.clients[slot].connected && b.auth_required() }
+
+priv fn Broker.user_named(b: Broker, name: str) -> Option<u64> {
+    if name.len() == 0 { return .None }
+    for i in 0..b.cfg.users.len() {
+        if b.cfg.users[i].nkey.len() == 0 && b.cfg.users[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Broker.user_with_nkey(b: Broker, nkey: str) -> Option<u64> {
+    if nkey.len() == 0 { return .None }
+    for i in 0..b.cfg.users.len() {
+        if b.cfg.users[i].nkey == nkey { return .Some(i) }
+    }
+    .None
+}
+
+/// Checks the client's credentials and gives it its rules.
+priv fn Broker.authenticate(mut b: Broker, slot: u64) -> bool {
+    b.clients[slot].rules = .None
+    b.clients[slot].replies.clear()
+    b.clients[slot].user = ""
+    if !b.auth_required() { return true }
+
+    let no_user = b.clients[slot].credentials.user.len() == 0 && b.clients[slot].credentials.password.len() == 0
+        && b.clients[slot].credentials.token.len() == 0
+    // Only a server that has nkeys gives a nonce, and any other ignores the nkey.
+    let no_nkey = b.clients[slot].nonce.len() == 0 || b.clients[slot].credentials.nkey.len() == 0
+    if b.cfg.no_auth_user.len() > 0 && no_user && no_nkey {
+        if b.user_with_nkey(b.cfg.no_auth_user) is .Some(_) { b.clients[slot].credentials.nkey = b.cfg.no_auth_user.clone() }
+        if b.user_named(b.cfg.no_auth_user) is .Some(i) {
+            b.clients[slot].credentials.user = b.cfg.users[i].name.clone()
+            b.clients[slot].credentials.password = b.cfg.users[i].password.clone()
+        }
+    }
+
+    // An nkey comes before a name.
+    if b.clients[slot].nonce.len() > 0 && b.clients[slot].credentials.nkey.len() > 0 {
+        let .Some(i) = b.user_with_nkey(b.clients[slot].credentials.nkey) else { return false }
+        if b.cfg.users[i].nkey != b.cfg.no_auth_user {
+            let .Some(key) = nkey_public(b.cfg.users[i].nkey) else { return false }
+            if !signed_by(key, b.clients[slot].nonce, b.clients[slot].credentials.signature) { return false }
+        }
+        b.admit(slot, i)
+        return true
+    }
+    if b.cfg.users.len() > 0 {
+        let .Some(i) = b.user_named(b.clients[slot].credentials.user) else { return false }
+        if !same_secret(b.cfg.users[i].password, b.clients[slot].credentials.password) { return false }
+        b.admit(slot, i)
+        return true
+    }
+    if b.cfg.token.len() > 0 {
+        b.clients[slot].user = "[REDACTED]"
+        return same_secret(b.cfg.token, b.clients[slot].credentials.token)
+    }
+    if b.clients[slot].credentials.user != b.cfg.user { return false }
+    if !same_secret(b.cfg.password, b.clients[slot].credentials.password) { return false }
+    b.clients[slot].user = b.cfg.user.clone()
+    true
+}
+
+priv fn Broker.admit(mut b: Broker, slot: u64, i: u64) {
+    b.clients[slot].rules = b.user_rules[i]
+    b.clients[slot].user = if b.cfg.users[i].nkey.len() > 0 { b.cfg.users[i].nkey.clone() } else { b.cfg.users[i].name.clone() }
+}
+
+/// The last entry called `key` in any letter case, as Go's `encoding/json` finds it.
+priv fn field_of(v: std.json.Value, key: str) -> Option<view std.json.Value> {
+    match v {
+        .Object { keys, values } => loop (i: u64 = keys.len()) {
+            if i == 0 { break .None }
+            else if std.text.eq_fold(keys.get(i - 1), key) { break .Some(values.get(i - 1)) }
+            else { continue(i - 1) }
+        }
+        _ => .None
+    }
+}
+
+priv fn flag_of(v: std.json.Value, key: str, current: bool) -> bool fails { BadConnect } {
+    let .Some(field) = field_of(v, key) else { return current }
+    if field.is_null() { return current }
+    if field.as_bool() is .Some(on) { on } else { fail BadConnect {} }
+}
+
+priv fn text_of(v: std.json.Value, key: str, current: str) -> str fails { BadConnect } {
+    let .Some(field) = field_of(v, key) else { return current.clone() }
+    if field.is_null() { return current.clone() }
+    if field.as_str() is .Some(text) { text } else { fail BadConnect {} }
+}
+
+/// Applies a CONNECT to the client. The answer is the `account` it asked for, if any.
+priv fn read_connect(mut c: Client, json: [u8]) -> bool fails { BadConnect } {
+    // Go reads a wrong UTF-8 byte inside a string as U+FFFD.
+    let v = std.json.Value.parse(std.text.from_utf8_lossy(json)) catch { std.json.Bad { .. } => fail BadConnect {} }
+    if v.is_null() { return false }
+    if !v.is_object() { fail BadConnect {} }
+    let verbose = flag_of(v, "verbose", c.verbose)?
+    let pedantic = flag_of(v, "pedantic", c.pedantic)?
+    let echo = flag_of(v, "echo", c.echo)?
+    let headers = flag_of(v, "headers", c.headers)?
+    let no_responders = flag_of(v, "no_responders", c.no_responders)?
+    let new_account = flag_of(v, "new_account", false)?
+    let _ = flag_of(v, "tls_required", false)?
+    let _ = text_of(v, "jwt", "")?
+    let name = text_of(v, "name", c.name)?
+    let lang = text_of(v, "lang", c.lang)?
+    let version = text_of(v, "version", c.version)?
+    let credentials = Credentials {
+        user: text_of(v, "user", c.credentials.user)?
+        password: text_of(v, "pass", c.credentials.password)?
+        token: text_of(v, "auth_token", c.credentials.token)?
+        nkey: text_of(v, "nkey", c.credentials.nkey)?
+        signature: text_of(v, "sig", c.credentials.signature)?
+    }
+    for key in ["import", "export"] {
+        if field_of(v, key) is .Some(field) && !field.is_null() && !field.is_object() { fail BadConnect {} }
+    }
+    let account = text_of(v, "account", "")?
+    let protocol = c.protocol
+    if field_of(v, "protocol") is .Some(field) && !field.is_null() {
+        let .Some(n) = field.as_i64() else { fail BadConnect {} }
+        protocol = n
+    }
+    c.name = name
+    c.lang = lang
+    c.version = version
+    c.credentials = credentials
+    c.verbose = verbose
+    c.pedantic = pedantic
+    c.echo = echo
+    c.headers = headers
+    c.no_responders = no_responders
+    c.protocol = protocol
+    new_account || account.len() > 0
+}
+
+priv fn Broker.on_connect(mut b: Broker, slot: u64, json: [u8], now: u64) -> bool {
+    let wants_account = read_connect(mut b.clients[slot], json) catch { BadConnect {} => return false }
+    if b.clients[slot].connected { b.drop_subs(slot) }
+    b.clients[slot].connected = true
+    // A first estimate, until a PONG gives the real one.
+    b.clients[slot].rtt_ns = std.num.max(now - b.clients[slot].started, 1)
+
+    let first = std.num.min(b.cfg.ping_interval_ns, 2 * SECOND)
+    b.clients[slot].next_ping = now + first + next_random(mut b.random) % (first / 5 + 1)
+
+    if !b.authenticate(slot) || wants_account {
+        b.refuse(slot, "Authorization Violation")
+        return true
+    }
+    if b.clients[slot].protocol < 0 || b.clients[slot].protocol > 1 {
+        b.refuse(slot, "invalid client protocol")
+        return true
+    }
+    if b.clients[slot].no_responders && !b.clients[slot].headers {
+        b.refuse(slot, "no responders requires headers support")
+        return true
+    }
+    b.say_ok(slot)
+    true
+}
+
+priv fn sid_key(mut out: std.bytes.Bytes, cid: u64, sid: [u8]) {
+    out.clear()
+    out.push_u64_le(cid)
+    out.push_bytes(sid)
+}
+
+priv fn Broker.find_sub(mut b: Broker, slot: u64, sid: [u8]) -> Option<u32> {
+    sid_key(mut b.scratch, b.clients[slot].cid, sid)
+    if b.sids.index_of_slice_opt(b.scratch.view_of()) is .Some(i) {
+        .Some(b.sids.values_view()[i])
+    } else {
+        .None
+    }
+}
+
+priv fn Broker.on_sub(mut b: Broker, slot: u64, buf: [u8], from: u64, to: u64) -> bool {
+    let a = split_args(buf, from, to, true)
+    if a.count != 2 && a.count != 3 { return false }
+    let last = a.count - 1
+    let subject = buf[a.from[0]..a.to[0]]
+    let sid = buf[a.from[last]..a.to[last]]
+    let queue = if a.count == 3 { buf[a.from[1]..a.to[1]] } else { buf[0..0] }
+
+    let filtered = false
+    let allowed = !std.slice.eq(queue, b"_sys_")
+    if b.clients[slot].rules is .Some(n) {
+        allowed = allowed && b.rules[n.to_u64()].may_subscribe(subject, queue)
+        filtered = b.rules[n.to_u64()].filters(subject)
+    }
+    if !allowed {
+        let using = if queue.len() > 0 { " using queue ${quoted(queue)}" } else { "" }
+        b.say_err(slot, "Permissions Violation for Subscription to ${quoted(subject)}$using")
+        return true
+    }
+    if b.cfg.max_sub_tokens > 0 && count_tokens(subject) > b.cfg.max_sub_tokens {
+        b.say_err(slot, "Permissions Violation for Subscription to ${quoted(subject)}, too many tokens")
+        return true
+    }
+    if b.cfg.max_subscriptions > 0 && b.clients[slot].subs.len() >= b.cfg.max_subscriptions {
+        b.say_err(slot, "maximum subscriptions exceeded")
+        return true
+    }
+
+    // A sid already in use keeps its first subscription.
+    if !(b.find_sub(slot, sid) is .Some(_)) {
+        let spare = b.free_subs.len()
+        let id = if spare > 0 { b.free_subs[spare - 1] } else { b.subs.len().to_u32() }
+        let .Some(place) = b.sublist.insert(subject, queue, id) else {
+            b.say_err(slot, "Invalid Subject")
+            return true
+        }
+        let sub = Subscription {
+            client: slot.to_u32()
+            subject: subject.to_vec()
+            sid: sid.to_vec()
+            queue: queue.to_vec()
+            place
+            filtered
+            at: b.clients[slot].subs.len().to_u32()
+        }
+        if (try b.free_subs.pop()) is .Ok(_) { b.subs[id.to_u64()] = move sub } else { b.subs.push(move sub) }
+        b.clients[slot].subs.push(id)
+        sid_key(mut b.scratch, b.clients[slot].cid, sid)
+        b.sids.insert(b.scratch.view_of().to_vec(), id)
+    }
+    b.say_ok(slot)
+    true
+}
+
+priv fn count_tokens(subject: [u8]) -> u64 {
+    let n: u64 = 1
+    for c in subject { if c == '.' { n += 1 } }
+    n
+}
+
+priv fn Broker.on_unsub(mut b: Broker, slot: u64, buf: [u8], from: u64, to: u64) -> bool {
+    let a = split_args(buf, from, to, true)
+    if a.count != 1 && a.count != 2 { return false }
+    let max = if a.count == 2 { parse_size(buf[a.from[1]..a.to[1]]) ?? 0 } else { 0 }
+    if b.find_sub(slot, buf[a.from[0]..a.to[0]]) is .Some(id) {
+        let i = id.to_u64()
+        if max > b.subs[i].delivered { b.subs[i].max = max } else { b.remove_sub(id) }
+    }
+    b.say_ok(slot)
+    true
+}
+
+priv fn Broker.remove_sub(mut b: Broker, id: u32) {
+    let i = id.to_u64()
+    if !b.subs[i].live { return }
+    b.subs[i].live = false
+    let sid = std.mem.take(mut b.subs[i].sid)
+    let queue = std.mem.take(mut b.subs[i].queue)
+    if b.sublist.remove(b.subs[i].place, queue.view_of()) is .Some(moved) {
+        b.subs[moved.to_u64()].place = b.subs[i].place
+    }
+    let slot = b.subs[i].client.to_u64()
+    sid_key(mut b.scratch, b.clients[slot].cid, sid.view_of())
+    let _ = b.sids.remove(b.scratch.view_of().to_vec())
+    let at = b.subs[i].at.to_u64()
+    let last = b.clients[slot].subs.len() - 1
+    let moved = b.clients[slot].subs[last]
+    b.clients[slot].subs[at] = moved
+    b.subs[moved.to_u64()].at = at.to_u32()
+    b.clients[slot].subs.truncate(last)
+    b.free_subs.push(id)
+}
+
+priv fn Broker.drop_subs(mut b: Broker, slot: u64) {
+    while b.clients[slot].subs.len() > 0 {
+        let id = b.clients[slot].subs[b.clients[slot].subs.len() - 1]
+        b.remove_sub(id)
+    }
+}
+
+/// Whether Go's `%q` escapes this character above ASCII: spaces, invisible marks, private use.
+priv fn invisible(c: u32) -> bool {
+    c <= 0xA0 || c == 0xAD || c == 0x1680 || c == 0x180E || (c >= 0x2000 && c <= 0x200F)
+        || (c >= 0x2028 && c <= 0x202F) || (c >= 0x205F && c <= 0x206F) || c == 0x3000
+        || (c >= 0xE000 && c <= 0xF8FF) || c == 0xFEFF || (c >= 0xFFF0 && c <= 0xFFFB) || c >= 0xE0000
+}
+
+/// `text` between double quotes with Go's `%q` escapes.
+priv fn quoted(text: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        let size: u64 = if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+        let whole = i + size <= text.len() && std.bytes.is_valid_utf8(text[i..i + size])
+        if size > 1 && whole {
+            let code = std.text.scalar_at(std.text.from_utf8_lossy(text[i..i + size]), 0)
+            if !invisible(code) {
+                out.push_bytes(text[i..i + size])
+            } else if code < 0x10000 {
+                out.push_str("\\u")
+                out.push_hex(code.to_u64(), 4, .Lower)
+            } else {
+                out.push_str("\\U")
+                out.push_hex(code.to_u64(), 8, .Lower)
+            }
+            i += size
+            continue
+        }
+        i += 1
+        match c {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            7 => out.push_str("\\a")
+            8 => out.push_str("\\b")
+            9 => out.push_str("\\t")
+            11 => out.push_str("\\v")
+            12 => out.push_str("\\f")
+            13 => out.push_str("\\r")
+            _ => {
+                if c < ' ' || c >= 127 {
+                    out.push_str("\\x")
+                    out.push_hex(c.to_u64(), 2, .Lower)
+                } else {
+                    out.push_byte(c)
+                }
+            }
+        }
+    }
+    out.push_byte('"')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn starts(text: [u8], prefix: [u8]) -> bool {
+    text.len() >= prefix.len() && std.slice.eq(text[0..prefix.len()], prefix)
+}
+
+priv fn gateway_reply(subject: [u8]) -> bool {
+    (subject.len() > 5 && starts(subject, b"_GR_.")) || (subject.len() > 4 && starts(subject, b"$GR."))
+}
+
+priv fn reserved_reply(reply: [u8]) -> bool {
+    starts(reply, b"_R_.") || (reply.len() > 4 && starts(reply, b"$JS.")) || gateway_reply(reply)
+}
+
+/// `PUB subject [reply] size` or `HPUB subject [reply] header-size size`, then the payload.
+priv fn Broker.on_pub(mut b: Broker, slot: u64, buf: [u8], at: u64, from: u64, to: u64, body: u64, with_header: bool, now: u64) -> Step {
+    if with_header && !b.clients[slot].headers {
+        b.finish(slot, "Protocol Error")
+        return .Stop
+    }
+    let a = split_args(buf, from, to, false)
+    let sizes: u64 = if with_header { 2 } else { 1 }
+    if a.count != sizes + 1 && a.count != sizes + 2 {
+        b.finish(slot, "Protocol Error")
+        return .Stop
+    }
+    let last = a.count - 1
+    let subject = buf[a.from[0]..a.to[0]]
+    let reply = if a.count == sizes + 2 { buf[a.from[1]..a.to[1]] } else { buf[0..0] }
+    let size_text = buf[a.from[last]..a.to[last]]
+    let header_text = if with_header { buf[a.from[last - 1]..a.to[last - 1]] } else { buf[0..0] }
+    let header: Option<u64> = if with_header { parse_size(header_text) } else { .Some(0) }
+    let (.Some(header_len), .Some(size)) = (header, parse_size(size_text)) else {
+        b.finish(slot, "Protocol Error")
+        return .Stop
+    }
+    if header_len > size {
+        b.finish(slot, "Protocol Error")
+        return .Stop
+    }
+    if size > b.cfg.max_payload {
+        b.refuse(slot, "Maximum Payload Violation")
+        return .Stop
+    }
+
+    let end = body + size
+    let have = buf.len()
+    // A wrong terminator is refused as soon as it is seen.
+    let broken = (have > end && buf[end] != '\r') || (have > end + 1 && buf[end + 1] != '\n')
+    if b.clients[slot].pedantic && !b.clients[slot].warned && !valid_literal(subject) {
+        b.say_err(slot, "Invalid Publish Subject")
+    }
+    b.clients[slot].warned = have < end + 2 && !broken
+    // Waiting for the byte after the payload, not for both, refuses a wrong one at once.
+    if b.clients[slot].warned { return .Wait(std.num.max(end + 1, have + 1) - at) }
+    if broken {
+        b.refuse(slot, "Unknown Protocol Operation")
+        return .Stop
+    }
+    count_in(mut b.totals.traffic, size)
+    count_in(mut b.clients[slot].traffic, size)
+
+    if gateway_reply(subject) || !b.may_publish(slot, subject, now) || starts(subject, b"$NRG.") {
+        b.say_err(slot, "Permissions Violation for Publish to ${quoted(subject)}")
+    } else if reserved_reply(reply) {
+        b.say_err(slot, "Permissions Violation for Publish with Reply of ${quoted(reply)}")
+    } else {
+        b.say_ok(slot)
+        b.route(slot, subject, reply, header_text, size_text, header_len, buf[body..end], now)
+    }
+    .At(end + 2)
+}
+
+priv fn Broker.may_publish(mut b: Broker, slot: u64, subject: [u8], now: u64) -> bool {
+    let .Some(n) = b.clients[slot].rules else { return true }
+    may_send(mut b.rules[n.to_u64()], mut b.clients[slot], subject, now)
+}
+
+/// Whether the rules allow `subject`, or a leave to answer does; that uses the leave once.
+priv fn may_send(mut rules: Rules, mut c: Client, subject: [u8], now: u64) -> bool {
+    if rules.may_publish(subject) { return true }
+    let .Some(limit) = rules.responses else { return false }
+    let .Some(i) = c.replies.index_of_slice_opt(subject) else { return false }
+    let leave = c.replies.values_view()[i]
+    leave.used += 1
+    if spent_leave(leave, limit, now, 0) {
+        let _ = c.replies.remove(subject.to_vec())
+        return false
+    }
+    c.replies.insert(subject.to_vec(), leave)
+    true
+}
+
+/// Whether a leave is over once `more` further uses are counted.
+priv fn spent_leave(leave: Leave, limit: Responses, now: u64, more: i64) -> bool {
+    (limit.max > 0 && leave.used + more > limit.max)
+        || (limit.expires_ns > 0 && now - leave.since > limit.expires_ns.to_u64())
+}
+
+/// Lets a client answer on `reply`, unless its rules already do.
+priv fn grant_reply(mut rules: Rules, mut c: Client, reply: [u8], now: u64) {
+    let .Some(limit) = rules.responses else { return }
+    if may_send(mut rules, mut c, reply, now) { return }
+    c.replies.insert(reply.to_vec(), Leave { since: now })
+    if c.replies.len() < LEAVES_MAX && now - c.last_prune < SECOND { return }
+    c.last_prune = now
+    let over: Vec<Vec<u8>> = []
+    for i in 0..c.replies.len() {
+        if spent_leave(c.replies.values_view()[i], limit, now, 1) { over.push(c.replies.keys_view()[i].clone()) }
+    }
+    for subject in over { let _ = c.replies.remove(subject.clone()) }
+}
+
+priv fn Broker.route(
+    mut b: Broker,
+    slot: u64,
+    subject: [u8],
+    reply: [u8],
+    header_text: [u8],
+    size_text: [u8],
+    header_len: u64,
+    payload: [u8],
+    now: u64,
+) {
+    let from = slot.to_u32()
+    let found = b.sublist.find(subject)
+    let delivered = false
+    for id in b.sublist.results[found].plain {
+        if deliver(mut b.clients, mut b.subs, mut b.rules, mut b.dirty, mut b.spent, mut b.totals, mut b.queued, mut b.lagging, b.cfg.max_pending, from, id, subject, reply, header_text, size_text, header_len, payload, now) {
+            delivered = true
+        }
+    }
+    for group in b.sublist.results[found].groups {
+        let n = group.subs.len()
+        let start = if n > 1 { next_random(mut b.random) % n } else { 0 }
+        for i in 0..n {
+            let id = group.subs[(start + i) % n]
+            if deliver(mut b.clients, mut b.subs, mut b.rules, mut b.dirty, mut b.spent, mut b.totals, mut b.queued, mut b.lagging, b.cfg.max_pending, from, id, subject, reply, header_text, size_text, header_len, payload, now) {
+                delivered = true
+                break
+            }
+        }
+    }
+    while (try b.spent.pop()).ok() is .Some(id) { b.remove_sub(id) }
+    if !delivered && reply.len() > 0 && b.clients[slot].no_responders { b.no_responders(slot, subject, reply) }
+}
+
+/// Queues one message for subscription `id`. False when it cannot take it: a closing client, or
+/// the publisher itself with echo off.
+priv fn deliver(
+    mut clients: Vec<Client>,
+    mut subs: Vec<Subscription>,
+    mut rules: Vec<Rules>,
+    mut dirty: Vec<u32>,
+    mut spent: Vec<u32>,
+    mut totals: Totals,
+    mut queued: u64,
+    mut lagging: bool,
+    max_pending: u64,
+    from: u32,
+    id: u32,
+    subject: [u8],
+    reply: [u8],
+    header_text: [u8],
+    size_text: [u8],
+    header_len: u64,
+    payload: [u8],
+    now: u64,
+) -> bool {
+    let i = id.to_u64()
+    if !subs[i].live { return false }
+    let slot = subs[i].client.to_u64()
+    if !(clients[slot].phase is .Open) || (subs[i].client == from && !clients[slot].echo) { return false }
+    if clients[slot].rules is .Some(n) {
+        let r = n.to_u64()
+        if subs[i].filtered && !rules[r].may_receive(subject, subs[i].queue.view_of()) { return false }
+        if reply.len() > 0 { grant_reply(mut rules[r], mut clients[slot], reply, now) }
+    }
+    subs[i].delivered += 1
+    if subs[i].max > 0 && subs[i].delivered >= subs[i].max { spent.push(id) }
+
+    let before = clients[slot].tx.len()
+    let with_header = header_len > 0 && clients[slot].headers
+    clients[slot].tx.push_str(if with_header { "HMSG " } else { "MSG " })
+    clients[slot].tx.push_bytes(subject)
+    clients[slot].tx.push_byte(' ')
+    clients[slot].tx.push_bytes(subs[i].sid.view_of())
+    clients[slot].tx.push_byte(' ')
+    if reply.len() > 0 {
+        clients[slot].tx.push_bytes(reply)
+        clients[slot].tx.push_byte(' ')
+    }
+    let skip: u64 = 0
+    if with_header {
+        clients[slot].tx.push_bytes(header_text)
+        clients[slot].tx.push_byte(' ')
+        clients[slot].tx.push_bytes(size_text)
+    } else if header_len > 0 {
+        skip = header_len
+        clients[slot].tx.push_u64(payload.len() - header_len)
+    } else {
+        clients[slot].tx.push_bytes(size_text)
+    }
+    clients[slot].tx.push_str("\r\n")
+    clients[slot].tx.push_bytes(payload[skip..payload.len()])
+    clients[slot].tx.push_str("\r\n")
+
+    count_out(mut totals.traffic, payload.len() - skip)
+    count_out(mut clients[slot].traffic, payload.len() - skip)
+    queued += clients[slot].tx.len() - before
+    let pending = clients[slot].tx.len() - clients[slot].tx_off
+    if pending > max_pending / 4 * 3 { lagging = true }
+    if pending > max_pending {
+        totals.slow_consumers += 1
+        clients[slot].phase = .Dropped
+        clients[slot].closed_because = "Slow Consumer"
+    }
+    mark_dirty(mut clients, mut dirty, slot)
+    true
+}
+
+/// Tells a requester that nobody listens, on its own subscription to `reply`.
+priv fn Broker.no_responders(mut b: Broker, slot: u64, subject: [u8], reply: [u8]) {
+    let found = b.sublist.find(reply)
+    let sid: Vec<u8> = []
+    for id in b.sublist.results[found].plain {
+        if b.subs[id.to_u64()].client.to_u64() == slot {
+            sid = b.subs[id.to_u64()].sid.clone()
+            break
+        }
+    }
+    if sid.len() == 0 { return }
+    // The header block is `HEADER_LINE`, the subject and two line ends.
+    let size = HEADER_LINE.len() + subject.len() + 4
+    let out = std.bytes.Bytes.new()
+    out.push_str("HMSG ")
+    out.push_bytes(reply)
+    out.push_byte(' ')
+    out.push_bytes(sid.view_of())
+    out.push_str(" $size $size\r\n")
+    out.push_str(HEADER_LINE)
+    out.push_bytes(subject)
+    out.push_str("\r\n\r\n\r\n")
+    b.clients[slot].tx.push_bytes(out.view_of())
+    b.queued += out.len()
+    mark_dirty(mut b.clients, mut b.dirty, slot)
+}

@@ -1,0 +1,213 @@
+namespace nats
+
+priv struct Spelled {
+    word: str
+    verb: Verb
+    /// Whether a blank must follow the word.
+    spaced: bool
+}
+
+priv fn spelled() -> Vec<Spelled> {
+    [
+        Spelled { word: "CONNECT", verb: .Connect, spaced: false },
+        Spelled { word: "INFO", verb: .Info, spaced: false },
+        Spelled { word: "PING", verb: .Ping, spaced: false },
+        Spelled { word: "PONG", verb: .Pong, spaced: false },
+        Spelled { word: "+OK", verb: .Ok, spaced: false },
+        Spelled { word: "PUB", verb: .Pub, spaced: true },
+        Spelled { word: "HPUB", verb: .Hpub, spaced: true },
+        Spelled { word: "SUB", verb: .Sub, spaced: true },
+        Spelled { word: "UNSUB", verb: .Unsub, spaced: true },
+        Spelled { word: "-ERR", verb: .Err, spaced: true },
+    ]
+}
+
+priv fn args_of(line: str) -> Vec<str> {
+    let buf: [u8] = line
+    let args = split_args(buf, 0, buf.len(), false)
+    let out: Vec<str> = []
+    for i in 0..args.count { out.push(line[args.from[i]..args.to[i]].clone()) }
+    out
+}
+
+test "every verb is found, and at any offset" {
+    for v in spelled() {
+        let n = v.word.len()
+        let line = "${v.word} x"
+        assert next_verb(line, 0) == .Found { verb: v.verb, next: if v.spaced { n + 1 } else { n } }
+        let later = "ab${v.word}\tx"
+        assert next_verb(later, 2) == .Found { verb: v.verb, next: if v.spaced { n + 3 } else { n + 2 } }
+    }
+}
+
+test "a verb split at any byte asks for more until it is whole" {
+    for v in spelled() {
+        let line = "${v.word} "
+        let whole = if v.spaced { line.len() } else { v.word.len() }
+        for cut in 0..whole { assert next_verb(line[0..cut], 0) == .More }
+        assert next_verb(line[0..whole], 0) == .Found { verb: v.verb, next: whole }
+        // At the end of a longer buffer too.
+        let at: u64 = 6
+        let later = "PING\r\n${v.word} "
+        for cut in 0..whole { assert next_verb(later[0..at + cut], at) == .More }
+        assert next_verb(later, at) == .Found { verb: v.verb, next: at + whole }
+    }
+}
+
+test "verbs ignore case, letter by letter" {
+    for v in spelled() {
+        let n = v.word.len()
+        for mask: u64 in 0..(1u64 << n) {
+            let word: Vec<u8> = []
+            for i in 0..n {
+                let c = v.word.byte(i)
+                word.push(if (mask >> i) & 1 == 1 && c >= 'A' && c <= 'Z' { c + 32 } else { c })
+            }
+            word.push(' ')
+            assert next_verb(word, 0) is .Found { verb, .. } && verb == v.verb
+        }
+    }
+}
+
+/// Whether `prefix` can still grow into a verb.
+priv fn is_verb_prefix(prefix: [u8]) -> bool {
+    for v in spelled() {
+        let line = "${v.word} "
+        let whole: [u8] = line
+        if prefix.len() <= whole.len() {
+            let same = true
+            for i in 0..prefix.len() { if upper(prefix[i]) != whole[i] { same = false } }
+            if same { return true }
+        }
+    }
+    false
+}
+
+test "a wrong byte is refused as soon as it arrives" {
+    for v in spelled() {
+        for at in 0..v.word.len() {
+            for c: u64 in 0..256 {
+                let head: Vec<u8> = std.bytes.of_str(v.word[0..at])
+                head.push(c.to_u8())
+                assert (next_verb(head, 0) == .Bad) == !is_verb_prefix(head)
+            }
+        }
+    }
+}
+
+test "only a blank may follow a verb that takes arguments" {
+    for v in spelled() {
+        for c: u64 in 0..256 {
+            let line: Vec<u8> = std.bytes.of_str(v.word)
+            line.push(c.to_u8())
+            let step = next_verb(line, 0)
+            if v.spaced && !is_blank(c.to_u8()) {
+                assert step == .Bad
+            } else {
+                assert step is .Found { verb, .. } && verb == v.verb
+            }
+        }
+    }
+}
+
+// parser_test.go, TestShouldFail and TestParseMsgSpace: the cases the verb alone decides.
+test "the Go server's bad verbs" {
+    let bad: Vec<str> = [
+        "xxx", "Px", "PIx", "PINx", " PING", "POx", "PONx", "+x", "+Ox", "-x", "-Ex", "-ERx", "-ERRx",
+        "Cx", "COx", "CONx", "CONNx", "CONNEx", "CONNECx", "PUx", "Sx", "SUx", "SUB\r\n",
+        "Ux", "UNx", "UNSx", "UNSUx", "UNSUBx", "UNSUBUNSUB 1\r\n", "UNSUB_2\r\n", "UNSUB_\t2\r\n",
+        "UNSUB\r\n", "Ix", "INx", "INFx", "M", "MSG foo 1 2\r\n", "RS+ foo", "LS+ foo", "A+ foo",
+        "HMSG foo 1 2\r\n", "\r\n", "\n", "\0",
+    ]
+    for line in bad { assert next_verb(line, 0) == .Bad }
+}
+
+// parser_test.go, TestParsePubArg and TestParseHeaderPubArg.
+test "arguments are split on runs of blanks" {
+    let two: Vec<str> = [
+        "foo 22", " foo 22", "foo 22 ", "foo   22", " foo   22 ", "foo\t22", "\tfoo\t22", "foo\t22\t",
+        "foo\t\t\t22", "\tfoo\t\t\t22\t", "\t \tfoo\t \t \t\t\t22\t \t",
+    ]
+    for line in two { assert args_of(line) == ["foo", "22"] }
+    let three: Vec<str> = [
+        "foo bar 22", " foo bar 22", "foo bar 22 ", "foo  bar  22", "  foo   bar  22  ", "foo\tbar\t22",
+        "\tfoo\tbar\t22\t", "foo\t\tbar\t\t22", "\t \tfoo\t \t \tbar\t \t22\t \t",
+    ]
+    for line in three { assert args_of(line) == ["foo", "bar", "22"] }
+    let four: Vec<str> = [
+        "foo bar 11 22", "  foo   bar  11   22  ", "foo\tbar\t11\t\t22\t ", "\t \tfoo\t \t \tbar\t \t11\t 22\t \t",
+    ]
+    for line in four { assert args_of(line) == ["foo", "bar", "11", "22"] }
+    assert args_of("a 2") == ["a", "2"]
+}
+
+test "no argument, and more than a verb takes" {
+    assert args_of("").is_empty()
+    assert args_of(" \t ").is_empty()
+    assert args_of("1 2 3 4 5") == ["1", "2", "3", "4", "5"]
+    assert args_of("1 2 3 4 5 6 7") == ["1", "2", "3", "4", "5"]
+}
+
+test "arguments stay inside the given range" {
+    let line: [u8] = "PUB foo 22\r\nxx yy"
+    let args = split_args(line, 4, 10, false)
+    assert args.count == 2
+    assert args.from[0] == 4 && args.to[0] == 7
+    assert args.from[1] == 8 && args.to[1] == 10
+    assert split_args(line, 5, 5, false).count == 0
+}
+
+// client.go, splitArg (SUB, UNSUB) against processPub.
+test "a carriage return separates only where asked" {
+    let line: [u8] = "foo\rq \r 1"
+    let sub = split_args(line, 0, line.len(), true)
+    assert sub.count == 3
+    assert sub.from[1] == 4 && sub.to[1] == 5 && sub.from[2] == 8 && sub.to[2] == 9
+    let publish = split_args(line, 0, line.len(), false)
+    assert publish.count == 3
+    assert publish.from[0] == 0 && publish.to[0] == 5 && publish.from[1] == 6 && publish.to[1] == 7
+}
+
+test "sizes" {
+    assert parse_size("0") == .Some(0)
+    assert parse_size("007") == .Some(7)
+    assert parse_size("12345678") == .Some(12_345_678)
+    assert parse_size("999999999") == .Some(999_999_999)
+    let bad: Vec<str> = [
+        "", "1000000000", "0000000001", "2222222222222222", "12345invalid678", "-1", "+1", " 1", "1 ", "1.0", "0x1",
+        "/", ":", "3333333333333333333333333333333333333333333333333333333333333333",
+    ]
+    for digits in bad { assert parse_size(digits) is .None }
+}
+
+/// Wildcard characters inside a longer token.
+priv fn odd_literals() -> Vec<str> {
+    [
+        "foo*", "foo**", "foo.**", "foo*bar", "foo.*bar", "foo*.bar", "*bar", "foo>", "foo>>", "foo.>>", "foo>bar",
+        "foo.>bar", "foo>.bar", ">bar", "foo.***.bar", "foo.>>>.bar",
+    ]
+}
+
+priv fn empty_tokens() -> Vec<str> {
+    ["", ".", "..", ".foo", "..foo", "foo.", "foo..", "foo..bar", "foo...bar", "foo.bar..baz", "*..>", "foo.>."]
+}
+
+// sublist_test.go, TestSublistValidSubjects.
+test "subjects a client may subscribe to" {
+    let good: Vec<str> = ["foo", "a", "foo.bar", "foo.bar.*", "foo.bar.>", "*", ">", "*.*", "*.>", "foo.*.bar"]
+    for s in good { assert valid_filter(s) }
+    for s in odd_literals() { assert valid_filter(s) }
+    for s in empty_tokens() { assert !valid_filter(s) }
+    let bad: Vec<str> = [">.bar", "foo.>.bar", ">.>", ">.*"]
+    for s in bad { assert !valid_filter(s) }
+}
+
+// sublist_test.go, TestSublistValidLiteralSubjects.
+test "subjects without a wildcard" {
+    let good: Vec<str> = ["foo", "a", "foo.bar", "a.b.c.d.e.f"]
+    for s in good { assert valid_literal(s) }
+    for s in odd_literals() { assert valid_literal(s) }
+    for s in empty_tokens() { assert !valid_literal(s) }
+    let bad: Vec<str> = ["*", ">", "foo.bar.*", "foo.bar.>", "*.foo", "foo.*.bar", ">.bar"]
+    for s in bad { assert !valid_literal(s) }
+}

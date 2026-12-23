@@ -1,0 +1,279 @@
+/// Cases marked with a name in parentheses come from nats-server's conf/parse_test.go and lex_test.go.
+namespace nats
+
+/// A value as JSON with sorted keys.
+priv fn conf_json(t: ConfTree, slots: Vec<ConfSlot>, list: bool, depth: u64) -> str {
+    if depth > 70 { return "too deep" }
+    let parts: Vec<str> = []
+    for slot in slots {
+        let value = match t.values[slot.value.to_u64()] {
+            .Text(s) => std.json.encode(s)
+            .Int(n) => "$n"
+            .Real(x) => "$x"
+            .Flag(b) => "$b"
+            .Moment(at) => "@${at.ns}"
+            .List(inner) => conf_json(t, inner, true, depth + 1)
+            .Table(inner) => conf_json(t, inner, false, depth + 1)
+        }
+        parts.push(if list { value } else { "${std.json.encode(slot.key)}:$value" })
+    }
+    if !list { parts.sort() }
+    let body = ""
+    for i in 0..parts.len() {
+        if i > 0 { body.push(",") }
+        body.push(parts[i])
+    }
+    if list { "[$body]" } else { "{$body}" }
+}
+
+priv struct ConfWorld {
+    files: Vec<(str, str)> = []
+    env: Vec<(str, str)> = []
+}
+
+priv fn pair_value(pairs: Vec<(str, str)>, name: str) -> Option<str> {
+    for (key, value) in pairs { if key == name { return .Some(value.clone()) } }
+    .None
+}
+
+priv fn conf_in(w: ConfWorld, text: str) -> str {
+    let p = ConfParser.new("dir/main.conf", text.clone())
+    loop {
+        match move p.run() {
+            .Done => { return conf_json(p.tree, p.tree.root, false, 0) }
+            .Failed(why) => { return why }
+            .File(path) => {
+                if pair_value(w.files, path) is .Some(body) { p.give_file(path, body.clone()) } else { return p.describe_ask("no file") }
+            }
+            .Env(name) => { p.give_env(pair_value(w.env, name)) }
+        }
+    }
+}
+
+priv fn conf_of(text: str) -> str { conf_in(ConfWorld {}, text) }
+
+priv fn conf_refused(text: str) -> bool { conf_of(text).starts_with("dir/main.conf:") }
+
+test "top-level values of every kind (SimpleTopLevel)" {
+    assert conf_of("foo='1'; bar=2.2; baz=true; boo=22") == "{\"bar\":2.2,\"baz\":true,\"boo\":22,\"foo\":\"1\"}"
+    assert conf_of("a: 1\nb 2\nc = 3 # x\nd=4 // y\n\n\"e f\" = 5\r\n'g'=6") == "{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e f\":5,\"g\":6}"
+}
+
+test "booleans ignore case (Bools)" {
+    for word in ["true", "TRUE", "yes", "on", "On"] { assert conf_of("a=$word") == "{\"a\":true}" }
+    for word in ["false", "no", "No", "off", "OFF"] { assert conf_of("a=$word") == "{\"a\":false}" }
+    assert conf_of("a='true'") == "{\"a\":\"true\"}"
+}
+
+test "numbers and size suffixes (ConvenientNumbers)" {
+    let cases: Vec<(str, i64)> = [
+        ("0", 0), ("-22", -22), ("8k", 8000), ("4kb", 4096), ("3ki", 3072), ("4kib", 4096), ("1KB", 1024)
+        ("2m", 2_000_000), ("2mb", 2_097_152), ("2Mi", 2_097_152), ("2MiB", 2_097_152)
+        ("3g", 3_000_000_000), ("3gb", 3_221_225_472), ("3GiB", 3_221_225_472)
+        ("4t", 4_000_000_000_000), ("4tb", 4_398_046_511_104)
+        ("5p", 5_000_000_000_000_000), ("5pib", 5_629_499_534_213_120)
+        ("6e", 6_000_000_000_000_000_000), ("6eb", 6_917_529_027_641_081_856)
+        ("9223372036854775807", 9_223_372_036_854_775_807)
+    ]
+    for (text, n) in cases { assert conf_of("a = $text") == "{\"a\":$n}" }
+    assert conf_of("a=-9223372036854775808") == "{\"a\":-9223372036854775808}"
+    assert conf_of("a = 1.25; b = -0.5") == "{\"a\":1.25,\"b\":-0.5}"
+    for text in ["9223372036854775808", "10e", "8eb", "1kbb", "1kbi", "-", "-x", "-5abc", ".5", "1.", "1.x", "1.5h", "12\\t", "-1\\t"] {
+        assert conf_refused("a = $text")
+    }
+}
+
+test "a word that starts with a number is a text (UnquotedStringStartingWithNumberAndSuffix)" {
+    for word in ["3xyz", "0K1abc", "8m4dwr", "4e2abc", "-1k2abc", "5e7bcd", "9e999", "1\u{e9}", "127.0.0.1:4222", "0.0.0.0", "10h", "1:2"] {
+        assert conf_of("a = $word") == "{\"a\":\"$word\"}"
+        assert conf_of("a = [$word,$word]") == "{\"a\":[\"$word\",\"$word\"]}"
+        assert conf_of("m {a = $word}") == "{\"m\":{\"a\":\"$word\"}}"
+    }
+}
+
+test "dates" {
+    assert conf_of("a = 2016-05-04T18:53:41Z") == "{\"a\":@1462388021000000000}"
+    for text in ["2016-05-04", "2016-13-04T18:53:41Z", "2016-05-04T18:53:41", "12-34"] { assert conf_refused("a = $text") }
+}
+
+test "quoted texts and escapes" {
+    assert conf_of("a = \"x\\ty\\n\\r\\\"\\\\\\x41\"") == "{\"a\":\"x\\ty\\n\\r\\\"\\\\A\"}"
+    assert conf_of("a = 'raw\\n # $$x'") == "{\"a\":\"raw\\\\n # $$x\"}"
+    assert conf_of("a = 'two\nlines'; b = 1") == "{\"a\":\"two\\nlines\",\"b\":1}"
+    assert conf_of("a = \\x65\\\\e") == "{\"a\":\"e\\\\e\"}"
+    assert conf_of("a = \"\\xe2\\x82\\xac\"") == "{\"a\":\"\u{20ac}\"}"
+    assert conf_of("a = \"$$x\"") == "{\"a\":\"$$x\"}"
+    for text in ["\"\\q\"", "\"\\x4\"", "\"\\xff\"", "\"open", "'open", "\"open\\", "it's"] { assert conf_refused("a = $text") }
+}
+
+test "a block ends at a parenthesis alone on its line (BlockString)" {
+    assert conf_of("a (\n12(34)56\n  (\n  )\n)\nb=1") == "{\"a\":\"\\n12(34)56\\n  (\\n  )\\n\",\"b\":1}"
+    assert conf_of("a = (\nx\n)") == "{\"a\":\"\\nx\\n\"}"
+    assert conf_of("a = (\r\nx\r\n)\r\nb = 1") == "{\"a\":\"\\r\\nx\\r\\n\",\"b\":1}"
+    assert conf_refused("a = (\nx )")
+    assert conf_refused("a = (\nx\n)y")
+}
+
+test "lists take commas or new lines, and comments" {
+    assert conf_of("a = [1, 2,'3'\n4 # x\n // y\n [5], {b=6}]") == "{\"a\":[1,2,\"3\",4,[5],{\"b\":6}]}"
+    assert conf_of("a = []; b = [\n]; c = [1,]") == "{\"a\":[],\"b\":[],\"c\":[1]}"
+    for text in ["[,1]", "[1,,2]", "[1 2]", "[1", "[1}", "[1;2]", "[a=1]b", "["] { assert conf_refused("a = $text") }
+}
+
+test "tables take commas, semicolons or new lines" {
+    assert conf_of("a { b: 1, c = 2; d 3\n e {f=g}\n}") == "{\"a\":{\"b\":1,\"c\":2,\"d\":3,\"e\":{\"f\":\"g\"}}}"
+    assert conf_of("a = {}\nb {\n}") == "{\"a\":{},\"b\":{}}"
+    assert conf_of("a = { b =\n 1 }") == "{\"a\":{\"b\":1}}"
+    for text in ["{b}", "{b=}", "{=1}", "{b=1", "{b", "{b=1 c=2}", "{]}", "{b=1]", "{'b", "{,}"] { assert conf_refused("a $text") }
+}
+
+test "the last assignment of a key wins, in its place" {
+    let p = ConfParser.new("x", "a=1; b=2; a=3")
+    assert p.run() is .Done
+    assert p.tree.root.len() == 2 && p.tree.root[1].key == "a"
+    assert conf_of("a=1; b=2; a=3") == "{\"a\":3,\"b\":2}"
+}
+
+test "keys without a value are refused (NoValuesAreInvalid)" {
+    for text in ["aaaaaaaaaaaaaaaaaaaaaaaaaaa", "a ", "a = ", "a =\n1", "a = # x\n b", "a\n\n", "a:", "aaa\nbbb\nccc", "= 1", "a = , b", "a = ;"] { assert conf_refused(text) }
+}
+
+test "an empty text is valid (EmptyConfigsAreValid)" {
+    for text in ["", " ", "\n\n", "# only a comment", "# x\n// y\n", "{}", "{ }\n"] { assert conf_of(text) == "{}" }
+}
+
+test "braces around the whole file, as in JSON (Blocks, JSONParseCompat, TrailingBracketsAreValid)" {
+    assert conf_of("{ listen: 0.0.0.0:4222 }") == "{\"listen\":\"0.0.0.0:4222\"}"
+    assert conf_of("\n{\n {\n listen: 0.0.0.0:4222 // x\n }\n # y\n}\n# z\n") == "{\"listen\":\"0.0.0.0:4222\"}"
+    assert conf_of("{\"http_port\": 8227,\"port\": 4227,\"cluster\": {\"port\": 6222,\"routes\": [\"nats://a\",\"nats://b\"]}}\n")
+        == "{\"cluster\":{\"port\":6222,\"routes\":[\"nats://a\",\"nats://b\"]},\"http_port\":8227,\"port\":4227}"
+    assert conf_of("{\n\"jetstream\": {\n\"store_dir\": \"/tmp/nats\"\n\"max_mem\": 1000000,\n},\n\"port\": 4222,\n\"server_name\": \"nats1\"\n}\n")
+        == "{\"jetstream\":{\"max_mem\":1000000,\"store_dir\":\"/tmp/nats\"},\"port\":4222,\"server_name\":\"nats1\"}"
+    assert conf_of("accounts { users = [{}]}\n}") == "{\"accounts\":{\"users\":[{}]}}"
+    assert conf_refused("a = 1 }\nb = 2")
+    assert conf_refused("{ a = 1\n")
+}
+
+test "variables take the innermost table, then outer ones (NestedVariable)" {
+    assert conf_of("index = 22\nfoo = $$index") == "{\"foo\":22,\"index\":22}"
+    assert conf_of("index = 22\nnest { index = 11, foo = $$index }\nbar = $$index") == "{\"bar\":22,\"index\":22,\"nest\":{\"foo\":11,\"index\":11}}"
+    assert conf_of("p = {publish = 'x'}\nusers = [{a = $$p}, $$p]") == "{\"p\":{\"publish\":\"x\"},\"users\":[{\"a\":{\"publish\":\"x\"}},{\"publish\":\"x\"}]}"
+    assert conf_refused("foo = $$index")
+    assert conf_refused("foo = $$")
+    // A table is not in scope before its end.
+    assert conf_refused("a { b = $$a }")
+}
+
+test "variables fall back on the environment (EnvVariable)" {
+    let w = ConfWorld { env: [("N", "22"), ("T", "'a b'"), ("S", "5MB"), ("L", "[1,$$N]"), ("E", ""), ("BAD", "a b"), ("LOOP", "$$LOOP2"), ("LOOP2", "$$LOOP"), ("OPEN", "[1")] }
+    assert conf_in(w, "a = $$N; b = $$T; c = $$S; d = $$L; e = $$E") == "{\"a\":22,\"b\":\"a b\",\"c\":5242880,\"d\":[1,22],\"e\":\"\"}"
+    assert conf_in(w, "N = 1\na = $$N") == "{\"N\":1,\"a\":1}"
+    for name in ["BAD", "LOOP", "OPEN", "NONE"] {
+        let why = conf_in(w, "x=1\n  a = $$$name")
+        assert why.starts_with("dir/main.conf:2:7: ")
+        assert !why.contains(name)
+    }
+    assert conf_in(w, "a = $$LOOP").contains("refers to itself")
+}
+
+test "variables that many times double do not explode" {
+    let w = ConfWorld { env: [] }
+    for i in 0..15 { w.env.push(("V$i", "[$$V${i + 1},$$V${i + 1},$$V${i + 1},$$V${i + 1}]")) }
+    assert conf_in(w, "a = $$V0").starts_with("dir/main.conf:1:5: ")
+}
+
+test "an unquoted bcrypt hash is a text, not a variable (BcryptVariable)" {
+    assert conf_of("password: $$2a$$11$$ooo") == "{\"password\":\"$$2a$$11$$ooo\"}"
+    assert conf_of("password: $$2b$$11$$ooo") == "{\"password\":\"$$2b$$11$$ooo\"}"
+}
+
+test "includes (Includes)" {
+    let w = ConfWorld { files: [
+        ("dir/sub/users.conf", "u = [1]\ninclude 'pass.conf'\nx = 1")
+        ("dir/sub/pass.conf", "pass = $$secret\nsecret = a")
+        ("dir/ok.conf", "x = 2; y = {z = 3}")
+        ("dir/self.conf", "include self.conf")
+        ("dir/a.conf", "include b.conf")
+        ("dir/b.conf", "\n include 'a.conf'")
+        ("dir/bad.conf", "x = 1\ny = [")
+        ("dir/empty.conf", "")
+    ] }
+    assert conf_in(w, "x = 0\ninclude 'ok.conf'\nw = $$x") == "{\"w\":2,\"x\":2,\"y\":{\"z\":3}}"
+    assert conf_in(w, "t { include ./ok.conf }\nINCLUDE \"ok.conf\"; v = 1") .contains("no file")
+    assert conf_in(w, "t { include ok.conf }\nINCLUDE \"ok.conf\"; v = 1") == "{\"t\":{\"x\":2,\"y\":{\"z\":3}},\"v\":1,\"x\":2,\"y\":{\"z\":3}}"
+    assert conf_in(w, "include empty.conf") == "{}"
+    // Relative to the including file, which gives it no variables.
+    assert conf_in(w, "secret = b; include 'sub/users.conf'") == "dir/sub/pass.conf:1:8: this variable is not defined"
+    assert conf_in(w, "include self.conf") == "dir/self.conf:1:1: this file includes itself"
+    assert conf_in(w, "include a.conf") == "dir/b.conf:2:2: this file includes itself"
+    assert conf_in(w, "include main.conf") == "dir/main.conf:1:1: this file includes itself"
+    assert conf_in(w, "include bad.conf") == "dir/bad.conf:2:5: this '[' is never closed"
+    assert conf_in(w, "\ninclude none.conf") == "dir/main.conf:2:1: no file"
+    for text in ["include", "include ", "include\n'x'", "include 5", "include [", "include 'x", "include ''"] { assert conf_refused(text) }
+    let env = ConfWorld { env: [("I", "1\ninclude 'ok.conf'")] }
+    assert conf_in(env, "a = $$I").contains("cannot include")
+}
+
+test "positions count lines and columns from 1" {
+    let p = ConfParser.new("x", "a = 1\n  bb: [3,\n 4]\r\nc { dd = 5 }")
+    assert p.run() is .Done
+    let at = p.tree.root[1].at
+    assert at.line == 2 && at.col == 3
+    let list = if p.tree.values[p.tree.root[1].value.to_u64()] is .List(slots) { slots.clone() } else { [] }
+    assert list.len() == 2 && list[1].at.line == 3 && list[1].at.col == 2
+    let table = if p.tree.values[p.tree.root[2].value.to_u64()] is .Table(slots) { slots.clone() } else { [] }
+    assert table[0].at.line == 4 && table[0].at.col == 5
+}
+
+test "limits: depth, files, size, NUL" {
+    assert conf_of("a = ${std.text.repeat("[", 60)}${std.text.repeat("]", 60)}").starts_with("{")
+    assert conf_of("a = ${std.text.repeat("[", 100_000)}").contains("levels of nesting")
+    assert conf_of(std.text.repeat("{", 100_000)).contains("levels of nesting")
+    assert conf_of("a = \"x\0y\"") == "dir/main.conf:1:1: the text holds a NUL byte"
+    assert conf_of("\u{feff}a = 1").contains("byte order mark")
+    let w = ConfWorld { files: [("dir/e", "")] }
+    assert conf_in(w, std.text.repeat("include e\n", 2000)).contains("more than 1000 files")
+    // Quadratic work here would take minutes.
+    assert conf_of("a = (\n${std.text.repeat("\n)x", 1_000_000)}").contains("never closed")
+    let chain = ConfWorld { files: [] }
+    for i in 0..30 { chain.files.push(("dir/f$i", "include 'f${i + 1}'")) }
+    assert conf_in(chain, "include f0").contains("inside each other")
+}
+
+test "a syntax error never repeats what it read" {
+    for text in ["token: 's3cret", "token: s3cret'", "token: s3cret x", "a { token: \"s3cret\\q\" }", "token: $$s3cret", "token s3cret,,", "a [ s3cret s3cret ]", "s3cret", "token: -s3cret", "token: 12-s3cret", "token: 1.2.s3cret", "token: s3cret\\xzz", "include 's3cret", "a { s3cret }"] {
+        let why = conf_of(text)
+        assert why.starts_with("dir/main.conf:") && !why.contains("s3cret")
+    }
+}
+
+priv const CONF_SAMPLE: str = "listen: 0.0.0.0:4222 # x\nserver_name = \"a\\tb\"\nmax_payload 5MB; debug: true\nP = { publish = [a.b, 'c.>'], deny \"x\" }\n// y\nauthorization {\n  timeout: 1.5\n  users = [\n    {user: bob, password: $$PASS, permissions: $$P}\n    {nkey: 'U', when: 2016-05-04T18:53:41Z}\n  ]\n}\ntext (\n a (b)\n)\ninclude 'sub/x.conf'\nlast { a { b = [[1],[-2.5,0k]] } }\n"
+
+priv fn conf_sample_world() -> ConfWorld {
+    ConfWorld { files: [("dir/sub/x.conf", "x = 1\ninclude y.conf\n"), ("dir/sub/y.conf", "y = $$HOME")], env: [("PASS", "'p w'"), ("HOME", "[a,b]")] }
+}
+
+/// The result of a hostile text only has to exist, and to be a tree or an error with a position.
+priv fn conf_sane(answer: str) -> bool { answer.starts_with("{") || answer.starts_with("dir/") }
+
+test "a valid file cut anywhere gives a tree or an error" {
+    let w = conf_sample_world()
+    assert conf_in(w, CONF_SAMPLE).starts_with("{")
+    for cut in 0..CONF_SAMPLE.len() + 1 { assert conf_sane(conf_in(w, CONF_SAMPLE[0..cut])) }
+    // Inside the authorization block a cut must never pass for a shorter valid file.
+    let block = CONF_SAMPLE.find("authorization")?
+    let end = CONF_SAMPLE.find("\n}\ntext")? + 1
+    for cut in block + 1..end + 1 { assert !conf_in(w, CONF_SAMPLE[0..cut]).starts_with("{") }
+}
+
+test "random and damaged texts never crash the parser" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let parts: Vec<str> = ["{", "}", "[", "]", "(", ")", "\n", "\r\n", " ", "=", ":", ",", ";", "'", "\"", "\\", "\\x4", "#", "//", "/", "$$", "$$a", "$$HOME", "a", "include ", "'sub/x.conf'", "1", "-", ".", "k", "kb", "2016-05-04T18:53:41Z", "true", "\u{e9}", "\t", "\0", "\n)\n", "$$2a$$"]
+    let w = conf_sample_world()
+    let text = ""
+    for _ in 0..t.pick(60) { text.push(parts[t.pick(parts.len())]) }
+    assert conf_sane(conf_in(w, text))
+    assert conf_sane(conf_in(w, std.text.from_utf8_lossy(t.bytes(40))))
+    let at = t.pick(CONF_SAMPLE.len())
+    assert conf_sane(conf_in(w, "${CONF_SAMPLE[0..at]}$text${CONF_SAMPLE[at..]}"))
+}

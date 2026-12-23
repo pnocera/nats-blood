@@ -1,0 +1,703 @@
+/// The NATS configuration syntax: text in, a tree of values out. Pure and without recursion: the
+/// caller answers `ConfAsk.File` and `ConfAsk.Env`, so reading stops where the caller says.
+///
+/// Values live in one table and are named by index, so `$name` shares a value and copies nothing.
+/// No message repeats a value, an unexpected character or a variable's name: any may be a secret.
+namespace nats
+
+/// Bytes read in all, counting a file again each time it is included.
+pub const CONF_MAX_BYTES: u64 = 8 * 1024 * 1024
+/// Lists and tables open at once.
+priv const MAX_DEPTH: u64 = 64
+/// Files and environment variables open at once, and read in all.
+priv const MAX_FRAMES: u64 = 16
+priv const MAX_SOURCES: u64 = 1_000
+
+/// Line and column count from 1, the column in bytes.
+@derive(Copy, Eq)
+pub struct ConfPos {
+    pub file: u32
+    pub line: u32
+    pub col: u32
+}
+
+pub enum ConfValue {
+    Text(str)
+    Int(i64)
+    Real(f64)
+    Flag(bool)
+    Moment(std.time.Timestamp)
+    List(Vec<ConfSlot>)
+    /// Keys are unique, in the order of their last assignment.
+    Table(Vec<ConfSlot>)
+}
+
+/// An entry of a list or a table.
+pub struct ConfSlot {
+    /// Empty in a list.
+    pub key: str
+    /// Index in `ConfTree.values`.
+    pub value: u32
+    /// Where the key is, or the value in a list.
+    pub at: ConfPos
+    /// Read by a `$name`: an unknown key is then a variable, not a mistake.
+    pub used: bool = false
+}
+
+pub struct ConfTree {
+    pub values: Vec<ConfValue> = []
+    /// Files read, by `ConfPos.file`.
+    pub files: Vec<str> = []
+    pub root: Vec<ConfSlot> = []
+}
+
+pub fn ConfTree.describe(t: ConfTree, at: ConfPos, text: str) -> str {
+    "${t.files[at.file.to_u64()]}:${at.line}:${at.col}: $text"
+}
+
+/// What the parser needs next.
+pub enum ConfAsk {
+    /// `ConfParser.tree` is complete.
+    Done
+    /// Answer with `give_file(path, text)`, or stop.
+    File(str)
+    /// Answer with `give_env(value)`.
+    Env(str)
+    /// The one syntax error, as "path:line:col: text".
+    Failed(str)
+}
+
+priv struct ConfRefused {
+    at: ConfPos
+    text: str
+}
+
+@derive(Copy, Eq)
+priv enum ConfStep {
+    Key
+    Value
+    After
+}
+
+/// A list or a table being read. The first one of a frame is the frame's top level.
+priv struct ConfScope {
+    list: bool
+    at: ConfPos
+    slots: Vec<ConfSlot> = []
+    /// Place in `slots` of each key's last assignment.
+    last: Map<str, u64> = Map.new()
+    key: str = ""
+    key_at: ConfPos
+    step: ConfStep
+}
+
+/// One file or environment variable being read.
+priv struct ConfFrame {
+    /// The path of a file, the name of a variable.
+    name: str
+    file: u32
+    /// For a variable, where it was named: every position inside it.
+    anchor: Option<ConfPos>
+    text: str
+    pos: u64 = 0
+    line: u32 = 1
+    line_start: u64 = 0
+    /// Braces open around the whole file, as in JSON.
+    wraps: u64 = 0
+    scopes: Vec<ConfScope> = []
+}
+
+pub struct ConfParser {
+    pub tree: ConfTree
+    priv frames: Vec<ConfFrame>
+    priv bytes: u64 = 0
+    priv sources: u64 = 0
+    /// Where the pending question was asked.
+    priv asked_at: ConfPos
+    priv asked_name: str = ""
+    /// An answer that could not be used.
+    priv broken: Option<ConfRefused> = .None
+}
+
+priv fn is_nl(c: u8) -> bool { c == '\n' || c == '\r' }
+priv fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// ASCII letters in lower case: keys, sizes and booleans ignore case.
+pub fn lower(s: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            out.push(s[from..i])
+            out.push_byte(c + 32)
+            from = i + 1
+        }
+    }
+    out.push(s[from..])
+    out
+}
+
+/// The byte at the reading point, 0 at the end. `open` refuses a text that holds a 0.
+priv fn ConfFrame.peek(f: ConfFrame) -> u8 { if f.pos < f.text.len() { f.text.byte(f.pos) } else { 0 } }
+
+priv fn ConfFrame.next(mut f: ConfFrame) {
+    if f.text.byte(f.pos) == '\n' {
+        f.line += 1
+        f.line_start = f.pos + 1
+    }
+    f.pos += 1
+}
+
+priv fn ConfFrame.here(f: ConfFrame) -> ConfPos {
+    f.anchor ?? ConfPos { file: f.file, line: f.line, col: (f.pos - f.line_start + 1).to_u32() }
+}
+
+priv fn ConfFrame.at_comment(f: ConfFrame) -> bool {
+    let c = f.peek()
+    c == '#' || (c == '/' && f.pos + 1 < f.text.len() && f.text.byte(f.pos + 1) == '/')
+}
+
+priv fn ConfFrame.skip(mut f: ConfFrame, newlines: bool, comments: bool) {
+    loop {
+        let c = f.peek()
+        if c == ' ' || c == '\t' || (newlines && is_space(c)) {
+            f.next()
+        } else if comments && f.at_comment() {
+            while f.peek() != 0 && !is_nl(f.peek()) { f.next() }
+        } else {
+            return
+        }
+    }
+}
+
+/// Reads up to `quote`, which is consumed. The opening one already was.
+priv fn ConfFrame.quoted(mut f: ConfFrame, quote: u8, at: ConfPos) -> str fails { ConfRefused } {
+    let from = f.pos
+    while f.peek() != quote {
+        if f.peek() == 0 { fail ConfRefused { at, text: "this quote is never closed" } }
+        f.next()
+    }
+    let text = f.text[from..f.pos].clone()
+    f.next()
+    text
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if is_digit(c) { return .Some(c - '0') }
+    let l = c | 32
+    if l >= 'a' && l <= 'f' { .Some(l - 'a' + 10) } else { .None }
+}
+
+/// Reads one escape; the reading point is on the backslash.
+priv fn ConfFrame.escape(mut f: ConfFrame, mut out: std.bytes.Bytes) fails { ConfRefused } {
+    let at = f.here()
+    f.next()
+    let c = f.peek()
+    let plain: u8 = match c {
+        't' => '\t'
+        'n' => '\n'
+        'r' => '\r'
+        '"' | '\\' => c
+        _ => 0
+    }
+    if plain != 0 {
+        out.push_byte(plain)
+        f.next()
+        return
+    }
+    if c != 'x' { fail ConfRefused { at, text: "unknown escape; the known ones are \\xXX \\t \\n \\r \\\" \\\\" } }
+    f.next()
+    let value: u8 = 0
+    for _ in 0..2 {
+        let .Some(digit) = hex_digit(f.peek()) else { fail ConfRefused { at, text: "\\x needs two hexadecimal digits" } }
+        value = (value << 4) | digit
+        f.next()
+    }
+    out.push_byte(value)
+}
+
+priv fn utf8(bytes: std.bytes.Bytes, at: ConfPos) -> str fails { ConfRefused } {
+    try { bytes.to_str()? } catch {
+        std.Malformed { .. } => { fail ConfRefused { at, text: "the escapes in this text do not make valid UTF-8" } }
+    }
+}
+
+priv fn ConfFrame.escaped(mut f: ConfFrame, at: ConfPos) -> str fails { ConfRefused } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let from = f.pos
+        while f.peek() != '"' && f.peek() != '\\' {
+            if f.peek() == 0 { fail ConfRefused { at, text: "this quote is never closed" } }
+            f.next()
+        }
+        out.push_str(f.text[from..f.pos])
+        if f.peek() == '"' { break }
+        f.escape(mut out)?
+    }
+    f.next()
+    utf8(out, at)?
+}
+
+/// Reads `( ... )`: the closing one is alone at the start of a line.
+priv fn ConfFrame.block(mut f: ConfFrame, at: ConfPos) -> str fails { ConfRefused } {
+    let from = f.pos
+    loop {
+        let c = f.peek()
+        if c == 0 { fail ConfRefused { at, text: "this block is never closed by a ')' alone on its line" } }
+        if c == ')' && f.pos > from && f.text.byte(f.pos - 1) == '\n' {
+            let end = f.pos
+            f.next()
+            if f.peek() == 0 || is_nl(f.peek()) { return f.text[from..end].clone() }
+        } else {
+            f.next()
+        }
+    }
+}
+
+/// Reads an unquoted word, and tells whether it held an escape.
+priv fn ConfFrame.word(mut f: ConfFrame, at: ConfPos) -> (str, bool) fails { ConfRefused } {
+    let out = std.bytes.Bytes.new()
+    let escapes = false
+    let from = f.pos
+    loop {
+        let c = f.peek()
+        if c == 0 || is_nl(c) || c == ' ' || c == '\t' || c == ';' || c == ',' || c == ']' || c == '}' { break }
+        // Go ends the word here and drops the quote.
+        if c == '\'' { fail ConfRefused { at, text: "a quote inside an unquoted text: put the whole text in quotes" } }
+        if c == '\\' {
+            out.push_str(f.text[from..f.pos])
+            f.escape(mut out)?
+            from = f.pos
+            escapes = true
+        } else {
+            f.next()
+        }
+    }
+    out.push_str(f.text[from..f.pos])
+    (utf8(out, at)?, escapes)
+}
+
+priv fn digits_end(t: str, from: u64) -> u64 {
+    let i = from
+    while i < t.len() && is_digit(t.byte(i)) { i += 1 }
+    i
+}
+
+priv fn is_suffix(c: u8) -> bool {
+    let l = c | 32
+    l == 'k' || l == 'm' || l == 'g' || l == 't' || l == 'p' || l == 'e'
+}
+
+/// The factor of a size suffix: `k` counts in thousands, `kb`, `ki` and `kib` in 1024s.
+priv fn size_factor(suffix: str) -> Option<i64> {
+    let power: u64 = match suffix.byte(0) | 32 {
+        'k' => 1
+        'm' => 2
+        'g' => 3
+        't' => 4
+        'p' => 5
+        _ => 6
+    }
+    let rest = lower(suffix[1..])
+    if rest.len() > 0 && rest != "b" && rest != "i" && rest != "ib" { return .None }
+    let unit: i64 = if rest.len() == 0 { 1000 } else { 1024 }
+    let factor: i64 = 1
+    for _ in 0..power { factor *= unit }
+    .Some(factor)
+}
+
+priv fn is_moment(t: str) -> bool {
+    let shape = "0000-00-00T00:00:00Z"
+    if t.len() != shape.len() { return false }
+    for i in 0..t.len() {
+        if shape.byte(i) == '0' { if !is_digit(t.byte(i)) { return false } } else if shape.byte(i) != t.byte(i) { return false }
+    }
+    true
+}
+
+/// Reads a word that starts with a digit or a minus sign: a number, a date, or a text such as
+/// `127.0.0.1:4222` or `3xyz`.
+priv fn read_number(t: str, at: ConfPos) -> ConfValue fails { ConfRefused } {
+    let negative = t.byte(0) == '-'
+    let from: u64 = if negative { 1 } else { 0 }
+    let end = digits_end(t, from)
+    if end == from { fail ConfRefused { at, text: "expected a digit after '-'; put a text in quotes" } }
+    let bad = "neither a number nor a date; put a text in quotes"
+    let rest = t[end..].clone()
+    let sized = rest.len() > 0 && is_suffix(rest.byte(0))
+    if rest.len() == 0 || sized && rest[1..].trim_bytes(|c| c == 'b' || c == 'B' || c == 'i' || c == 'I').len() == 0 {
+        let .Some(factor) = (if rest.len() == 0 { Option.Some(1i64) } else { size_factor(rest) }) else {
+            fail ConfRefused { at, text: "unknown size suffix" }
+        }
+        return try { .Int(std.num.parse_i64(t[..end])?.checked_mul(factor)?) } catch {
+            _ => { fail ConfRefused { at, text: "the number is too large" } }
+        }
+    }
+    let c = rest.byte(0)
+    if c == '-' {
+        if !is_moment(t) { fail ConfRefused { at, text: bad } }
+        return try { .Moment(std.time.parse_rfc3339(t)?) } catch {
+            std.Malformed { .. } => { fail ConfRefused { at, text: "no such date" } }
+        }
+    }
+    if c == '.' {
+        let stop = digits_end(t, end + 1)
+        if stop == end + 1 { fail ConfRefused { at, text: bad } }
+        if stop == t.len() {
+            let x = std.num.parse_f64(t) catch { std.Malformed { .. } => { fail ConfRefused { at, text: bad } } }
+            if !x.is_finite() { fail ConfRefused { at, text: "the number is too large" } }
+            return .Real(x)
+        }
+        if t.byte(stop) != '.' { fail ConfRefused { at, text: bad } }
+        for i in stop..t.len() {
+            let d = t.byte(i)
+            if !is_digit(d) && d != '.' && d != ':' && d != '-' { fail ConfRefused { at, text: bad } }
+        }
+        return .Text(t.clone())
+    }
+    if negative && !sized { fail ConfRefused { at, text: bad } }
+    .Text(t.clone())
+}
+
+priv fn read_flag(t: str) -> Option<bool> {
+    if t.len() > 5 { return .None }
+    match lower(t) {
+        "true" | "yes" | "on" => .Some(true)
+        "false" | "no" | "off" => .Some(false)
+        _ => .None
+    }
+}
+
+/// The path of an included file. As in Go it always starts from the including file's directory.
+priv fn beside(path: str, name: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) != '/' && path.byte(end - 1) != '\\' { end -= 1 }
+    "${path[..end]}$name"
+}
+
+priv fn ConfScope.new(list: bool, at: ConfPos) -> ConfScope {
+    ConfScope { list, at, key_at: at, step: if list { .Value } else { .Key } }
+}
+
+/// Adds an entry to a table. A key set again takes its last value and its last place.
+priv fn ConfScope.put(mut s: ConfScope, move slot: ConfSlot) {
+    if (try s.last.get(slot.key)) is .Ok(old) { s.slots[old].value = GONE }
+    s.last.insert(slot.key.clone(), s.slots.len())
+    s.slots.push(move slot)
+}
+
+/// `ConfSlot.value` of an entry replaced by a later one.
+priv const GONE: u32 = 0xffff_ffff
+
+pub fn ConfParser.new(path: str, move text: str) -> ConfParser {
+    let p = ConfParser { tree: ConfTree {}, frames: [], asked_at: ConfPos { file: 0, line: 1, col: 1 } }
+    p.open(path, .None, move text)
+    p
+}
+
+/// Starts reading `text`. A refusal waits in `broken` for the next `run`.
+priv fn ConfParser.open(mut p: ConfParser, name: str, anchor: Option<ConfPos>, move text: str) {
+    let file = if anchor is .Some(at) { at.file } else { p.tree.files.len().to_u32() }
+    if anchor is .None { p.tree.files.push(name.clone()) }
+    let start = ConfPos { file, line: 1, col: 1 }
+    p.bytes += text.len()
+    p.sources += 1
+    if p.bytes > CONF_MAX_BYTES {
+        p.broken = .Some(ConfRefused { at: p.asked_at, text: "the configuration is larger than $CONF_MAX_BYTES bytes" })
+    } else if p.sources > MAX_SOURCES {
+        p.broken = .Some(ConfRefused { at: p.asked_at, text: "more than $MAX_SOURCES files and variables" })
+    } else if text.contains("\0") {
+        p.broken = .Some(ConfRefused { at: anchor ?? start, text: "the text holds a NUL byte" })
+    } else if text.starts_with("\u{feff}") {
+        p.broken = .Some(ConfRefused { at: anchor ?? start, text: "the text starts with a byte order mark; save it as UTF-8 without one" })
+    }
+    let frame = ConfFrame { name: name.clone(), file, anchor, text }
+    let top = ConfScope.new(false, anchor ?? start)
+    if anchor is .Some(_) { top.step = .Value }
+    frame.scopes.push(move top)
+    p.frames.push(move frame)
+}
+
+pub fn ConfParser.give_file(mut p: ConfParser, path: str, move text: str) { p.open(path, .None, move text) }
+
+pub fn ConfParser.give_env(mut p: ConfParser, value: Option<str>) {
+    if value is .Some(text) {
+        let name = p.asked_name.clone()
+        p.open(name, .Some(p.asked_at), text.clone())
+    } else {
+        p.broken = .Some(ConfRefused { at: p.asked_at, text: "this variable is not defined" })
+    }
+}
+
+/// A problem at the place that asked the last question.
+pub fn ConfParser.describe_ask(p: ConfParser, text: str) -> str { p.tree.describe(p.asked_at, text) }
+
+/// Reads until the end, an error or a question.
+pub fn ConfParser.run(mut p: ConfParser) -> ConfAsk {
+    loop {
+        let step = try p.step()
+        match move step {
+            .Ok(.None) => {}
+            .Ok(.Some(ask)) => { return ask }
+            .Err(e) => {
+                let inside = p.frames.len() > 0 && p.frames[p.frames.len() - 1].anchor is .Some(_)
+                let text = if inside { "in the value of this environment variable: ${e.text}" } else { e.text.clone() }
+                return .Failed(p.tree.describe(e.at, text))
+            }
+        }
+    }
+}
+
+priv fn ConfParser.step(mut p: ConfParser) -> Option<ConfAsk> fails { ConfRefused } {
+    if p.broken is .Some(e) { fail ConfRefused { at: e.at, text: e.text.clone() } }
+    let f = p.frames.len() - 1
+    let s = p.frames[f].scopes.len() - 1
+    match p.frames[f].scopes[s].step {
+        .Key => p.step_key(f, s)?
+        .Value => p.step_value(f, s)?
+        .After => {
+            p.step_after(f, s)?
+            .None
+        }
+    }
+}
+
+priv fn ConfParser.check_depth(p: ConfParser, at: ConfPos) fails { ConfRefused } {
+    let depth: u64 = 0
+    for frame in p.frames { depth += frame.wraps + frame.scopes.len() }
+    if depth > MAX_DEPTH { fail ConfRefused { at, text: "more than $MAX_DEPTH levels of nesting" } }
+}
+
+/// Adds the value to the table so that slots can name it.
+priv fn ConfParser.keep(mut p: ConfParser, move value: ConfValue) -> u32 {
+    p.tree.values.push(move value)
+    (p.tree.values.len() - 1).to_u32()
+}
+
+/// Gives a value to the pending key or to the list.
+priv fn ConfParser.settle(mut p: ConfParser, f: u64, s: u64, value: u32, at: ConfPos) {
+    if p.frames[f].scopes[s].list {
+        p.frames[f].scopes[s].slots.push(ConfSlot { key: "", value, at })
+    } else {
+        let slot = ConfSlot { key: p.frames[f].scopes[s].key.clone(), value, at: p.frames[f].scopes[s].key_at }
+        p.frames[f].scopes[s].put(move slot)
+    }
+    p.frames[f].scopes[s].step = .After
+}
+
+priv fn ConfParser.close_scope(mut p: ConfParser, f: u64) {
+    let .Ok(scope) = (try p.frames[f].scopes.pop()) else { return }
+    let ConfScope { list, at, slots, .. } = move scope
+    slots.retain(|slot| slot.value != GONE)
+    let value = p.keep(if list { .List(move slots) } else { .Table(move slots) })
+    p.settle(f, p.frames[f].scopes.len() - 1, value, at)
+}
+
+/// Ends a file or a variable and hands its content to the frame below.
+priv fn ConfParser.close_frame(mut p: ConfParser) -> Option<ConfAsk> {
+    let .Ok(frame) = (try p.frames.pop()) else { return .Some(.Done) }
+    let slots: Vec<ConfSlot> = []
+    if (try frame.scopes.pop()) is .Ok(top) { slots = top.slots.clone() }
+    slots.retain(|slot| slot.value != GONE)
+    if p.frames.len() == 0 {
+        p.tree.root = move slots
+        return .Some(.Done)
+    }
+    let f = p.frames.len() - 1
+    let s = p.frames[f].scopes.len() - 1
+    if frame.anchor is .Some(at) {
+        // The variable's own text was read as the value of an empty key.
+        for slot in slots { if slot.key.len() == 0 { p.settle(f, s, slot.value, at) } }
+        return .None
+    }
+    for slot in slots { p.frames[f].scopes[s].put(slot.clone()) }
+    p.frames[f].scopes[s].step = .After
+    .None
+}
+
+priv fn ConfParser.step_key(mut p: ConfParser, f: u64, s: u64) -> Option<ConfAsk> fails { ConfRefused } {
+    p.frames[f].skip(true, true)
+    let c = p.frames[f].peek()
+    let at = p.frames[f].here()
+    if c == 0 {
+        if s > 0 { fail ConfRefused { at: p.frames[f].scopes[s].at, text: "this '{' is never closed" } }
+        if p.frames[f].wraps > 0 { fail ConfRefused { at, text: "the file ends before its closing '}'" } }
+        return p.close_frame()
+    }
+    if c == '}' {
+        p.frames[f].next()
+        if s > 0 {
+            p.close_scope(f)
+        } else if p.frames[f].wraps > 0 {
+            p.frames[f].wraps -= 1
+        } else {
+            // Go accepts one brace too many at the very end.
+            p.frames[f].skip(true, true)
+            if p.frames[f].peek() != 0 { fail ConfRefused { at, text: "this '}' closes nothing" } }
+        }
+        return .None
+    }
+    if c == '{' && s == 0 {
+        p.frames[f].next()
+        p.frames[f].wraps += 1
+        p.check_depth(at)?
+        return .None
+    }
+    if c == '=' || c == ':' || c == ',' || c == ';' || c == '{' || c == '[' || c == ']' || c == '(' || c == ')' {
+        fail ConfRefused { at, text: "expected a key" }
+    }
+
+    let key = ""
+    if c == '"' || c == '\'' {
+        p.frames[f].next()
+        key = p.frames[f].quoted(c, at)?
+    } else {
+        let from = p.frames[f].pos
+        loop {
+            let d = p.frames[f].peek()
+            if d == 0 || is_space(d) || d == '=' || d == ':' { break }
+            p.frames[f].next()
+        }
+        key = p.frames[f].text[from..p.frames[f].pos].clone()
+        if is_space(p.frames[f].peek()) && lower(key) == "include" { return p.include(f, at)? }
+    }
+    p.frames[f].skip(true, false)
+    let d = p.frames[f].peek()
+    if d == '=' || d == ':' { p.frames[f].next() }
+    p.frames[f].scopes[s].key = move key
+    p.frames[f].scopes[s].key_at = at
+    p.frames[f].scopes[s].step = .Value
+    .None
+}
+
+priv fn ConfParser.include(mut p: ConfParser, f: u64, at: ConfPos) -> Option<ConfAsk> fails { ConfRefused } {
+    if p.frames[f].anchor is .Some(_) { fail ConfRefused { at, text: "a variable cannot include a file" } }
+    p.frames[f].skip(false, false)
+    let c = p.frames[f].peek()
+    let name = ""
+    if c == '"' || c == '\'' {
+        p.frames[f].next()
+        name = p.frames[f].quoted(c, at)?
+    } else {
+        // Go refuses these as the start of another kind of value.
+        if is_digit(c) || c == '-' || c == '[' || c == '{' || c == '(' || c == '\\' { fail ConfRefused { at, text: "expected a file name, in quotes" } }
+        let from = p.frames[f].pos
+        loop {
+            let d = p.frames[f].peek()
+            if d == 0 || is_space(d) || d == ';' || d == '}' { break }
+            p.frames[f].next()
+        }
+        name = p.frames[f].text[from..p.frames[f].pos].clone()
+    }
+    if name.len() == 0 { fail ConfRefused { at, text: "expected a file name" } }
+    let path = beside(p.frames[f].name, name)
+    for frame in p.frames {
+        if frame.anchor is .None && frame.name == path { fail ConfRefused { at, text: "this file includes itself" } }
+    }
+    if p.frames.len() >= MAX_FRAMES { fail ConfRefused { at, text: "more than $MAX_FRAMES files and variables inside each other" } }
+    p.asked_at = at
+    p.asked_name = path.clone()
+    .Some(.File(path))
+}
+
+priv fn ConfParser.step_value(mut p: ConfParser, f: u64, s: u64) -> Option<ConfAsk> fails { ConfRefused } {
+    let list = p.frames[f].scopes[s].list
+    // Only the top level wants the value on the line of its separator.
+    p.frames[f].skip(list || s > 0, list)
+    let c = p.frames[f].peek()
+    let at = p.frames[f].here()
+    if list {
+        if c == ']' {
+            p.frames[f].next()
+            p.close_scope(f)
+            return .None
+        }
+        if c == 0 { fail ConfRefused { at: p.frames[f].scopes[s].at, text: "this '[' is never closed" } }
+    }
+    if c == 0 && p.frames[f].anchor is .Some(_) && s == 0 {
+        // A variable that is set but empty.
+        let empty = p.keep(.Text(""))
+        p.settle(f, s, empty, at)
+        return .None
+    }
+    if c == 0 || is_nl(c) || c == ',' || c == ';' || c == '}' || c == ']' { fail ConfRefused { at, text: "expected a value" } }
+
+    if c == '[' || c == '{' {
+        p.frames[f].next()
+        p.frames[f].scopes.push(ConfScope.new(c == '[', at))
+        p.check_depth(at)?
+        return .None
+    }
+    let value: ConfValue = .Flag(false)
+    if c == '"' {
+        p.frames[f].next()
+        value = .Text(p.frames[f].escaped(at)?)
+    } else if c == '\'' {
+        p.frames[f].next()
+        value = .Text(p.frames[f].quoted(c, at)?)
+    } else if c == '(' {
+        p.frames[f].next()
+        value = .Text(p.frames[f].block(at)?)
+    } else {
+        if is_digit(c) || c == '-' {
+            let end = digits_end(p.frames[f].text, p.frames[f].pos + 1)
+            // Go keeps this backslash as it is, and reads later ones as escapes.
+            if end < p.frames[f].text.len() && p.frames[f].text.byte(end) == '\\' { fail ConfRefused { at, text: "a backslash after a number: put the whole text in quotes" } }
+        }
+        let (word, escapes) = p.frames[f].word(at)?
+        if escapes {
+            value = .Text(word)
+        } else if c == '-' || is_digit(c) {
+            value = read_number(word, at)?
+        } else if c == '.' {
+            fail ConfRefused { at, text: "a number starts with a digit; put a text in quotes" }
+        } else if read_flag(word) is .Some(on) {
+            value = .Flag(on)
+        } else if c == '$' && !(word.len() > 3 && word.byte(1) == '2' && word.byte(3) == '$') {
+            return p.variable(f, s, word[1..].clone(), at)?
+        } else {
+            // `$2a$...` is a bcrypt hash, not a variable.
+            value = .Text(word)
+        }
+    }
+    let id = p.keep(move value)
+    p.settle(f, s, id, at)
+    .None
+}
+
+/// Looks `name` up in the tables open around it, then asks for the environment's.
+priv fn ConfParser.variable(mut p: ConfParser, f: u64, s: u64, name: str, at: ConfPos) -> Option<ConfAsk> fails { ConfRefused } {
+    let i = p.frames[f].scopes.len()
+    while i > 0 {
+        i -= 1
+        if p.frames[f].scopes[i].list { continue }
+        if (try p.frames[f].scopes[i].last.get(name)) is .Ok(at_slot) {
+            p.frames[f].scopes[i].slots[at_slot].used = true
+            let value = p.frames[f].scopes[i].slots[at_slot].value
+            p.settle(f, s, value, at)
+            return .None
+        }
+    }
+    if name.len() == 0 || name.contains("=") { fail ConfRefused { at, text: "this variable is not defined" } }
+    for frame in p.frames {
+        if frame.anchor is .Some(_) && frame.name == name { fail ConfRefused { at, text: "this variable refers to itself" } }
+    }
+    if p.frames.len() >= MAX_FRAMES { fail ConfRefused { at, text: "more than $MAX_FRAMES files and variables inside each other" } }
+    p.asked_at = at
+    p.asked_name = name.clone()
+    .Some(.Env(name.clone()))
+}
+
+priv fn ConfParser.step_after(mut p: ConfParser, f: u64, s: u64) fails { ConfRefused } {
+    p.frames[f].skip(false, true)
+    let list = p.frames[f].scopes[s].list
+    let c = p.frames[f].peek()
+    if c == ',' || is_nl(c) || (c == ';' && !list) {
+        p.frames[f].next()
+    } else if (list && c != 0 && c != ']') || (!list && c != 0 && c != '}') {
+        fail ConfRefused { at: p.frames[f].here(), text: if list { "expected ',' or ']' after a value" } else { "expected a new line, ',' or '}' after a value; put a text with spaces in quotes" } }
+    }
+    p.frames[f].scopes[s].step = if list { .Value } else { .Key }
+}

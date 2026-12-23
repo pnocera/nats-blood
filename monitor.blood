@@ -1,0 +1,677 @@
+/// HTTP monitoring in the Go server's format: request bytes in, response bytes out. There is no
+/// authentication here, as in Go, so no answer may hold a secret, and one answer costs a bounded
+/// amount of work whatever is asked.
+namespace nats
+
+/// Request line and headers together.
+priv const REQUEST_MAX: u64 = 8_192
+/// Connections or subscriptions in one answer unless the request says otherwise.
+priv const LIST_MAX: u64 = 1_024
+/// Lists stop growing once the answer is this long.
+priv const BODY_MAX: u64 = 1_048_576
+
+priv const INT64_MAX: u64 = 9_223_372_036_854_775_807
+priv const UINT64_MAX: u64 = 18_446_744_073_709_551_615
+
+priv const JSON_TYPE: str = "application/json"
+priv const TEXT_TYPE: str = "text/plain; charset=utf-8"
+
+/// In the order `http_req_stats` shows them.
+priv const PAGES: [str; 10] = ["/", "/accountz", "/connz", "/gatewayz", "/healthz", "/jsz", "/leafz", "/routez", "/subsz", "/varz"]
+
+pub struct Monitor {
+    priv started: u64
+    priv started_wall: std.time.Timestamp
+    priv hits: [u64; 10] = [0; 10]
+    /// End of the TLS certificate's validity.
+    pub cert_not_after: Option<std.time.Timestamp> = .None
+}
+
+/// `now` and `wall` are the monotonic and the wall clock at the start of the server.
+pub fn Monitor.new(now: u64, wall: std.time.Timestamp) -> Monitor { Monitor { started: now, started_wall: wall } }
+
+/// What an answer needs to know about the machine.
+@derive(Copy)
+pub struct Machine {
+    pub now: u64
+    pub wall: std.time.Timestamp
+    pub memory: u64 = 0
+    pub cores: u64 = 1
+}
+
+/// Whether `request` can be answered: its headers are complete, or it is too long. The first
+/// `seen` bytes were already looked at.
+pub fn request_complete(request: [u8], seen: u64) -> bool {
+    if request.len() > REQUEST_MAX { return true }
+    let i = if seen > 3 { seen - 3 } else { 0 }
+    while i < request.len() {
+        i = std.bytes.find_byte(request, i, request.len(), '\n') + 1
+        if i < request.len() && request[i] == '\n' { return true }
+        if i + 1 < request.len() && request[i] == '\r' && request[i + 1] == '\n' { return true }
+    }
+    false
+}
+
+priv struct Page {
+    status: str = "200 OK"
+    kind: str = JSON_TYPE
+}
+
+priv struct BadQuery { why: str }
+
+priv struct Param {
+    name: str
+    value: str
+}
+
+priv struct Query { params: Vec<Param> }
+
+priv fn read_query(text: [u8]) -> Query {
+    let q = Query { params: [] }
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '&')
+        let eq = std.bytes.find_byte(text, at, end, '=')
+        let name = try std.enc.percent_decode_form_bytes(text[at..eq])
+        let value = try std.enc.percent_decode_form_bytes(text[std.num.min(eq + 1, end)..end])
+        // Go drops a pair it cannot decode.
+        if name is .Ok(n) && value is .Ok(v) {
+            q.params.push(Param { name: std.text.from_utf8_lossy(n.view_of()), value: std.text.from_utf8_lossy(v.view_of()) })
+        }
+        at = end + 1
+    }
+    q
+}
+
+/// The first value, or empty.
+priv fn Query.text(q: Query, name: str) -> str {
+    for p in q.params {
+        if p.name == name { return p.value.clone() }
+    }
+    ""
+}
+
+priv fn Query.flag(q: Query, name: str) -> bool fails { BadQuery } {
+    match q.text(name) {
+        "" | "0" | "f" | "F" | "false" | "FALSE" | "False" => false
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => true
+        _ => fail BadQuery { why: "Error decoding boolean for '$name'" }
+    }
+}
+
+/// A number, 0 when absent. Go takes negative ones as 0 too, where it takes them at all.
+priv fn Query.number(q: Query, name: str, signed: bool) -> u64 fails { BadQuery } {
+    let text = q.text(name)
+    if text.len() == 0 { return 0 }
+    let negative = signed && text.starts_with("-")
+    let digits: view str = if negative || (signed && text.starts_with("+")) { text[1..] } else { text[..] }
+    let n = try { std.num.parse_u64(digits)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => UINT64_MAX
+    }
+    // Go reads the signed ones as 64-bit integers, which also keeps the sums made of them in range.
+    let kind = if signed { "int" } else { "uint64" }
+    if n > (if signed { INT64_MAX } else { UINT64_MAX - 1 }) { fail BadQuery { why: "Error decoding $kind for '$name'" } }
+    if negative { 0 } else { n }
+}
+
+/// Indented JSON, as Go's `MarshalIndent(v, "", "  ")` writes it.
+priv struct Json {
+    out: std.bytes.Bytes
+    depth: u64 = 0
+    /// Nothing written yet in the innermost object or array.
+    empty: bool = true
+}
+
+priv fn Json.line(mut j: Json) {
+    j.out.push_byte('\n')
+    for _ in 0..j.depth { j.out.push_str("  ") }
+}
+
+/// Starts the next member of the innermost object or array.
+priv fn Json.next(mut j: Json) {
+    if !j.empty { j.out.push_byte(',') }
+    j.empty = false
+    if j.depth > 0 { j.line() }
+}
+
+priv fn Json.open(mut j: Json, bracket: u8) {
+    j.out.push_byte(bracket)
+    j.depth += 1
+    j.empty = true
+}
+
+priv fn Json.close(mut j: Json, bracket: u8) {
+    j.depth -= 1
+    if !j.empty { j.line() }
+    j.out.push_byte(bracket)
+    j.empty = false
+}
+
+/// `name` is never client text.
+priv fn Json.key(mut j: Json, name: str) {
+    j.next()
+    j.out.push_byte('"')
+    j.out.push_str(name)
+    j.out.push_str("\": ")
+}
+
+priv fn Json.raw(mut j: Json, name: str, value: str) {
+    j.key(name)
+    j.out.push_str(value)
+}
+
+priv fn Json.num(mut j: Json, name: str, n: u64) { j.raw(name, "$n") }
+
+priv fn Json.text(mut j: Json, name: str, text: str) {
+    j.key(name)
+    push_json_text(mut j.out, text)
+}
+
+/// `text` as a JSON string with Go's escapes, which keep it harmless inside HTML too.
+priv fn push_json_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte('"')
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        match c {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            _ => {
+                if c < ' ' || c == '<' || c == '>' || c == '&' {
+                    out.push_str("\\u")
+                    out.push_hex(c.to_u64(), 4, .Lower)
+                } else if c == 0xE2 && i + 2 < bytes.len() && bytes[i + 1] == 0x80 && (bytes[i + 2] & 0xFE) == 0xA8 {
+                    // U+2028 and U+2029 end a line in JavaScript.
+                    out.push_str(if bytes[i + 2] == 0xA8 { "\\u2028" } else { "\\u2029" })
+                    i += 2
+                } else {
+                    out.push_byte(c)
+                }
+            }
+        }
+        i += 1
+    }
+    out.push_byte('"')
+}
+
+/// Seconds as Go prints a float: `2`, `0.5`.
+priv fn seconds(ns: u64) -> str {
+    let whole = ns / SECOND
+    let rest = ns % SECOND
+    if rest == 0 { return "$whole" }
+    let text = "${SECOND + rest}"
+    let end = text.len()
+    while text.byte(end - 1) == '0' { end -= 1 }
+    "$whole.${text[1..end]}"
+}
+
+/// `1y2d3h4m5s`, without the leading parts that are zero.
+priv fn uptime(ns: u64) -> str {
+    let s = ns / SECOND
+    let (m, h, d) = (s / 60, s / 3_600, s / 86_400)
+    let y = d / 365
+    if y > 0 { "${y}y${d % 365}d${h % 24}h${m % 60}m${s % 60}s" }
+    else if d > 0 { "${d}d${h % 24}h${m % 60}m${s % 60}s" }
+    else if h > 0 { "${h}h${m % 60}m${s % 60}s" }
+    else if m > 0 { "${m}m${s % 60}s" }
+    else { "${s}s" }
+}
+
+/// A round trip as Go prints a `Duration`: `604µs`, `4.9995ms`, `1.5s`.
+priv fn round_trip(ns: u64) -> str {
+    if ns == 0 { return "0s" }
+    if ns < 1_000 { return "${ns}ns" }
+    if ns < 1_000_000 { return "${ns / 1_000}µs" }
+    let (unit, name): (u64, str) = if ns < SECOND { (1_000_000, "ms") } else { (SECOND, "s") }
+    let m = ns / 60_000_000_000
+    let (whole, rest) = ((if m > 0 { ns % 60_000_000_000 } else { ns }) / unit, ns % unit)
+    let minutes = if m >= 60 { "${m / 60}h${m % 60}m" } else if m > 0 { "${m}m" } else { "" }
+    if rest == 0 { return "$minutes$whole$name" }
+    let text = "${unit + rest}"
+    let end = text.len()
+    while text.byte(end - 1) == '0' { end -= 1 }
+    "$minutes$whole.${text[1..end]}$name"
+}
+
+/// The wall clock at the monotonic time `at`.
+priv fn wall_at(machine: Machine, at: u64) -> str {
+    let ago = if machine.now > at { machine.now - at } else { 0 }
+    std.time.format_rfc3339(std.time.Timestamp { ns: machine.wall.ns - ago.to_i64() })
+}
+
+/// Answers a request for which `request_complete` holds. The connection ends after it.
+pub fn Monitor.answer(mut m: Monitor, mut b: Broker, request: [u8], machine: Machine) -> std.bytes.Bytes {
+    let j = Json { out: std.bytes.Bytes.new() }
+    let head_only = false
+    let page = try { m.serve_page(mut b, request, machine, mut j, mut head_only)? } catch {
+        BadQuery { why } => {
+            j.out.clear()
+            j.out.push_str(why)
+            Page { status: "400 Bad Request", kind: TEXT_TYPE }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(j.out.len() + 256)
+    out.push_str("HTTP/1.1 ${page.status}\r\nContent-Type: ${page.kind}\r\nContent-Length: ${j.out.len()}\r\n")
+    if page.kind == JSON_TYPE { out.push_str("Access-Control-Allow-Origin: *\r\n") }
+    out.push_str("X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
+    if !head_only { out.push_bytes(j.out.view_of()) }
+    out
+}
+
+priv fn refuse_page(mut j: Json, status: str) -> Page {
+    j.out.push_str(status)
+    j.out.push_byte('\n')
+    Page { status: status.clone(), kind: TEXT_TYPE }
+}
+
+priv fn Monitor.serve_page(mut m: Monitor, mut b: Broker, request: [u8], machine: Machine, mut j: Json, mut head_only: bool) -> Page fails { BadQuery } {
+    if request.len() > REQUEST_MAX { return refuse_page(mut j, "431 Request Header Fields Too Large") }
+    let end = std.bytes.find_byte(request, 0, request.len(), '\n')
+    if end > 0 && request[end - 1] == '\r' { end -= 1 }
+    let method = std.bytes.find_byte(request, 0, end, ' ')
+    let from = std.num.min(method + 1, end)
+    let to = std.bytes.find_byte(request, from, end, ' ')
+    if method == 0 || from == to || request[from] != '/' || !starts(request[to..end], b" HTTP/1.") { return refuse_page(mut j, "400 Bad Request") }
+    head_only = std.slice.eq(request[0..method], b"HEAD")
+
+    let mark = std.bytes.find_byte(request, from, to, '?')
+    let decoded = std.enc.percent_decode_bytes(request[from..std.num.min(mark, to)]) catch { std.Malformed { .. } => return refuse_page(mut j, "400 Bad Request") }
+    let path = std.text.from_utf8_lossy(decoded.view_of())
+    if path == "/subscriptionsz" { path = "/subsz" }
+    let page: u64 = 0
+    while page < PAGES.len() && PAGES[page] != path { page += 1 }
+    if page == PAGES.len() { return refuse_page(mut j, "404 page not found") }
+    m.hits[page] += 1
+    let q = read_query(request[std.num.min(mark + 1, to)..to])
+
+    if path == "/" {
+        push_index(mut j.out)
+        return Page { kind: "text/html; charset=utf-8" }
+    }
+    if path == "/healthz" {
+        // There is nothing behind these to be unhealthy.
+        for name in ["js-enabled", "js-enabled-only", "js-server-only", "js-meta-only", "leaf-remotes-connected", "operators-valid", "details"] {
+            let _ = q.flag(name)?
+        }
+        j.out.push_str("{\"status\":\"ok\"}")
+        return Page {}
+    }
+    if path == "/accountz" && q.text("acc").len() > 0 { fail BadQuery { why: "Account details are not supported" } }
+    // Everything that can refuse comes before this.
+    let list = if path == "/connz" || path == "/subsz" { read_list(q, path == "/connz")? } else { List {} }
+    j.open('{')
+    if path == "/jsz" { push_jsz(mut j) }
+    j.text("server_id", b.server_id)
+    match path {
+        "/varz" => m.push_varz(b, machine, mut j)
+        "/connz" => push_connz(b, machine, mut j, list)
+        "/subsz" => push_subsz(mut b, machine, mut j, list)
+        _ => {
+            if path == "/routez" { j.text("server_name", b.server_name()) }
+            j.text("now", wall_at(machine, machine.now))
+            match path {
+                "/routez" => {
+                    j.num("num_routes", 0)
+                    j.raw("routes", "[]")
+                }
+                "/gatewayz" => {
+                    j.raw("outbound_gateways", "{}")
+                    j.raw("inbound_gateways", "{}")
+                }
+                "/leafz" => {
+                    j.num("leafnodes", 0)
+                    j.raw("leafs", "[]")
+                }
+                "/jsz" => {
+                    j.raw("disabled", "true")
+                    j.key("config")
+                    j.open('{')
+                    for name in ["max_memory", "max_storage"] { j.num(name, 0) }
+                    j.close('}')
+                    for name in ["streams", "consumers", "messages", "bytes", "total"] { j.num(name, 0) }
+                }
+                _ => {
+                    j.key("accounts")
+                    j.open('[')
+                    j.next()
+                    j.out.push_str("\"$$G\"")
+                    j.close(']')
+                }
+            }
+        }
+    }
+    j.close('}')
+    Page {}
+}
+
+priv fn push_index(mut out: std.bytes.Bytes) {
+    out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head><title>nats-blood</title></head>\n<body>\n<h1>nats-blood $VERSION</h1>\n<ul>\n")
+    for path in PAGES {
+        if path != "/" { out.push_str("<li><a href=\".$path\">$path</a></li>\n") }
+    }
+    out.push_str("</ul>\n</body>\n</html>\n")
+}
+
+priv fn push_jsz(mut j: Json) {
+    for name in ["memory", "storage", "reserved_memory", "reserved_storage", "accounts", "ha_assets"] { j.num(name, 0) }
+    j.key("api")
+    j.open('{')
+    for name in ["level", "total", "errors"] { j.num(name, 0) }
+    j.close('}')
+}
+
+priv fn Broker.server_name(b: Broker) -> str { if b.cfg.name.len() > 0 { b.cfg.name.clone() } else { b.server_id.clone() } }
+
+priv fn Monitor.push_varz(m: Monitor, b: Broker, machine: Machine, mut j: Json) {
+    let started = std.time.format_rfc3339(m.started_wall)
+    let total = b.totals.traffic
+    j.text("server_name", b.server_name())
+    j.text("version", PROTOCOL_VERSION)
+    j.num("proto", 1)
+    j.text("go", "blood")
+    j.text("host", b.cfg.host)
+    j.num("port", b.cfg.port.to_u64())
+    if b.auth_required() { j.raw("auth_required", "true") }
+    if b.cfg.tls is .Some(_) && !b.cfg.allow_non_tls { j.raw("tls_required", "true") }
+    j.num("max_connections", b.cfg.max_connections)
+    if b.cfg.max_subscriptions > 0 { j.num("max_subscriptions", b.cfg.max_subscriptions) }
+    j.num("ping_interval", b.cfg.ping_interval_ns)
+    j.num("ping_max", b.cfg.max_pings_out)
+    j.text("http_host", if b.cfg.http_host.len() > 0 { b.cfg.http_host.clone() } else { b.cfg.host.clone() })
+    j.num("http_port", (b.cfg.http_port ?? 0).to_u64())
+    j.text("http_base_path", "")
+    j.num("https_port", 0)
+    j.raw("auth_timeout", seconds(b.cfg.auth_timeout_ns))
+    j.num("max_control_line", b.cfg.max_control_line)
+    j.num("max_connect_line", b.cfg.max_control_line)
+    j.num("max_payload", b.cfg.max_payload)
+    j.num("max_pending", b.cfg.max_pending)
+    j.raw("tls_timeout", seconds(if b.cfg.tls is .Some(t) { t.timeout_ns } else { (Tls {}).timeout_ns }))
+    if m.cert_not_after is .Some(at) { j.text("tls_cert_not_after", std.time.format_rfc3339(at)) }
+    j.num("write_deadline", b.cfg.write_deadline_ns)
+    j.text("start", started)
+    j.text("now", wall_at(machine, machine.now))
+    j.text("uptime", uptime(machine.now - m.started))
+    if machine.memory > 0 { j.num("mem", machine.memory) }
+    j.num("cores", machine.cores)
+    j.num("connections", b.open_count)
+    j.num("total_connections", b.totals.connections)
+    for name in ["routes", "remotes", "leafnodes"] { j.num(name, 0) }
+    j.num("in_msgs", total.in_msgs)
+    j.num("in_bytes", total.in_bytes)
+    j.num("in_client_msgs", total.in_msgs)
+    j.num("in_client_bytes", total.in_bytes)
+    j.num("out_msgs", total.out_msgs)
+    j.num("out_bytes", total.out_bytes)
+    j.num("out_client_msgs", total.out_msgs)
+    j.num("out_client_bytes", total.out_bytes)
+    j.num("slow_consumers", b.totals.slow_consumers)
+    j.num("subscriptions", b.subscription_count())
+    j.key("http_req_stats")
+    j.open('{')
+    for i in 0..PAGES.len() {
+        if m.hits[i] > 0 { j.num(PAGES[i], m.hits[i]) }
+    }
+    j.close('}')
+    j.text("config_load_time", started)
+    j.key("slow_consumer_stats")
+    j.open('{')
+    j.num("clients", b.totals.slow_consumers)
+    for name in ["routes", "gateways", "leafs"] { j.num(name, 0) }
+    j.close('}')
+}
+
+@derive(Copy, Eq)
+priv enum ShowSubs {
+    No
+    Names
+    Detail
+}
+
+/// What a request for a list asks for.
+priv struct List {
+    offset: u64 = 0
+    limit: u64 = LIST_MAX
+    subs: ShowSubs = .No
+    // /connz
+    sort: str = "cid"
+    auth: bool = false
+    cid: u64 = 0
+    user: str = ""
+    /// No connection can match.
+    none: bool = false
+    // /subsz
+    match_subject: str = ""
+}
+
+priv fn read_list(q: Query, connections: bool) -> List fails { BadQuery } {
+    let l = List { offset: q.number("offset", true)? }
+    let limit = q.number("limit", true)?
+    if limit > 0 { l.limit = limit }
+    let account = q.text("acc")
+    l.none = account.len() > 0 && account != "$$G"
+    let subs = q.text("subs")
+    if connections && std.text.eq_fold(subs, "detail") { l.subs = .Detail }
+    else if q.flag("subs")? { l.subs = .Names }
+
+    if !connections {
+        l.match_subject = q.text("test")
+        if l.match_subject.len() > 0 && !valid_literal(l.match_subject) { fail BadQuery { why: "invalid test subject, must be valid publish subject: ${l.match_subject}" } }
+        return l
+    }
+
+    l.auth = q.flag("auth")?
+    l.cid = q.number("cid", false)?
+    if l.cid > 0 { l.limit = 1 }
+    let state = q.text("state")
+    if std.text.eq_fold(state, "closed") || std.text.eq_fold(state, "any") || std.text.eq_fold(state, "all") {
+        fail BadQuery { why: "Closed connections are not kept: only state=open is supported" }
+    }
+    if state.len() > 0 && !std.text.eq_fold(state, "open") { fail BadQuery { why: "Error decoding state for $state" } }
+    if q.text("sort").len() > 0 { l.sort = q.text("sort") }
+    match l.sort {
+        "cid" | "start" | "subs" | "pending" | "msgs_to" | "msgs_from" | "bytes_to" | "bytes_from" | "last" | "idle" | "uptime" | "rtt" => {}
+        "stop" | "reason" => fail BadQuery { why: "sort by ${l.sort} only valid on closed connections" }
+        _ => fail BadQuery { why: "invalid sorting option: ${l.sort}" }
+    }
+    l.user = q.text("user")
+    if q.text("mqtt_client").len() > 0 { l.none = true }
+    l
+}
+
+/// A client in a sorted list.
+@derive(Copy)
+priv struct Row {
+    rank: u64
+    cid: u64
+    slot: u64
+}
+
+priv fn order_of(x: Row, y: Row) -> std.Ordering { if x.rank == y.rank { x.cid.cmp(y.cid) } else { x.rank.cmp(y.rank) } }
+
+priv fn pending_of(c: Client) -> u64 { c.tx.len() - c.tx_off }
+
+priv fn since(now: u64, at: u64) -> u64 { if now > at { now - at } else { 0 } }
+
+/// Clients ordered by `sort`: ages from the smallest, everything else from the largest.
+priv fn sorted_clients(b: Broker, l: List, now: u64) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for slot in 0..b.clients.len() {
+        let c = b.clients[slot]
+        if c.phase is .Free || l.none || (l.cid > 0 && c.cid != l.cid) || (l.user.len() > 0 && c.user != l.user) { continue }
+        let rank = match l.sort {
+            "subs" => c.subs.len()
+            "pending" => pending_of(c)
+            "msgs_to" => c.traffic.out_msgs
+            "msgs_from" => c.traffic.in_msgs
+            "bytes_to" => c.traffic.out_bytes
+            "bytes_from" => c.traffic.in_bytes
+            "last" => c.last_in
+            "idle" => since(now, c.last_in)
+            "rtt" => c.rtt_ns
+            "uptime" => since(now, c.started)
+            _ => 0
+        }
+        rows.push(Row { rank, cid: c.cid, slot })
+    }
+    let up = l.sort == "cid" || l.sort == "start" || l.sort == "uptime"
+    rows.sort_unstable_by { x, y => if up { order_of(x, y) } else { order_of(y, x) } }
+    rows
+}
+
+priv fn push_connz(b: Broker, machine: Machine, mut j: Json, l: List) {
+    let rows = sorted_clients(b, l, machine.now)
+    let from = std.num.min(l.offset, rows.len())
+    let to = std.num.min(from + l.limit, rows.len())
+    // Written apart, since the number shown comes first.
+    let shown = Json { out: std.bytes.Bytes.new(), depth: j.depth }
+    shown.open('[')
+    let count: u64 = 0
+    for i in from..to {
+        if shown.out.len() >= BODY_MAX { break }
+        shown.next()
+        push_connection(b, machine, mut shown, rows[i].slot, l)
+        count += 1
+    }
+    shown.close(']')
+    j.text("now", wall_at(machine, machine.now))
+    j.num("num_connections", count)
+    j.num("total", rows.len())
+    j.num("offset", l.offset)
+    j.num("limit", l.limit)
+    j.key("connections")
+    j.out.push_bytes(shown.out.view_of())
+}
+
+priv fn push_connection(b: Broker, machine: Machine, mut j: Json, slot: u64, l: List) {
+    let c = b.clients[slot]
+    j.open('{')
+    j.num("cid", c.cid)
+    j.text("kind", "Client")
+    j.text("type", "nats")
+    if c.ip.len() > 0 { j.text("ip", c.ip) }
+    if c.port > 0 { j.num("port", c.port.to_u64()) }
+    j.text("start", wall_at(machine, c.started))
+    j.text("last_activity", wall_at(machine, c.last_in))
+    if c.rtt_ns > 0 { j.text("rtt", round_trip(c.rtt_ns)) }
+    j.text("uptime", uptime(since(machine.now, c.started)))
+    j.text("idle", uptime(since(machine.now, c.last_in)))
+    j.num("pending_bytes", pending_of(c))
+    j.num("in_msgs", c.traffic.in_msgs)
+    j.num("out_msgs", c.traffic.out_msgs)
+    j.num("in_bytes", c.traffic.in_bytes)
+    j.num("out_bytes", c.traffic.out_bytes)
+    let count = c.subs.len()
+    j.num("subscriptions", count)
+    if c.name.len() > 0 { j.text("name", c.name) }
+    if c.lang.len() > 0 { j.text("lang", c.lang) }
+    if c.version.len() > 0 { j.text("version", c.version) }
+    if c.tls is .Some(t) {
+        j.text("tls_version", "1.3")
+        j.text("tls_cipher_suite", t.cipher)
+        if t.first { j.raw("tls_first", "true") }
+    }
+    if l.auth && c.user.len() > 0 { j.text("authorized_user", c.user) }
+    // Go names the account here for a client that came with an nkey.
+    if l.auth && nkey_public(c.user) is .Some(_) { j.text("issuer_key", "$$G") }
+    if l.subs != .No && count > 0 {
+        j.key(if l.subs == .Detail { "subscriptions_list_detail" } else { "subscriptions_list" })
+        j.open('[')
+        for i in 0..count {
+            if j.out.len() >= BODY_MAX { break }
+            let sub = b.subscription_at(slot, i)
+            j.next()
+            if l.subs == .Detail { push_subscription(mut j, sub, c.cid, false) } else { push_json_text(mut j.out, sub.subject) }
+        }
+        j.close(']')
+    }
+    if l.auth { j.text("name_tag", "$$G") }
+    j.close('}')
+}
+
+priv fn push_subscription(mut j: Json, sub: SubInfo, cid: u64, account: bool) {
+    j.open('{')
+    if account {
+        j.text("account", "$$G")
+        j.text("account_tag", "$$G")
+    }
+    j.text("subject", sub.subject)
+    if sub.queue.len() > 0 { j.text("qgroup", sub.queue) }
+    j.text("sid", sub.sid)
+    j.num("msgs", sub.delivered)
+    if sub.max > 0 { j.num("max", sub.max) }
+    j.num("cid", cid)
+    j.close('}')
+}
+
+priv fn push_subsz(mut b: Broker, machine: Machine, mut j: Json, l: List) {
+    j.text("now", wall_at(machine, machine.now))
+    j.num("num_subscriptions", if l.none { 0 } else { b.subscription_count() })
+    j.num("num_cache", b.sublist.results.len())
+    if l.subs == .No || l.none {
+        j.num("total", 0)
+        j.num("offset", l.offset)
+        j.num("limit", l.limit)
+        return
+    }
+    let shown = Json { out: std.bytes.Bytes.new(), depth: j.depth }
+    shown.open('[')
+    let total = if l.match_subject.len() > 0 { push_matching(mut b, mut shown, l) } else { push_all_subscriptions(b, mut shown, l) }
+    let nothing = shown.empty
+    shown.close(']')
+    j.num("total", total)
+    j.num("offset", l.offset)
+    j.num("limit", l.limit)
+    if nothing { return }
+    j.key("subscriptions_list")
+    j.out.push_bytes(shown.out.view_of())
+}
+
+/// By client, oldest first. Returns how many there are in all.
+priv fn push_all_subscriptions(b: Broker, mut j: Json, l: List) -> u64 {
+    let skip = l.offset
+    let left = l.limit
+    for row in sorted_clients(b, List {}, 0) {
+        let count = b.client_subscriptions(row.slot)
+        if skip >= count {
+            skip -= count
+            continue
+        }
+        for i in skip..count {
+            if left == 0 || j.out.len() >= BODY_MAX { return b.subscription_count() }
+            j.next()
+            push_subscription(mut j, b.subscription_at(row.slot, i), row.cid, true)
+            left -= 1
+        }
+        skip = 0
+    }
+    b.subscription_count()
+}
+
+/// The subscriptions that a message on `l.match_subject` would match. Returns how many there are in all.
+priv fn push_matching(mut b: Broker, mut j: Json, l: List) -> u64 {
+    let found = b.sublist.find(l.match_subject)
+    let total: u64 = 0
+    push_matches(b, mut j, l, b.sublist.results[found].plain.view_of(), mut total)
+    for group in b.sublist.results[found].groups { push_matches(b, mut j, l, group.subs.view_of(), mut total) }
+    total
+}
+
+/// `total` counts the matches before these.
+priv fn push_matches(b: Broker, mut j: Json, l: List, ids: [u32], mut total: u64) {
+    let from = if l.offset > total { std.num.min(l.offset - total, ids.len()) } else { 0 }
+    let end = l.offset + l.limit
+    let to = if end > total { std.num.min(end - total, ids.len()) } else { 0 }
+    for i in from..to {
+        if j.out.len() >= BODY_MAX { break }
+        let id = ids[i].to_u64()
+        let slot = b.subs[id].client.to_u64()
+        j.next()
+        push_subscription(mut j, b.subscription_at(slot, b.subs[id].at.to_u64()), b.clients[slot].cid, true)
+    }
+    total += ids.len()
+}

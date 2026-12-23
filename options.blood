@@ -1,0 +1,828 @@
+/// The configuration file as a `Config`, with nats-server's key names, aliases and defaults. A
+/// setting that would change security or data safety and that this server lacks is refused.
+namespace nats
+
+priv const I32_MAX: i64 = 2_147_483_647
+priv const I64_MAX: u64 = 9_223_372_036_854_775_807
+/// Entries of lists and blocks read in all. One that many users share through a variable counts
+/// for each of them, as each gets a copy.
+priv const MAX_ENTRIES: u64 = 2_000_000
+priv const MAX_PROBLEMS: u64 = 100
+
+/// The missing feature a Go setting belongs to, when ignoring that setting would be unsafe.
+priv fn refused_feature(key: str) -> Option<str> {
+    match key {
+        "accounts" => .Some("accounts")
+        "mappings" | "maps" => .Some("subject mapping")
+        "operator" | "operators" | "root" | "roots" | "root_operator" | "root_operators" => .Some("operator mode")
+        "resolver" | "account_resolver" | "accounts_resolver" | "resolver_tls" | "resolver_preload" => .Some("operator mode")
+        "resolver_pinned_accounts" | "trusted" | "trusted_keys" | "default_sentinel" | "allowed_algorithms" => .Some("operator mode")
+        "auth_callout" | "auth_hook" => .Some("auth callout")
+        "ocsp" | "ocsp_cache" => .Some("OCSP")
+        "https" | "https_port" => .Some("HTTPS for monitoring")
+        "cluster" => .Some("clustering")
+        "gateway" => .Some("gateways")
+        "leaf" | "leafnodes" => .Some("leaf nodes")
+        "jetstream" | "default_js_domain" => .Some("JetStream")
+        "websocket" | "ws" => .Some("WebSocket")
+        "mqtt" => .Some("MQTT")
+        "proxies" | "proxy_protocol" | "proxy_required" => .Some("the PROXY protocol")
+        _ => .None
+    }
+}
+
+/// Go settings that change no message and no right: a warning is enough.
+priv fn is_ignored(key: str) -> bool {
+    match key {
+        "client_advertise" | "trace" | "trace_verbose" | "trace_headers" | "logtime_utc" | "max_traced_msg_len" => true
+        "disable_sublist_cache" | "no_sublist_cache" | "http_base_path" | "store_dir" | "storedir" => true
+        "logfile_size_limit" | "log_size_limit" | "logfile_max_num" | "log_max_num" | "syslog" | "remote_syslog" => true
+        "ports_file_dir" | "prof_port" | "prof_block_rate" | "max_connect_line" | "max_closed_clients" => true
+        "lame_duck_duration" | "lame_duck_grace_period" | "connect_error_reports" | "reconnect_error_reports" => true
+        "no_system_account" | "no_system" | "no_sys_acc" | "no_header_support" => true
+        "server_tags" | "server_metadata" | "feature_flags" => true
+        // Of use only next to `accounts`, which are refused.
+        "system_account" | "system" => true
+        _ => false
+    }
+}
+
+/// The missing feature a setting of the `tls` block belongs to.
+priv fn refused_tls(key: str) -> Option<str> {
+    match key {
+        "verify" => .Some("checking client certificates")
+        "verify_and_map" => .Some("mapping client certificates to users")
+        "verify_cert_and_check_known_urls" => .Some("checking client certificates against known URLs")
+        "pinned_certs" => .Some("pinning client certificates")
+        "ocsp_peer" => .Some("OCSP")
+        "cert_store" | "cert_match" | "cert_match_by" | "cert_match_skip_invalid" | "ca_certs_match" => .Some("a certificate store")
+        "certs" | "certificates" => .Some("a list of certificates")
+        "connection_rate_limit" => .Some("limiting the rate of TLS connections")
+        _ => .None
+    }
+}
+
+/// What becomes of a cipher suite or a curve that Go knows.
+priv enum Offer { Served, Missing, Insecure, Unknown }
+
+priv fn suite_offer(name: str) -> Offer {
+    match name {
+        "TLS_AES_128_GCM_SHA256" | "TLS_AES_256_GCM_SHA384" | "TLS_CHACHA20_POLY1305_SHA256" => .Served
+        "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA" | "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA" => .Missing
+        "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA" | "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA" => .Missing
+        "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" | "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384" => .Missing
+        "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" | "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384" => .Missing
+        "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" | "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256" => .Missing
+        "TLS_RSA_WITH_RC4_128_SHA" | "TLS_RSA_WITH_3DES_EDE_CBC_SHA" | "TLS_RSA_WITH_AES_128_CBC_SHA" => .Insecure
+        "TLS_RSA_WITH_AES_256_CBC_SHA" | "TLS_RSA_WITH_AES_128_CBC_SHA256" | "TLS_RSA_WITH_AES_128_GCM_SHA256" => .Insecure
+        "TLS_RSA_WITH_AES_256_GCM_SHA384" | "TLS_ECDHE_ECDSA_WITH_RC4_128_SHA" | "TLS_ECDHE_RSA_WITH_RC4_128_SHA" => .Insecure
+        "TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA" | "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256" | "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256" => .Insecure
+        _ => .Unknown
+    }
+}
+
+priv fn curve_offer(name: str) -> Offer {
+    match name {
+        "X25519" | "CurveP256" => .Served
+        "CurveP384" | "CurveP521" | "X25519MLKEM768" | "SecP256r1MLKEM768" | "SecP384r1MLKEM1024" => .Missing
+        _ => .Unknown
+    }
+}
+
+/// Reads a duration as Go's `time.ParseDuration` does, in nanoseconds: "10s", "1h30m", "-1.5ms".
+priv fn parse_duration(text: str) -> Option<i64> {
+    let i: u64 = 0
+    let negative = text.starts_with("-")
+    if negative || text.starts_with("+") { i = 1 }
+    if text[i..] == "0" { return .Some(0) }
+    if i == text.len() { return .None }
+    let total: i64 = 0
+    while i < text.len() {
+        let end = digits_end(text, i)
+        let stop = end
+        if end < text.len() && text.byte(end) == '.' { stop = digits_end(text, end + 1) }
+        if stop == i || (end == i && stop == end + 1) { return .None }
+        let unit_end = stop
+        while unit_end < text.len() && !is_digit(text.byte(unit_end)) && text.byte(unit_end) != '.' { unit_end += 1 }
+        let unit: i64 = match text.get_view(stop, unit_end) ?? "" {
+            "ns" => 1
+            "us" | "\u{b5}s" | "\u{3bc}s" => 1_000
+            "ms" => 1_000_000
+            "s" => 1_000_000_000
+            "m" => 60_000_000_000
+            "h" => 3_600_000_000_000
+            _ => 0
+        }
+        if unit == 0 { return .None }
+        let whole = if end == i { 0i64 } else { std.num.parse_i64(text[i..end]) catch { std.Malformed { .. } | std.Overflow { .. } => { return .None } } }
+        let part: i64 = 0
+        if stop > end + 1 {
+            // Digits past the nanosecond do not count.
+            let last = std.num.min(stop, end + 16)
+            let scale: f64 = 1.0
+            for _ in end + 1..last { scale *= 10.0 }
+            let n = std.num.parse_i64(text[end + 1..last]) catch { std.Malformed { .. } | std.Overflow { .. } => { return .None } }
+            part = (n.to_f64() * (unit.to_f64() / scale)).to_i64()
+        }
+        total = try { total.checked_add(whole.checked_mul(unit)?)?.checked_add(part)? } catch { std.Overflow { .. } => { return .None } }
+        i = unit_end
+    }
+    .Some(if negative { -total } else { total })
+}
+
+/// Splits "host:port" or "[v6]:port". Go also takes a signed port, and -1 means any free one.
+priv fn split_listen(text: str) -> Option<(str, i64)> {
+    let colon = text.rfind(":") catch { std.NotFound => { return .None } }
+    let port = std.num.parse_i64(text[colon + 1..]) catch { std.Malformed { .. } | std.Overflow { .. } => { return .None } }
+    let host = text[..colon].clone()
+    if host.starts_with("[") {
+        if !host.ends_with("]") { return .None }
+        host = host[1..host.len() - 1].clone()
+    } else if host.contains(":") {
+        return .None
+    }
+    if host.contains("[") || host.contains("]") { return .None }
+    .Some((host, port))
+}
+
+/// Go's rule for permissions: no blank, no empty token, and `>` only as the last token.
+priv fn valid_subject(text: str) -> bool {
+    for i in 0..text.len() { if is_space(text.byte(i)) { return false } }
+    valid_filter(text)
+}
+
+/// A subject, or for `queue` also "subject queue", with one space between the two.
+priv fn clean_subject(text: str, queue: bool) -> Option<str> {
+    if valid_subject(text) { return .Some(text.clone()) }
+    if !queue { return .None }
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let from = i
+        while i < text.len() && !is_space(text.byte(i)) { i += 1 }
+        if i > from { words.push(text[from..i].clone()) }
+        i += 1
+    }
+    if words.len() != 2 || !valid_subject(words[0]) || !valid_subject(words[1]) { return .None }
+    .Some("${words[0]} ${words[1]}")
+}
+
+/// A file being turned into a `Config`. Every problem is noted, not only the first.
+priv struct Loader {
+    tree: ConfTree
+    problems: Vec<str> = []
+    warnings: Vec<str> = []
+    entries: u64 = 0
+    /// Whether the file sets the time to log in, whose default depends on TLS.
+    login_time: bool = false
+    /// Whether what Go only doubts is a problem, as with its flag `-t`.
+    strict: bool
+}
+
+priv fn Loader.bad(mut l: Loader, slot: ConfSlot, text: str) {
+    if l.problems.len() < MAX_PROBLEMS { l.problems.push(l.tree.describe(slot.at, text)) }
+}
+
+/// What Go warns about when it starts, and refuses with `-t`.
+priv fn Loader.doubt(mut l: Loader, slot: ConfSlot, text: str) { if l.strict { l.bad(slot, text) } else { l.warn(slot, text) } }
+priv fn Loader.warn(mut l: Loader, slot: ConfSlot, text: str) { l.warnings.push(l.tree.describe(slot.at, text)) }
+
+/// Counts entries about to be read, and answers false past the limit.
+priv fn Loader.count(mut l: Loader, slot: ConfSlot, n: u64) -> bool {
+    let before = l.entries
+    l.entries += n
+    if l.entries > MAX_ENTRIES && before <= MAX_ENTRIES { l.bad(slot, "more than $MAX_ENTRIES entries, counting shared ones each time") }
+    l.entries <= MAX_ENTRIES
+}
+
+/// The entries of a list or a block.
+priv fn Loader.slots_of(l: Loader, slot: ConfSlot) -> Vec<ConfSlot> {
+    match l.tree.values[slot.value.to_u64()] {
+        .List(slots) | .Table(slots) => slots.clone()
+        _ => []
+    }
+}
+
+priv fn Loader.len_of(l: Loader, slot: ConfSlot) -> u64 {
+    match l.tree.values[slot.value.to_u64()] {
+        .List(slots) | .Table(slots) => slots.len()
+        _ => 1
+    }
+}
+
+priv fn Loader.is_list(l: Loader, slot: ConfSlot) -> bool { l.tree.values[slot.value.to_u64()] is .List(_) }
+
+priv fn Loader.text(mut l: Loader, slot: ConfSlot) -> Option<str> {
+    if l.tree.values[slot.value.to_u64()] is .Text(s) { return .Some(s.clone()) }
+    l.bad(slot, "expected a text; put it in quotes")
+    .None
+}
+
+priv fn Loader.int(mut l: Loader, slot: ConfSlot) -> Option<i64> {
+    if l.tree.values[slot.value.to_u64()] is .Int(n) { return .Some(n) }
+    l.bad(slot, "expected a whole number, without quotes")
+    .None
+}
+
+priv fn Loader.flag(mut l: Loader, slot: ConfSlot) -> Option<bool> {
+    if l.tree.values[slot.value.to_u64()] is .Flag(b) { return .Some(b) }
+    l.bad(slot, "expected true or false")
+    .None
+}
+
+priv fn Loader.table(mut l: Loader, slot: ConfSlot) -> Option<Vec<ConfSlot>> {
+    if l.tree.values[slot.value.to_u64()] is .Table(slots) {
+        let n = slots.len()
+        return if l.count(slot, n) { .Some(l.slots_of(slot)) } else { .None }
+    }
+    l.bad(slot, "expected a block between braces")
+    .None
+}
+
+/// A number from 0 to `max`.
+priv fn Loader.natural(mut l: Loader, slot: ConfSlot, max: i64) -> Option<u64> {
+    let .Some(n) = l.int(slot) else { return .None }
+    if n < 0 || n > max {
+        l.bad(slot, "out of range: want a number from 0 to $max")
+        return .None
+    }
+    .Some(n.to_u64())
+}
+
+/// A length of time, where 0 stands for the default and gives `None`.
+priv fn Loader.duration(mut l: Loader, slot: ConfSlot) -> Option<u64> {
+    let ns: Option<i64> = match l.tree.values[slot.value.to_u64()] {
+        .Text(s) => parse_duration(s)
+        .Int(n) => (try n.checked_mul(SECOND.to_i64())).ok()
+        .Real(x) => if x * 1e9 < 9e18 && x * 1e9 > -9e18 { .Some((x * 1e9).to_i64()) } else { .None }
+        _ => .None
+    }
+    let .Some(n) = ns else {
+        l.bad(slot, "expected a duration such as \"10s\" or \"1m30s\"")
+        return .None
+    }
+    if n < 0 { l.bad(slot, "a duration cannot be negative") }
+    if n > 0 { .Some(n.to_u64()) } else { .None }
+}
+
+/// As `duration`, but Go wants a unit here: a bare number counts seconds, with a warning.
+priv fn Loader.interval(mut l: Loader, slot: ConfSlot) -> Option<u64> {
+    match l.tree.values[slot.value.to_u64()] {
+        .Real(_) => {
+            l.bad(slot, "expected a duration such as \"10s\" or \"1m30s\"")
+            return .None
+        }
+        .Int(_) => { l.doubt(slot, "read as seconds; write a duration with its unit, such as \"10s\"") }
+        _ => {}
+    }
+    l.duration(slot)
+}
+
+/// A port, or a host and a port. The host is empty when absent.
+priv fn Loader.listen(mut l: Loader, slot: ConfSlot) -> Option<(str, i64)> {
+    let parts: Option<(str, i64)> = match l.tree.values[slot.value.to_u64()] {
+        .Int(n) => .Some(("", n))
+        .Text(s) => split_listen(s)
+        _ => .None
+    }
+    let .Some((host, port)) = parts else {
+        l.bad(slot, "expected a port, \"host:port\" or \"[ipv6]:port\"")
+        return .None
+    }
+    if l.port(slot, port) { .Some((host, port)) } else { .None }
+}
+
+priv fn Loader.port(mut l: Loader, slot: ConfSlot, port: i64) -> bool {
+    if port < -1 || port > 65_535 { l.bad(slot, "out of range: want a port from 1 to 65535, or -1 for any free one") }
+    port >= -1 && port <= 65_535
+}
+
+/// In the file 0 is Go's "not set" and -1 any free port; in `Config` 0 is any free port.
+priv fn client_port(port: i64) -> u16 { if port == 0 { 4222 } else { std.num.max(port, 0).to_u16() } }
+priv fn http_port(port: i64) -> Option<u16> { if port == 0 { .None } else { .Some(std.num.max(port, 0).to_u16()) } }
+
+/// Handles what every block shares: missing features and unknown keys. `named` allows the key in the message.
+priv fn Loader.other(mut l: Loader, slot: ConfSlot, key: str, named: bool) {
+    let off = match l.tree.values[slot.value.to_u64()] {
+        .Flag(on) => !on
+        .Int(n) => key == "https_port" && n == 0
+        _ => false
+    }
+    if refused_feature(key) is .Some(feature) {
+        if !off { l.bad(slot, "$feature is not supported by this server") }
+        return
+    }
+    // A key read through `$name` is a variable.
+    if !slot.used { l.unknown(slot, key, named) }
+}
+
+priv fn Loader.unknown(mut l: Loader, slot: ConfSlot, key: str, named: bool) {
+    // A long or odd word may be a misplaced secret.
+    let plain = key.len() <= 40
+    for i in 0..key.len() { if key.byte(i) != '_' && (key.byte(i) < 'a' || key.byte(i) > 'z') { plain = false } }
+    l.bad(slot, if named && plain { "unknown field \"$key\"" } else { "unknown field" })
+}
+
+priv fn Loader.top(mut l: Loader, slot: ConfSlot, mut cfg: Config) {
+    let key = lower(slot.key)
+    match key {
+        "listen" => if l.listen(slot) is .Some((host, port)) {
+            if host.len() > 0 { cfg.host = host.clone() }
+            cfg.port = client_port(port)
+        }
+        "host" | "net" => if l.text(slot) is .Some(s) { if s.len() > 0 { cfg.host = s.clone() } }
+        "port" => if l.int(slot) is .Some(n) { if l.port(slot, n) { cfg.port = client_port(n) } }
+        "server_name" => if l.text(slot) is .Some(s) {
+            if s.contains(" ") { l.bad(slot, "a server name cannot contain spaces") }
+            cfg.name = s.clone()
+        }
+        "max_connections" | "max_conn" => if l.int(slot) is .Some(n) {
+            // As in Go, where 0 is not "no limit".
+            if n <= 0 { l.warn(slot, "no client can connect with this limit") }
+            cfg.max_connections = std.num.max(n, 0).to_u64()
+        }
+        "max_payload" => if l.natural(slot, I32_MAX) is .Some(n) { if n > 0 { cfg.max_payload = n } }
+        "max_control_line" => if l.natural(slot, I32_MAX) is .Some(n) { if n > 0 { cfg.max_control_line = n } }
+        "max_pending" => if l.natural(slot, 9_223_372_036_854_775_807) is .Some(n) { if n > 0 { cfg.max_pending = n } }
+        "max_subscriptions" | "max_subs" => if l.int(slot) is .Some(n) { cfg.max_subscriptions = std.num.max(n, 0).to_u64() }
+        "max_sub_tokens" | "max_subscription_tokens" => if l.int(slot) is .Some(n) {
+            if n < 1 || n > 255 { l.bad(slot, "out of range: want a number from 1 to 255") } else { cfg.max_sub_tokens = n.to_u64() }
+        }
+        "ping_interval" => if l.interval(slot) is .Some(ns) { cfg.ping_interval_ns = ns }
+        "ping_max" => if l.natural(slot, I32_MAX) is .Some(n) { if n > 0 { cfg.max_pings_out = n } }
+        "write_deadline" => if l.interval(slot) is .Some(ns) { cfg.write_deadline_ns = ns }
+        "write_timeout" => if l.text(slot) is .Some(s) {
+            if s == "retry" { l.warn(slot, "\"retry\" is not supported: a client past its write deadline is closed") }
+            else if s != "default" && s != "close" { l.bad(slot, "expected \"default\", \"close\" or \"retry\"") }
+        }
+        "no_fast_producer_stall" => if l.flag(slot) is .Some(b) { cfg.no_fast_producer_stall = b }
+        "http" => if l.listen(slot) is .Some((host, port)) {
+            cfg.http_host = host.clone()
+            cfg.http_port = http_port(port)
+        }
+        "http_port" | "monitor_port" => if l.int(slot) is .Some(n) { if l.port(slot, n) { cfg.http_port = http_port(n) } }
+        "debug" => if l.flag(slot) is .Some(b) { cfg.debug = b }
+        "logtime" => if l.flag(slot) is .Some(b) { if !b { l.warn(slot, "ignored: log lines always carry the time") } }
+        "logfile" | "log_file" => if l.text(slot) is .Some(s) { cfg.log_file = s.clone() }
+        "pidfile" | "pid_file" => if l.text(slot) is .Some(s) { cfg.pid_file = s.clone() }
+        "authorization" => l.authorization(slot, mut cfg)
+        "tls" => { cfg.tls = l.tls(slot) }
+        "allow_non_tls" => if l.flag(slot) is .Some(b) { cfg.allow_non_tls = b }
+        "no_auth_user" => if l.text(slot) is .Some(s) { cfg.no_auth_user = s.clone() }
+        _ => {
+            if is_ignored(key) {
+                if !(l.tree.values[slot.value.to_u64()] is .Flag(false)) { l.warn(slot, "\"$key\" is not supported by this server and is ignored") }
+            } else {
+                l.other(slot, key, true)
+            }
+        }
+    }
+}
+
+/// Reads the `tls` block. One that cannot be served as written is refused, so that no file asking
+/// for TLS starts a server in clear text. Paths stay as written: as in Go, they are relative to
+/// the working directory.
+priv fn Loader.tls(mut l: Loader, block: ConfSlot) -> Option<Tls> {
+    let .Some(slots) = l.table(block) else { return .None }
+    let before = l.problems.len()
+    let tls = Tls {}
+    let insecure_at: Option<ConfSlot> = .None
+    let allow_insecure = false
+    for slot in slots {
+        let key = lower(slot.key)
+        match key {
+            "cert_file" => { tls.cert_file = l.text(slot) ?? "" }
+            "key_file" => { tls.key_file = l.text(slot) ?? "" }
+            "timeout" => if l.duration(slot) is .Some(ns) { tls.timeout_ns = ns }
+            "handshake_first" | "first" | "immediate" => { tls.handshake_first = l.handshake_first(slot) }
+            "min_version" => if l.text(slot) is .Some(s) {
+                if s == "1.2" { l.warn(slot, "only TLS 1.3 is served: clients limited to TLS 1.2 cannot connect") }
+                else if s != "1.3" { l.bad(slot, "expected \"1.3\", the only version served") }
+            }
+            "cipher_suites" => if l.offers(slot, suite_offer, "TLS 1.3 with its three cipher suites") { insecure_at = .Some(slot.clone()) }
+            "allow_insecure_cipher_suites" => { allow_insecure = l.flag(slot) ?? false }
+            "curve_preferences" => { let _ = l.offers(slot, curve_offer, "the curves X25519 and CurveP256") }
+            "ca_file" => if l.text(slot) is .Some(s) {
+                if s.len() > 0 { l.warn(slot, "ignored: this file serves to check client certificates only, which is not asked for here") }
+            }
+            "insecure" => if l.flag(slot) is .Some(b) {
+                if b { l.warn(slot, "ignored: no client certificate is checked") }
+            }
+            _ => if refused_tls(key) is .Some(feature) {
+                if !l.is_off(slot, key) { l.bad(slot, "\"$key\": $feature is not supported by this server") }
+            } else {
+                l.unknown(slot, key, true)
+            }
+        }
+    }
+    if insecure_at is .Some(slot) && !allow_insecure { l.bad(slot, "this list has insecure cipher suites") }
+    if l.problems.len() > before { return .None }
+    if tls.cert_file.len() == 0 { l.bad(block, "\"cert_file\" is missing: TLS needs a certificate and its key") }
+    if tls.key_file.len() == 0 { l.bad(block, "\"key_file\" is missing: TLS needs a certificate and its key") }
+    .Some(tls)
+}
+
+/// Whether a setting of `refused_tls` asks for nothing.
+priv fn Loader.is_off(l: Loader, slot: ConfSlot, key: str) -> bool {
+    match l.tree.values[slot.value.to_u64()] {
+        .Flag(on) => !on && (key.starts_with("verify") || key == "cert_match_skip_invalid" || key == "ocsp_peer")
+        .Int(n) => n <= 0 && key == "connection_rate_limit"
+        .List(slots) => slots.len() == 0 && key == "pinned_certs"
+        _ => false
+    }
+}
+
+/// When the handshake comes first, as in `Tls`.
+priv fn Loader.handshake_first(mut l: Loader, slot: ConfSlot) -> Option<u64> {
+    let delay: Option<i64> = match l.tree.values[slot.value.to_u64()] {
+        .Flag(on) => { return if on { .Some(0) } else { .None } }
+        .Text(s) => match lower(s) {
+            "true" | "on" => .Some(0)
+            "false" | "off" => { return .None }
+            "auto" | "auto_fallback" => .Some(50_000_000)
+            _ => parse_duration(s)
+        }
+        _ => .None
+    }
+    let ns = delay ?? -1
+    if ns < 0 {
+        l.bad(slot, "expected true, false, \"auto\" or a duration such as \"100ms\"")
+        return .None
+    }
+    .Some(ns.to_u64())
+}
+
+/// Checks a list of cipher suites or curves, which `package tls` does not let us choose. Answers
+/// whether one of them is insecure.
+priv fn Loader.offers(mut l: Loader, list: ConfSlot, offer: fn(str) -> Offer, served: str) -> bool {
+    let n = l.len_of(list)
+    if !l.is_list(list) || n == 0 {
+        l.bad(list, "expected a list of names between brackets, with at least one")
+        return false
+    }
+    if !l.count(list, n) { return false }
+    let before = l.problems.len()
+    let common = false
+    let insecure = false
+    for slot in l.slots_of(list) {
+        let .Some(name) = l.text(slot) else { continue }
+        match offer(name) {
+            .Served => { common = true }
+            .Missing => {}
+            .Insecure => { insecure = true }
+            .Unknown => l.bad(slot, "unknown name")
+        }
+    }
+    if l.problems.len() == before {
+        if common { l.warn(list, "ignored: this server always offers $served") } else { l.bad(list, "nothing in this list can be served: this server offers $served") }
+    }
+    insecure
+}
+
+/// Reads a password or a token.
+priv fn Loader.secret(mut l: Loader, slot: ConfSlot) -> Option<str> {
+    let text = l.text(slot)
+    if text is .Some(s) && is_bcrypt(s) { l.bad(slot, "bcrypt hashes are not supported by this server") }
+    text
+}
+
+/// Reads the block that decides who may connect. A block that would let everyone in is refused,
+/// where Go starts an open server.
+priv fn Loader.authorization(mut l: Loader, block: ConfSlot, mut cfg: Config) {
+    let .Some(slots) = l.table(block) else { return }
+    let before = l.problems.len()
+    let user: Option<str> = .None
+    let password: Option<str> = .None
+    let token: Option<str> = .None
+    let users: Option<Vec<User>> = .None
+    let defaults: Option<Permissions> = .None
+    let default_size: u64 = 0
+    let defaults_at = block.clone()
+    for slot in slots {
+        let key = lower(slot.key)
+        match key {
+            "user" | "username" => { user = l.text(slot) }
+            "pass" | "password" => { password = l.secret(slot) }
+            "token" => { token = l.secret(slot) }
+            "timeout" => {
+                // As in Go, 0 keeps the default.
+                if l.duration(slot) is .Some(ns) {
+                    if ns > 60 * SECOND { l.doubt(slot, "a timeout above one minute; a bare number counts seconds") }
+                    cfg.auth_timeout_ns = ns
+                    l.login_time = true
+                }
+            }
+            "users" => { users = l.users(slot) }
+            "default_permission" | "default_permissions" | "permissions" => {
+                let count = l.entries
+                defaults = l.permissions(slot)
+                default_size = l.entries - count
+                defaults_at = slot.clone()
+            }
+            _ => l.other(slot, key, false)
+        }
+    }
+    if l.problems.len() > before { return }
+
+    if token is .Some(t) && t.len() == 0 { l.bad(block, "the token is empty") }
+    if user is .Some(u) && u.len() == 0 { l.bad(block, "the user name is empty") }
+    if password is .Some(_) && user is .None { l.bad(block, "a password without a user") }
+    if token is .Some(_) && user is .Some(_) { l.bad(block, "a user and a token exclude each other") }
+    if users is .Some(_) && (token is .Some(_) || user is .Some(_)) { l.bad(block, "a users list excludes a single user and a token") }
+    let listed: u64 = if users is .Some(list) { list.len() } else { 0 }
+    if token is .None && user is .None && password is .None && listed == 0 {
+        l.bad(block, "this block names no user and no token, so nobody could be checked")
+    }
+    if defaults is .Some(_) && users is .None { l.warn(defaults_at, "ignored: these permissions apply to a users list only") }
+    if user is .Some(_) && (password ?? "").len() == 0 { l.warn(block, "this user has no password, and gets in with an empty one") }
+
+    cfg.user = user ?? ""
+    cfg.password = password ?? ""
+    cfg.token = token ?? ""
+    cfg.users = users ?? []
+    if defaults is .Some(shared) {
+        for i in 0..cfg.users.len() {
+            if cfg.users[i].permissions is .None {
+                if !l.count(defaults_at, default_size) { return }
+                cfg.users[i].permissions = .Some(shared.clone())
+            }
+        }
+    }
+}
+
+priv fn Loader.users(mut l: Loader, list: ConfSlot) -> Option<Vec<User>> {
+    if !l.is_list(list) {
+        l.bad(list, "expected a list of users between brackets")
+        return .None
+    }
+    let n = l.len_of(list)
+    if !l.count(list, n) { return .None }
+    let entries = l.slots_of(list)
+    let users: Vec<User> = []
+    let seen: Set<str> = Set.new()
+    for entry in entries {
+        let .Some(slots) = l.table(entry) else { continue }
+        let before = l.problems.len()
+        let user = User {}
+        let has_password = false
+        for slot in slots {
+            let key = lower(slot.key)
+            match key {
+                "user" | "username" => { user.name = l.text(slot) ?? "" }
+                "nkey" => {
+                    user.nkey = l.text(slot) ?? ""
+                    if nkey_public(user.nkey) is .None { l.bad(slot, "not a public user nkey (\"U...\")") }
+                }
+                "pass" | "password" => {
+                    user.password = l.secret(slot) ?? ""
+                    has_password = true
+                }
+                "permission" | "permissions" | "authorization" => { user.permissions = l.permissions(slot) }
+                "allowed_connection_types" | "connection_types" | "clients" => l.connection_types(slot)
+                _ => l.other(slot, key, false)
+            }
+        }
+        if l.problems.len() > before { continue }
+        let name = if user.nkey.len() > 0 { user.nkey.clone() } else { user.name.clone() }
+        if name.len() == 0 { l.bad(entry, "a user needs a name or an nkey") }
+        else if user.nkey.len() > 0 && (user.name.len() > 0 || has_password) { l.bad(entry, "an nkey user takes no name and no password") }
+        else if seen.contains(name) { l.bad(entry, "this user is already in the list") }
+        else if user.nkey.len() == 0 && user.password.len() == 0 { l.warn(entry, "this user has no password, and gets in with an empty one") }
+        seen.insert(name)
+        users.push(move user)
+    }
+    .Some(move users)
+}
+
+/// Only plain TCP exists here, so a user without it could never connect.
+priv fn Loader.connection_types(mut l: Loader, slot: ConfSlot) {
+    let types = l.texts(slot)
+    let .Some(names) = types else { return }
+    let standard = names.len() == 0
+    for name in names {
+        match lower(name) {
+            "standard" => { standard = true }
+            "websocket" | "leafnode" | "leafnode_ws" | "mqtt" | "mqtt_ws" | "in_process" => {}
+            _ => l.bad(slot, "unknown connection type")
+        }
+    }
+    if !standard { l.bad(slot, "this user may not use STANDARD connections, the only ones this server has") }
+}
+
+/// One text or a list of texts.
+priv fn Loader.texts(mut l: Loader, slot: ConfSlot) -> Option<Vec<str>> {
+    let n = l.len_of(slot)
+    if !l.count(slot, n) { return .None }
+    let entries: Vec<ConfSlot> = if l.is_list(slot) { l.slots_of(slot) } else { [slot.clone()] }
+    let out: Vec<str> = []
+    for entry in entries {
+        let .Some(text) = l.text(entry) else { return .None }
+        out.push(text)
+    }
+    .Some(move out)
+}
+
+/// The subjects of one permission list.
+priv fn Loader.subject_list(mut l: Loader, slot: ConfSlot, queue: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(texts) = l.texts(slot) else { return out }
+    for i in 0..texts.len() {
+        if clean_subject(texts[i], queue) is .Some(subject) { out.push(subject.clone()) } else {
+            l.bad(slot, "entry ${i + 1} is not a valid subject")
+        }
+    }
+    out
+}
+
+priv fn Loader.is_empty_list(l: Loader, slot: ConfSlot) -> bool {
+    l.is_list(slot) && l.len_of(slot) == 0
+}
+
+/// Reads the allowed and the denied subjects: a subject, a list, or a block with `allow` and `deny`.
+priv fn Loader.subject_rules(mut l: Loader, slot: ConfSlot, queue: bool) -> (Vec<str>, Vec<str>) {
+    let allow: Vec<str> = []
+    let deny: Vec<str> = []
+    let empty = "an empty list allows every subject; to allow none, deny \">\""
+    if l.tree.values[slot.value.to_u64()] is .Table(_) {
+        let entries = l.table(slot) ?? []
+        for entry in entries {
+            let key = lower(entry.key)
+            if key == "allow" {
+                allow = l.subject_list(entry, queue)
+                if l.is_empty_list(entry) { l.warn(entry, empty) }
+            } else if key == "deny" {
+                deny = l.subject_list(entry, queue)
+            } else {
+                l.other(entry, key, false)
+            }
+        }
+    } else {
+        allow = l.subject_list(slot, queue)
+        if l.is_empty_list(slot) { l.warn(slot, empty) }
+    }
+    (move allow, move deny)
+}
+
+priv fn Loader.permissions(mut l: Loader, block: ConfSlot) -> Option<Permissions> {
+    let .Some(slots) = l.table(block) else { return .None }
+    let p = Permissions {}
+    for slot in slots {
+        let key = lower(slot.key)
+        match key {
+            "pub" | "publish" | "import" => {
+                let (allow, deny) = l.subject_rules(slot, false)
+                p.publish_allow = if allow.len() > 0 { .Some(allow) } else { .None }
+                p.publish_deny = deny
+            }
+            "sub" | "subscribe" | "export" => {
+                let (allow, deny) = l.subject_rules(slot, true)
+                p.subscribe_allow = allow
+                p.subscribe_deny = deny
+            }
+            "publish_allow_responses" | "allow_responses" => { p.responses = l.responses(slot) }
+            _ => l.other(slot, key, false)
+        }
+    }
+    .Some(move p)
+}
+
+priv fn Loader.responses(mut l: Loader, slot: ConfSlot) -> Option<Responses> {
+    if l.tree.values[slot.value.to_u64()] is .Flag(on) { return if on { .Some(Responses {}) } else { .None } }
+    let .Some(entries) = l.table(slot) else { return .None }
+    let r = Responses {}
+    for entry in entries {
+        let key = lower(entry.key)
+        match key {
+            "max" | "max_msgs" | "max_messages" | "max_responses" => if l.int(entry) is .Some(n) { if n != 0 { r.max = n } }
+            "expires" | "expiration" | "ttl" => if l.text(entry) is .Some(s) {
+                if parse_duration(s) is .Some(ns) { if ns != 0 { r.expires_ns = ns } } else { l.bad(entry, "expected a duration such as \"10s\" or \"1m30s\"") }
+            }
+            _ => l.other(entry, key, false)
+        }
+    }
+    .Some(r)
+}
+
+priv fn read_conf(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_regular_bounded(path, CONF_MAX_BYTES)?.to_str()?
+}
+
+/// Reads a file, or tells why not.
+priv fn read_or_why(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    try { .Ok(read_conf(path)?) } catch {
+        std.sys.IoError { kind, .. } => .Err("cannot read ${path}: ${kind.message()}")
+        std.Malformed { .. } => .Err("$path is not UTF-8 text")
+    }
+}
+
+/// Says what `allow_non_tls: true` means next to the other settings.
+priv fn Loader.mixed(mut l: Loader, slot: ConfSlot, cfg: Config) {
+    let .Some(tls) = cfg.tls else {
+        l.warn(slot, "no effect without TLS: this file has no \"tls\" block")
+        return
+    }
+    if tls.handshake_first is .Some(0) {
+        l.warn(slot, "no effect: \"handshake_first\" requires TLS from every client")
+        return
+    }
+    let passwords = cfg.user.len() > 0 || cfg.token.len() > 0
+    for user in cfg.users { if user.nkey.len() == 0 { passwords = true } }
+    if passwords { l.warn(slot, "clients may still send passwords and tokens in clear text") }
+}
+
+/// The part of `load_config` that follows the reading.
+priv fn fill_config(move tree: ConfTree, mut cfg: Config, mut warnings: Vec<str>, strict: bool) -> Vec<str> {
+    let l = Loader { tree, strict }
+    let slots = l.tree.root.clone()
+    for slot in slots { l.top(slot, mut cfg) }
+    if l.problems.len() == 0 {
+        if cfg.tls is .Some(tls) && !l.login_time { cfg.auth_timeout_ns = std.num.min(tls.timeout_ns + SECOND, I64_MAX) }
+        if cfg.allow_non_tls {
+            for slot in slots { if lower(slot.key) == "allow_non_tls" { l.mixed(slot, cfg) } }
+        }
+    }
+    for text in l.warnings { warnings.push(text.clone()) }
+    l.problems
+}
+
+/// Fills `cfg` from the file at `path`. Returns the problems found, one line each as
+/// "path:line:col: text"; none means success. Neither list ever holds a password, a token or a hash.
+/// With `check_only`, for the flag `-t`, the warnings Go gives too count as problems.
+pub fn load_config(path: str, mut cfg: Config, mut warnings: Vec<str>, check_only: bool = false) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let first = match read_or_why(path) {
+        .Ok(text) => text
+        .Err(why) => { return [why] }
+    }
+    let p = ConfParser.new(path, move first)
+    loop {
+        match move p.run() {
+            .Done => { break }
+            .Failed(why) => { return [why] }
+            .File(name) => match read_or_why(name) {
+                .Ok(text) => p.give_file(name, text)
+                .Err(why) => { return [p.describe_ask(why)] }
+            }
+            .Env(name) => p.give_env(std.sys.Env.var(name))
+        }
+    }
+    let ConfParser { tree, .. } = move p
+    if tree.root.len() == 0 {
+        let empty = "$path: the file sets nothing"
+        if check_only { return [empty] }
+        warnings.push(empty)
+    }
+    fill_config(move tree, mut cfg, mut warnings, check_only)
+}
+
+/// Checks what the flags can break too. Returns the problems found; none means success.
+pub fn check_config(cfg: Config) -> Vec<str> {
+    let bad: Vec<str> = []
+    if cfg.name.contains(" ") { bad.push("a server name cannot contain spaces") }
+    if cfg.max_payload > I32_MAX.to_u64() { bad.push("max_payload is above $I32_MAX") }
+    if cfg.max_payload > cfg.max_pending { bad.push("max_payload (${cfg.max_payload}) cannot be higher than max_pending (${cfg.max_pending})") }
+    if cfg.max_control_line == 0 || cfg.max_control_line > I32_MAX.to_u64() { bad.push("max_control_line is not between 1 and $I32_MAX") }
+    if cfg.max_sub_tokens > 255 { bad.push("max_sub_tokens is above 255") }
+    for (name, ns) in [("ping_interval", cfg.ping_interval_ns), ("write_deadline", cfg.write_deadline_ns), ("the authorization timeout", cfg.auth_timeout_ns)] {
+        if ns == 0 || ns > I64_MAX { bad.push("$name is out of range") }
+    }
+    if cfg.tls is .Some(tls) {
+        if tls.cert_file.len() == 0 { bad.push("tls: the certificate file is missing (cert_file or --tlscert)") }
+        if tls.key_file.len() == 0 { bad.push("tls: the key file is missing (key_file or --tlskey)") }
+        if tls.timeout_ns == 0 || tls.timeout_ns > I64_MAX { bad.push("tls: the timeout is out of range") }
+        if (tls.handshake_first ?? 0) > I64_MAX { bad.push("tls: handshake_first is out of range") }
+    }
+
+    let single = cfg.user.len() > 0
+    if cfg.password.len() > 0 && !single { bad.push("authorization: a password without a user") }
+    if single && cfg.token.len() > 0 { bad.push("authorization: a user and a token exclude each other") }
+    if cfg.users.len() > 0 && (single || cfg.password.len() > 0 || cfg.token.len() > 0) { bad.push("authorization: a users list excludes a single user and a token") }
+    if is_bcrypt(cfg.password) || is_bcrypt(cfg.token) { bad.push("authorization: bcrypt hashes are not supported by this server") }
+
+    let seen: Set<str> = Set.new()
+    for i in 0..cfg.users.len() {
+        let who = "authorization: user number ${i + 1}"
+        let has_nkey = cfg.users[i].nkey.len() > 0
+        if has_nkey {
+            if nkey_public(cfg.users[i].nkey) is .None { bad.push("$who: not a public user nkey") }
+            if cfg.users[i].name.len() > 0 || cfg.users[i].password.len() > 0 { bad.push("$who: an nkey user takes no name and no password") }
+        } else if cfg.users[i].name.len() == 0 {
+            bad.push("$who: no name and no nkey")
+        }
+        if is_bcrypt(cfg.users[i].password) { bad.push("$who: bcrypt hashes are not supported by this server") }
+        let name = if has_nkey { cfg.users[i].nkey.clone() } else { cfg.users[i].name.clone() }
+        if seen.contains(name) { bad.push("$who: already in the list") }
+        seen.insert(name)
+        if cfg.users[i].permissions is .Some(p) {
+            let none: Vec<str> = []
+            if !all_valid(p.publish_allow ?? none, false) || !all_valid(p.publish_deny, false) { bad.push("$who: invalid publish subject") }
+            if !all_valid(p.subscribe_allow, true) || !all_valid(p.subscribe_deny, true) { bad.push("$who: invalid subscribe subject") }
+        }
+    }
+    if cfg.no_auth_user.len() > 0 && !seen.contains(cfg.no_auth_user) { bad.push("no_auth_user is not in the users list") }
+    bad
+}
+
+priv fn all_valid(subjects: Vec<str>, queue: bool) -> bool {
+    for subject in subjects { if clean_subject(subject, queue) is .None { return false } }
+    true
+}

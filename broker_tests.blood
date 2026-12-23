@@ -1,0 +1,418 @@
+namespace nats
+
+priv const PLAIN: str = "CONNECT {\"verbose\":false,\"pedantic\":false}\r\n"
+priv const FULL: str = "CONNECT {\"verbose\":false,\"pedantic\":false,\"headers\":true,\"no_responders\":true,\"protocol\":1}\r\n"
+
+priv fn broker(move cfg: Config) -> Broker {
+    Broker.new(move cfg, "NID", std.crypto.SipKey.from_bytes([7; 16]), 42, "nonce secret for the tests only")
+}
+
+/// Everything queued for `slot`, marked as sent.
+priv fn take(mut b: Broker, slot: u64) -> str {
+    let out = b.clients[slot].tx.to_str_range(b.clients[slot].tx_off, b.clients[slot].tx.len()) catch { _ => "<not utf-8>" }
+    b.sent(slot, b.clients[slot].tx.len() - b.clients[slot].tx_off, 0)
+    out
+}
+
+priv fn send(mut b: Broker, slot: u64, text: str) {
+    b.clients[slot].rx.push_str(text)
+    while b.process(slot, 0) { b.queued = 0 }
+}
+
+priv fn ask(mut b: Broker, slot: u64, text: str) -> str {
+    send(mut b, slot, text)
+    take(mut b, slot)
+}
+
+/// A client that has sent `connect`, with INFO already read.
+priv fn enter(mut b: Broker, connect: str) -> u64 {
+    let slot = b.open("", 0)
+    let _ = ask(mut b, slot, connect)
+    slot
+}
+
+test "INFO comes first, and again after the first PING of a protocol 1 client" {
+    let b = broker(Config { port: 4000 })
+    let c = b.open("10.0.0.9", 0)
+    let info = "INFO {\"server_id\":\"NID\",\"server_name\":\"NID\",\"version\":\"$PROTOCOL_VERSION\",\"proto\":1,\"go\":\"blood\",\"host\":\"0.0.0.0\",\"port\":4000,\"headers\":true,\"max_payload\":1048576,\"client_id\":1,\"client_ip\":\"10.0.0.9\""
+    assert take(mut b, c) == "$info} \r\n"
+    assert ask(mut b, c, "PING\r\n") == "PONG\r\n"
+    assert ask(mut b, c, FULL) == ""
+    assert ask(mut b, c, "PING\r\n") == "PONG\r\n$info,\"connect_info\":true,\"remote_account\":\"$$G\"} \r\n"
+    assert ask(mut b, c, "PING\r\n") == "PONG\r\n"
+}
+
+test "a client that skipped CONNECT is verbose and pedantic" {
+    let b = broker(Config {})
+    let c = b.open("", 0)
+    let _ = take(mut b, c)
+    assert ask(mut b, c, "SUB foo 1\r\n") == "+OK\r\n"
+    assert ask(mut b, c, "PUB foo 2\r\nhi\r\n") == "+OK\r\nMSG foo 1 2\r\nhi\r\n"
+    assert ask(mut b, c, "PUB a.* 0\r\n\r\n") == "-ERR 'Invalid Publish Subject'\r\n+OK\r\n"
+}
+
+test "delivery carries the reply subject and each sid" {
+    let b = broker(Config {})
+    let a = enter(mut b, PLAIN)
+    let c = enter(mut b, PLAIN)
+    send(mut b, a, "SUB foo.* one\r\nSUB foo.bar two\r\nSUB nope three\r\n")
+    assert ask(mut b, c, "PUB foo.bar _INBOX.1 5\r\nhello\r\n") == ""
+    let got = take(mut b, a)
+    assert got.contains("MSG foo.bar one _INBOX.1 5\r\nhello\r\n")
+    assert got.contains("MSG foo.bar two _INBOX.1 5\r\nhello\r\n")
+    assert got.len() == 2 * "MSG foo.bar one _INBOX.1 5\r\nhello\r\n".len()
+}
+
+test "a message survives being cut at any byte" {
+    let text = "SUB a 1\r\nPUB a r 5\r\nhe\r\no\r\nPING\r\nHPUB a 12 14\r\nNATS/1.0\r\n\r\nhi\r\n"
+    let whole = broker(Config {})
+    let w = enter(mut whole, FULL)
+    let expected = ask(mut whole, w, text)
+    assert expected.contains("HMSG a 1 12 14\r\nNATS/1.0\r\n\r\nhi\r\n")
+    for cut in 0..text.len() {
+        let b = broker(Config {})
+        let c = enter(mut b, FULL)
+        send(mut b, c, text[0..cut])
+        assert ask(mut b, c, text[cut..text.len()]) == expected
+    }
+}
+
+test "want_read names what a payload still lacks" {
+    let b = broker(Config {})
+    let c = enter(mut b, PLAIN)
+    send(mut b, c, "PUB a 1000\r\nabc")
+    assert b.want_read(c) == 999
+    send(mut b, c, "PING")
+    assert b.want_read(c) == 995
+}
+
+test "headers are cut for a client that did not ask for them" {
+    let b = broker(Config {})
+    let old = enter(mut b, PLAIN)
+    let new = enter(mut b, FULL)
+    send(mut b, old, "SUB h 1\r\n")
+    send(mut b, new, "SUB h 2\r\n")
+    let block = "NATS/1.0\r\nA: b\r\n\r\n"
+    assert ask(mut b, new, "HPUB h 18 20\r\n${block}ok\r\n") == "HMSG h 2 18 20\r\n${block}ok\r\n"
+    assert take(mut b, old) == "MSG h 1 2\r\nok\r\n"
+    let _ = ask(mut b, old, "HPUB h 18 20\r\n${block}ok\r\n")
+    assert b.clients[old].phase == .Closing
+}
+
+test "each queue group gets one copy" {
+    let b = broker(Config {})
+    let p = enter(mut b, PLAIN)
+    let members: Vec<u64> = []
+    for i in 0..3 {
+        let c = enter(mut b, PLAIN)
+        send(mut b, c, if i == 0 { "SUB job.* g 1\r\n" } else { "SUB job.x g 1\r\n" })
+        members.push(c)
+    }
+    let seen: Vec<u64> = [0, 0, 0]
+    for _ in 0..300 { send(mut b, p, "PUB job.x 0\r\n\r\n") }
+    let one = "MSG job.x 1 0\r\n\r\n".len()
+    for i in 0..3 { seen[i] = take(mut b, members[i]).len() / one }
+    assert seen[0] + seen[1] + seen[2] == 300
+    for n in seen { assert n > 50 }
+}
+
+test "echo off skips the publisher, also inside a queue group" {
+    let b = broker(Config {})
+    let quiet = enter(mut b, "CONNECT {\"verbose\":false,\"echo\":false}\r\n")
+    let other = enter(mut b, PLAIN)
+    send(mut b, quiet, "SUB q g 1\r\nSUB q 2\r\n")
+    send(mut b, other, "SUB q g 1\r\n")
+    for _ in 0..20 { assert ask(mut b, quiet, "PUB q 1\r\nx\r\n") == "" }
+    assert take(mut b, other).len() == 20 * "MSG q 1 1\r\nx\r\n".len()
+}
+
+test "UNSUB with a maximum counts what was already delivered" {
+    let b = broker(Config {})
+    let c = enter(mut b, PLAIN)
+    let msg = "MSG a 1 1\r\nx\r\n"
+    let pub = "PUB a 1\r\nx\r\n"
+    assert ask(mut b, c, "SUB a 1\r\n$pub${pub}UNSUB 1 3\r\n$pub$pub$pub") == "$msg$msg$msg"
+    assert b.subscription_count() == 0
+    assert ask(mut b, c, "SUB a 1\r\n$pub${pub}UNSUB 1 2\r\n$pub") == "$msg$msg"
+    assert ask(mut b, c, "SUB a 1\r\nUNSUB 1\r\n${pub}UNSUB 9\r\nPING\r\n") == "PONG\r\n"
+}
+
+test "a sid in use keeps its first subscription" {
+    let b = broker(Config {})
+    let c = enter(mut b, PLAIN)
+    assert ask(mut b, c, "SUB a 1\r\nSUB b 1\r\nPUB b 0\r\n\r\nPUB a 0\r\n\r\n") == "MSG a 1 0\r\n\r\n"
+}
+
+test "a request nobody listens to gets 503 on the requester's inbox" {
+    let b = broker(Config {})
+    let c = enter(mut b, FULL)
+    send(mut b, c, "SUB _INBOX.x.* 7\r\n")
+    assert ask(mut b, c, "PUB svc _INBOX.x.1 2\r\nhi\r\n") == "HMSG _INBOX.x.1 7 35 35\r\nNATS/1.0 503\r\nNats-Subject: svc\r\n\r\n\r\n"
+    assert ask(mut b, c, "PUB svc other 2\r\nhi\r\n") == ""
+    let s = enter(mut b, PLAIN)
+    send(mut b, s, "SUB svc 1\r\n")
+    assert ask(mut b, c, "PUB svc _INBOX.x.1 2\r\nhi\r\n") == ""
+}
+
+test "what ends a connection, and what it is told" {
+    let long: str = "a".repeat(4096)
+    let cases: Vec<(str, str)> = [
+        ("BOGUS", "-ERR 'Unknown Protocol Operation'\r\n")
+        ("\r\n", "-ERR 'Unknown Protocol Operation'\r\n")
+        ("PUB a 1048577\r\n", "-ERR 'Maximum Payload Violation'\r\n")
+        ("SUB $long 1\r\n", "-ERR 'maximum control line exceeded'\r\n")
+        ("SUB $long 1", "-ERR 'maximum control line exceeded'\r\n")
+        ("PUB a 2\r\nhiX", "-ERR 'Unknown Protocol Operation'\r\n")
+        ("CONNECT {\"import\":3}\r\n", "")
+        ("CONNECT {\"name\":\"$long\"}\r\n", "-ERR 'maximum control line exceeded'\r\n")
+        ("PUB a\r\n", "")
+        ("PUB a b c 1\r\n", "")
+        ("PUB a -1\r\n", "")
+        ("PUB a 1234567890\r\n", "")
+        ("HPUB a 5 4\r\n", "")
+        ("SUB a\r\n", "")
+        ("UNSUB \r\n", "")
+        ("UNSUB\r\n", "-ERR 'Unknown Protocol Operation'\r\n")
+        ("CONNECT {\r\n", "")
+        ("CONNECT {\"verbose\":3}\r\n", "")
+        ("CONNECT {\"protocol\":2}\r\n", "-ERR 'invalid client protocol'\r\n")
+        ("CONNECT {\"account\":\"x\"}\r\n", "-ERR 'Authorization Violation'\r\n")
+        ("CONNECT {\"headers\":false,\"no_responders\":true}\r\n", "-ERR 'no responders requires headers support'\r\n")
+    ]
+    for (input, told) in cases {
+        let b = broker(Config {})
+        let c = enter(mut b, FULL)
+        assert ask(mut b, c, input) == told
+        assert b.clients[c].phase == .Closing
+        send(mut b, c, "PING\r\n")
+        assert take(mut b, c) == ""
+    }
+}
+
+test "what is refused without closing" {
+    let b = broker(Config {})
+    let c = enter(mut b, FULL)
+    assert ask(mut b, c, "SUB a..b 1\r\n") == "-ERR 'Invalid Subject'\r\n"
+    assert ask(mut b, c, "SUB a.>.b 1\r\n") == "-ERR 'Invalid Subject'\r\n"
+    assert ask(mut b, c, "PUB _GR_.x 0\r\n\r\n") == "-ERR 'Permissions Violation for Publish to \"_GR_.x\"'\r\n"
+    assert ask(mut b, c, "PUB a _R_.x 0\r\n\r\n") == "-ERR 'Permissions Violation for Publish with Reply of \"_R_.x\"'\r\n"
+    assert ask(mut b, c, "PING\r\n").starts_with("PONG\r\n")
+    assert b.subscription_count() == 0
+}
+
+test "closing frees the subscriptions and the slot, and leaves the others alone" {
+    let b = broker(Config {})
+    let gone = enter(mut b, PLAIN)
+    let stays = enter(mut b, PLAIN)
+    for i in 0..50 {
+        send(mut b, gone, "SUB a.$i $i\r\nSUB q.$i g x$i\r\n")
+        send(mut b, stays, "SUB a.$i $i\r\nSUB q.$i g x$i\r\n")
+    }
+    b.close(gone)
+    assert b.subscription_count() == 100
+    assert b.open_count == 1
+    let next = enter(mut b, PLAIN)
+    assert next == gone
+    for i in 0..50 {
+        assert ask(mut b, stays, "PUB a.$i 0\r\n\r\nPUB q.$i 0\r\n\r\n") == "MSG a.$i $i 0\r\n\r\nMSG q.$i x$i 0\r\n\r\n"
+        send(mut b, stays, "UNSUB $i\r\nUNSUB x$i\r\n")
+    }
+    assert take(mut b, next) == ""
+    assert b.subscription_count() == 0
+    assert b.sublist.node_count() == 0
+}
+
+test "a slow consumer is dropped and the publisher is not" {
+    let b = broker(Config { max_pending: 1000 })
+    let slow = enter(mut b, PLAIN)
+    let p = enter(mut b, PLAIN)
+    send(mut b, slow, "SUB a 1\r\n")
+    let body: str = "x".repeat(300)
+    for _ in 0..3 { send(mut b, p, "PUB a 300\r\n$body\r\n") }
+    assert b.clients[slow].phase == .Open
+    send(mut b, p, "PUB a 300\r\n$body\r\n")
+    assert b.clients[slow].phase == .Dropped
+    assert b.clients[p].phase == .Open
+    assert b.totals.slow_consumers == 1
+}
+
+test "output that stops moving is dropped at the write deadline" {
+    let b = broker(Config {})
+    let c = enter(mut b, PLAIN)
+    send(mut b, c, "PING\r\n")
+    b.sent(c, 0, SECOND)
+    b.sent(c, 2, 5 * SECOND)
+    b.tick(14 * SECOND)
+    assert b.clients[c].phase == .Open
+    b.tick(15 * SECOND)
+    assert b.clients[c].phase == .Dropped
+}
+
+test "a client that never answers PING is stale" {
+    let b = broker(Config { ping_interval_ns: 10 * SECOND })
+    let c = enter(mut b, PLAIN)
+    b.tick(3 * SECOND)
+    assert take(mut b, c) == "PING\r\n"
+    b.tick(12 * SECOND)
+    assert take(mut b, c) == ""
+    b.tick(14 * SECOND)
+    assert take(mut b, c) == "PING\r\n"
+    b.tick(25 * SECOND)
+    assert take(mut b, c) == "-ERR 'Stale Connection'\r\n"
+    assert b.clients[c].phase == .Closing
+}
+
+test "connections past the limit are told so" {
+    let b = broker(Config { max_connections: 1 })
+    let first = b.open("", 0)
+    let second = b.open("", 0)
+    let told = take(mut b, second)
+    assert told.starts_with("INFO ") && told.ends_with("} \r\n-ERR 'maximum connections exceeded'\r\n")
+    assert b.clients[second].phase == .Closing
+    b.close(second)
+    b.close(first)
+    assert take(mut b, b.open("", 0)).starts_with("INFO ")
+}
+
+test "next_dirty names each client once" {
+    let b = broker(Config {})
+    let a = enter(mut b, PLAIN)
+    let c = enter(mut b, PLAIN)
+    while b.next_dirty() is .Some(_) {}
+    send(mut b, a, "SUB x 1\r\n")
+    assert b.next_dirty() is .None
+    send(mut b, c, "PUB x 0\r\n\r\nPUB x 0\r\n\r\n")
+    assert b.next_dirty() == .Some(a)
+    assert b.next_dirty() is .None
+}
+
+test "a large fan-out stops for a flush and loses nothing" {
+    let b = broker(Config {})
+    let p = enter(mut b, PLAIN)
+    let c = enter(mut b, PLAIN)
+    for i in 0..100 { send(mut b, c, "SUB a $i\r\n") }
+    let body: str = "x".repeat(1000)
+    for _ in 0..50 { b.clients[p].rx.push_str("PUB a 1000\r\n$body\r\n") }
+    b.queued = 0
+    let stops: u64 = 0
+    while b.process(p, 0) {
+        assert b.queued < 2 * FLUSH_AT
+        b.queued = 0
+        stops += 1
+    }
+    assert stops >= 4
+    assert b.totals.traffic.out_msgs == 5000
+}
+
+test "a wrong byte after the payload is refused as soon as it arrives" {
+    let b = broker(Config {})
+    let c = enter(mut b, PLAIN)
+    assert ask(mut b, c, "PUB a 4\r\nab") == ""
+    assert ask(mut b, c, "cd") == ""
+    assert ask(mut b, c, "X") == "-ERR 'Unknown Protocol Operation'\r\n"
+}
+
+test "a pedantic client is warned before the payload, and once" {
+    let b = broker(Config {})
+    let c = enter(mut b, "CONNECT {\"verbose\":false}\r\n")
+    assert ask(mut b, c, "PUB a.* 4\r\n") == "-ERR 'Invalid Publish Subject'\r\n"
+    assert ask(mut b, c, "ab") == ""
+    assert ask(mut b, c, "cd\r") == ""
+    assert ask(mut b, c, "\n") == ""
+    assert ask(mut b, c, "PUB a.* 0\r\n\r\n") == "-ERR 'Invalid Publish Subject'\r\n"
+}
+
+test "CONNECT fields match in any letter case" {
+    let b = broker(Config {})
+    let c = enter(mut b, "CONNECT {\"VERBOSE\":false,\"Pedantic\":false}\r\n")
+    assert ask(mut b, c, "PUB a.* 0\r\n\r\n") == ""
+}
+
+test "wrong UTF-8 in CONNECT is replaced, not refused" {
+    let b = broker(Config {})
+    let c = b.open("", 0)
+    let _ = take(mut b, c)
+    b.clients[c].rx.push_str("CONNECT {\"verbose\":false,\"name\":\"a")
+    b.clients[c].rx.push_byte(255)
+    assert ask(mut b, c, "b\"}\r\nPING\r\n") == "PONG\r\n"
+}
+
+test "a carriage return separates arguments in SUB" {
+    let b = broker(Config {})
+    let c = enter(mut b, PLAIN)
+    assert ask(mut b, c, "SUB foo\r1\r\nPUB foo 0\r\n\r\n") == "MSG foo 1 0\r\n\r\n"
+}
+
+test "the rest of a PING line has no limit and is not kept" {
+    let b = broker(Config {})
+    let c = enter(mut b, PLAIN)
+    let junk: str = "x".repeat(10_000)
+    assert ask(mut b, c, "PING $junk") == ""
+    assert ask(mut b, c, junk) == ""
+    assert b.clients[c].rx.len() == 4
+    assert ask(mut b, c, "\r\nPING\r\n") == "PONG\r\nPONG\r\n"
+}
+
+test "reserved names are quoted the way Go does" {
+    let b = broker(Config {})
+    let c = enter(mut b, PLAIN)
+    assert ask(mut b, c, "SUB foo _sys_ 1\r\n") == "-ERR 'Permissions Violation for Subscription to \"foo\" using queue \"_sys_\"'\r\n"
+    assert b.subscription_count() == 0
+    assert ask(mut b, c, "PUB _GR_.\u{e9}\u{200b}\u{7}\\ 0\r\n\r\n") == "-ERR 'Permissions Violation for Publish to \"_GR_.\u{e9}\\u200b\\a\\\\\"'\r\n"
+}
+
+test "a PONG gives the round trip" {
+    let b = broker(Config {})
+    let c = enter(mut b, PLAIN)
+    assert ask(mut b, c, "PONG\r\n") == ""
+    assert b.clients[c].rtt_ns == 1
+    b.tick(3 * SECOND)
+    assert take(mut b, c) == "PING\r\n"
+    b.clients[c].rx.push_str("PONG\r\n")
+    let _ = b.process(c, 3 * SECOND + 1_500)
+    assert b.clients[c].rtt_ns == 1_500
+}
+
+test "INFO says whether TLS is required, available or absent" {
+    let plain = broker(Config {})
+    assert !take(mut plain, plain.open("", 0)).contains("tls_")
+
+    let required = broker(Config { tls: .Some(Tls {}) })
+    let c = required.open("", 0)
+    assert take(mut required, c).contains(",\"tls_required\":true")
+    let again = ask(mut required, c, "CONNECT {\"verbose\":false,\"protocol\":1}\r\nPING\r\n")
+    assert again.contains(",\"tls_required\":true") && again.contains("connect_info")
+
+    let both = broker(Config { tls: .Some(Tls {}), allow_non_tls: true })
+    let info = take(mut both, both.open("", 0))
+    assert info.contains(",\"tls_available\":true") && !info.contains("tls_required")
+}
+
+test "a client that lets the first handshake pass gets the usual INFO" {
+    let b = broker(Config { tls: .Some(Tls { handshake_first: .Some(50_000_000) }), allow_non_tls: true })
+    let c = b.open("", 0)
+    b.greet_late(c)
+    let info = take(mut b, c)
+    assert info.starts_with("INFO ") && info.ends_with("} \r\n")
+    assert info.contains(",\"tls_available\":true") && !info.contains("tls_required")
+    let early = take(mut b, b.open("", 0))
+    assert early.contains(",\"tls_required\":true") && early.contains(",\"tls_available\":true")
+}
+
+test "a full server says so in clear text, without INFO when the handshake comes first" {
+    let b = broker(Config { max_connections: 0, tls: .Some(Tls { handshake_first: .Some(0) }) })
+    assert take(mut b, b.open("", 0)) == "-ERR 'maximum connections exceeded'\r\n"
+}
+
+test "no timer runs before the handshake, and then each starts afresh" {
+    let b = broker(Config { token: "t", tls: .Some(Tls {}) })
+    let c = b.open("", 0)
+    let _ = take(mut b, c)
+    b.tick(500 * SECOND)
+    assert take(mut b, c) == ""
+    b.begin(c, .Some(TlsInfo { cipher: "X", first: false }), 500 * SECOND)
+    b.tick(501 * SECOND)
+    assert take(mut b, c) == ""
+    b.tick(502 * SECOND)
+    assert take(mut b, c) == "-ERR 'Authentication Timeout'\r\n"
+}

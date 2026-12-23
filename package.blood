@@ -1,0 +1,8 @@
+Package {
+    name: "nats"
+    version: "0.1.0"
+    entry: "nats.main"
+    deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+    // For std.os.Libc, which reads a client's address.
+    ffi: Ffi {}
+}

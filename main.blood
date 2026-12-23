@@ -1,0 +1,452 @@
+/// The `nats-blood` program: flags, identity and logs.
+namespace nats
+
+priv const BASE32: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+
+priv const LOG_MODE: u32 = 0o640
+priv const PID_MODE: u32 = 0o600
+
+priv const USAGE: str = """
+    Usage: nats-blood [options]
+
+        -a, --addr, --net HOST      Listen on this IP address or localhost (default: 0.0.0.0)
+        -p, --port PORT             Listen on this port, 0 for any free one (default: 4222)
+        -n, --name, --server_name NAME
+                                    Server name (default: the server id)
+        -P, --pid FILE              Write the process id to this file
+        -m, --http_port PORT        Serve HTTP monitoring on this port, -1 for any free one
+        -c, --config FILE           Configuration file; the other options win over it
+        -t                          Check the configuration file and exit
+            --max_payload BYTES     Largest message payload (default: 1048576)
+            --max_connections N     Most clients at once (default: 65536)
+            --max_pending BYTES     Most output a client may leave unread (default: 67108864)
+            --ping_interval SECONDS Time between pings (default: 120)
+
+        -l, --log FILE              Append the log to this file instead of stderr
+        -D, --debug                 Log connections too
+
+            --user USER             User required for connections
+            --pass PASSWORD         Password required for connections
+            --auth TOKEN            Authorization token required for connections
+
+            --tls                   Encrypt client connections with TLS 1.3
+            --tlscert FILE          Server certificate, then those of its issuers, in PEM
+            --tlskey FILE           Private key of the certificate
+
+        -h, --help                  Show this message
+        -v, --version               Show the version
+    """
+
+priv enum Request {
+    Serve
+    Help
+    Version
+    Bad(str)
+}
+
+/// What the flags say besides the settings.
+priv struct Options {
+    config: str = ""
+    check_only: bool = false
+    /// As given; a certificate or a key alone turns TLS on too.
+    tls: Option<bool> = .None
+    tls_cert: str = ""
+    tls_key: str = ""
+}
+
+priv fn number_between(text: str, low: u64, high: u64) -> Option<u64> {
+    let n = try { std.num.parse_u64(text)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if n < low || n > high { .None } else { .Some(n) }
+}
+
+/// Reads the flags the way Go's `flag` package does: one dash or two, `-flag value` or `-flag=value`.
+/// A refusal never repeats an argument that could be a misplaced secret.
+priv fn read_flags(args: [str], mut cfg: Config, mut opts: Options) -> Request {
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if !arg.starts_with("-") { return .Bad("argument $i is not an option") }
+        let body = if arg.starts_with("--") { arg[2..] } else { arg[1..] }
+        let eq = body.find("=") ?? body.len()
+        let name = body[..eq]
+        if name == "h" || name == "help" { return .Help }
+        if name == "v" || name == "version" { return .Version }
+        if name == "t" || name == "D" || name == "debug" || name == "tls" {
+            let given = if eq < body.len() { body[eq + 1..].clone() } else { "true" }
+            if given != "true" && given != "false" { return .Bad("invalid value for flag -$name: want true or false") }
+            match name {
+                "t" => { opts.check_only = given == "true" }
+                "tls" => { opts.tls = .Some(given == "true") }
+                _ => { cfg.debug = given == "true" }
+            }
+            continue
+        }
+        let known: Vec<str> = [
+            "a", "addr", "net", "p", "port", "n", "name", "server_name", "P", "pid", "m", "http_port", "c", "config", "l", "log",
+            "user", "pass", "auth", "tlscert", "tlskey", "max_payload", "max_connections", "max_pending", "ping_interval",
+        ]
+        if !known.contains(name) { return .Bad("flag provided but not defined: -$name") }
+
+        if eq == body.len() && i == args.len() { return .Bad("flag needs a value: -$name") }
+        let value = if eq < body.len() { body[eq + 1..].clone() } else { args[i].clone() }
+        if eq == body.len() { i += 1 }
+        // An unset shell variable must not turn authentication off.
+        if value.len() == 0 { return .Bad("flag needs a value: -$name") }
+        let text = true
+        match name {
+            "a" | "addr" | "net" => { cfg.host = value.clone() }
+            "n" | "name" | "server_name" => { cfg.name = value.clone() }
+            "P" | "pid" => { cfg.pid_file = value.clone() }
+            "c" | "config" => { opts.config = value.clone() }
+            "l" | "log" => { cfg.log_file = value.clone() }
+            "user" => { cfg.user = value.clone() }
+            "pass" => { cfg.password = value.clone() }
+            "auth" => { cfg.token = value.clone() }
+            "tlscert" => { opts.tls_cert = value.clone() }
+            "tlskey" => { opts.tls_key = value.clone() }
+            _ => { text = false }
+        }
+        if text { continue }
+        if (name == "m" || name == "http_port") && value == "-1" {
+            cfg.http_port = .Some(0)
+            continue
+        }
+        let (low, high): (u64, u64) = match name {
+            "p" | "port" | "m" | "http_port" => (0, 65_535)
+            "ping_interval" => (1, 1_000_000_000)
+            "max_payload" => (0, 999_999_999)
+            _ => (1, 1_000_000_000_000)
+        }
+        let .Some(n) = number_between(value, low, high) else {
+            return .Bad("invalid value for flag -$name: want a number from $low to $high")
+        }
+        match name {
+            "p" | "port" => { cfg.port = n.to_u16() }
+            // As in Go, 0 is off.
+            "m" | "http_port" => { cfg.http_port = if n > 0 { .Some(n.to_u16()) } else { .None } }
+            "ping_interval" => { cfg.ping_interval_ns = n * SECOND }
+            "max_payload" => { cfg.max_payload = n }
+            "max_connections" => { cfg.max_connections = n }
+            _ => { cfg.max_pending = n }
+        }
+    }
+    if opts.tls ?? (opts.tls_cert.len() > 0 || opts.tls_key.len() > 0) {
+        let t = if cfg.tls is .Some(set) { set.clone() } else { Tls {} }
+        if opts.tls_cert.len() > 0 { t.cert_file = opts.tls_cert.clone() }
+        if opts.tls_key.len() > 0 { t.key_file = opts.tls_key.clone() }
+        cfg.tls = .Some(t)
+    } else if opts.tls is .Some(_) {
+        cfg.tls = .None
+    }
+    .Serve
+}
+
+/// Where log lines go: the file, or stderr.
+pub linear struct Log {
+    pub debug: bool
+    priv file: Option<std.os.Fd>
+}
+
+priv fn Log.open(path: str, debug: bool) -> Log needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.len() == 0 { return Log { debug, file: .None } }
+    Log { debug, file: .Some(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, LOG_MODE)?) }
+}
+
+pub fn Log.close(move l: Log) needs { std.sys.Fs } {
+    let Log { debug: _, file } = move l
+    if move file is .Some(fd) { std.sys.Fs.close(move fd) ?? () }
+}
+
+/// One line in the Go server's format, in local time.
+pub fn Log.line(l: Log, level: str, text: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs } {
+    let at = std.sys.Clock.wall()
+    let t = std.time.local(at) ?? std.time.utc(at)
+    let stamp = std.time.format_civil(t, "%Y/%m/%d %T.%N")
+    // `%N` is nanoseconds; the Go server prints microseconds.
+    let line = "[${std.sys.Process.pid()}] ${stamp[..stamp.len() - 3]} [$level] $text"
+    if l.file is .Some(fd) && (try std.sys.Fs.write_all(fd, "$line\n")) is .Ok(_) { return }
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn new_server_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let id = std.bytes.Bytes.new()
+    id.push_byte('N')
+    for x in std.sys.Random.bytes(55)? { id.push_byte(BASE32.byte((x & 31).to_u64())) }
+    std.bytes.Bytes.into_str_lossy(move id)
+}
+
+priv fn random_seed() -> u64 needs { std.sys.Random } fails { std.os.Errno } {
+    let seed: u64 = 0
+    for x in std.sys.Random.bytes(8)? { seed = (seed << 8) | x.to_u64() }
+    seed
+}
+
+priv fn host_port(host: str, port: u16) -> str {
+    if host.contains(":") && !host.starts_with("[") { "[$host]:$port" } else { "$host:$port" }
+}
+
+priv fn is_loopback(host: str) -> bool {
+    host == "localhost" || host == "::1" || host == "[::1]" || (host.starts_with("127.") && !host.contains(":"))
+}
+
+priv fn has_plain_password(cfg: Config) -> bool {
+    if cfg.password.len() > 0 { return true }
+    for user in cfg.users {
+        if user.password.len() > 0 { return true }
+    }
+    false
+}
+
+/// Whether clients log in with a password or a token.
+priv fn takes_secrets(cfg: Config) -> bool {
+    if cfg.user.len() > 0 || cfg.token.len() > 0 { return true }
+    for user in cfg.users {
+        if user.nkey.len() == 0 { return true }
+    }
+    false
+}
+
+/// What follows from flags that turn on TLS or a login, for which the file alone gave no reason.
+priv fn after_flags(mut cfg: Config, file_tls: bool, file_secrets: bool, mut warnings: Vec<str>) {
+    let .Some(t) = cfg.tls else { return }
+    // As in Go, clients get longer to log in, unless a time was set.
+    if !file_tls && cfg.auth_timeout_ns == (Config {}).auth_timeout_ns { cfg.auth_timeout_ns = t.timeout_ns + SECOND }
+    // The file alone could not know.
+    if !file_tls { warnings.retain { w => !w.contains("no effect without TLS") } }
+    if cfg.allow_non_tls && t.handshake_first != .Some(0) && takes_secrets(cfg) && !(file_tls && file_secrets) {
+        warnings.push("allow_non_tls: clients may still send passwords and tokens in clear text")
+    }
+}
+
+priv fn write_pid(path: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, PID_MODE)?
+    let written = try std.sys.Fs.write_all(fd, "${std.sys.Process.pid()}")
+    std.sys.Fs.close(move fd)?
+    if written is .Err(e) { fail e }
+}
+
+priv fn serve(move cfg: Config, config_file: str, warnings: Vec<str>) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Fs, std.os.Libc }
+{
+    let log = Log.open(cfg.log_file, cfg.debug) catch {
+        e => {
+            std.sys.Stdio.eprintln("nats-blood: cannot open the log file ${cfg.log_file}: $e")
+            return 1
+        }
+    }
+    defer Log.close(move log)
+    try {
+        let id = new_server_id()?
+        let key = std.crypto.SipKey.random()?
+        let seed = random_seed()?
+        let nonce_secret = std.sys.Random.bytes(32)?
+        log.line("INF", "Starting nats-blood")
+        log.line("INF", "  Version:  $VERSION")
+        log.line("INF", "  Name:     ${if cfg.name.len() == 0 { id.clone() } else { cfg.name.clone() }}")
+        log.line("INF", "  ID:       $id")
+        if has_plain_password(cfg) { log.line("WRN", "Plaintext passwords detected, use nkeys") }
+        if config_file.len() > 0 { log.line("INF", "Using configuration file: $config_file") }
+        for warning in warnings { log.line("WRN", warning) }
+
+        // Before the port opens, so that a server that cannot serve never seems to be up.
+        let identity: Option<Identity> = if cfg.tls is .Some(t) {
+            let notices: Vec<str> = []
+            let loaded = load_identity(t, mut notices)
+            for notice in notices { log.line("WRN", notice) }
+            match move loaded {
+                .Ok(id) => .Some(move id)
+                .Err(why) => {
+                    log.line("FTL", why)
+                    return 1
+                }
+            }
+        } else {
+            .None
+        }
+        let server = Server.open(mut cfg) catch {
+            e => {
+                if move identity is .Some(id) { id.close() }
+                log.line("FTL", "Error listening on ${host_port(cfg.host, cfg.port)}: $e")
+                return 1
+            }
+        }
+        defer Server.close(move server)
+        if move identity is .Some(id) { server.use_tls(move id) }
+        if cfg.http_port is .Some(port) {
+            server.open_monitor(mut cfg, port) catch {
+                e => {
+                    log.line("FTL", "Can't start HTTP monitoring on ${host_port(http_host(cfg), port)}: $e")
+                    return 1
+                }
+            }
+            log.line("INF", "Starting http monitor on ${host_port(http_host(cfg), cfg.http_port ?? port)}")
+        }
+        log.line("INF", "Listening for client connections on ${host_port(cfg.host, cfg.port)}")
+        if cfg.tls is .Some(t) {
+            let only_first = t.handshake_first == .Some(0)
+            log.line("INF", "TLS ${if cfg.allow_non_tls && !only_first { "available" } else { "required" }} for client connections")
+            if only_first { log.line("WRN", "Clients that do not start with the TLS handshake will fail to connect") }
+        }
+        if cfg.pid_file.len() > 0 {
+            write_pid(cfg.pid_file) catch {
+                e => {
+                    log.line("FTL", "Could not write the pid file ${cfg.pid_file}: $e")
+                    return 1
+                }
+            }
+        }
+        let at = host_port(cfg.host, cfg.port)
+        let open_to_all = !is_loopback(cfg.host)
+        let broker = Broker.new(move cfg, id, key, seed, nonce_secret.view_of())
+        if open_to_all && !broker.auth_required() {
+            log.line("WRN", "No authentication is configured: anyone who can reach $at can publish and subscribe")
+        }
+        log.line("INF", "Server is ready")
+        server.run(mut broker, log)?
+        log.line("INF", "Server Exiting..")
+        0
+    } catch {
+        std.os.Errno { code } => {
+            log.line("FTL", "No random source: ${(std.os.Errno { code }).message()}")
+            1
+        }
+        std.sys.IoError { kind, .. } => {
+            log.line("FTL", "Event loop failed: ${kind.message()}")
+            1
+        }
+    }
+}
+
+priv fn complain(problems: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    for problem in problems { std.sys.Stdio.eprintln("nats-blood: $problem") }
+    1
+}
+
+pub fn main() -> u8
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Fs, std.os.Libc }
+{
+    let opts = Options {}
+    let flags = Config {}
+    match read_flags(std.os.args(), mut flags, mut opts) {
+        .Serve => {}
+        .Help => {
+            std.sys.Stdio.eprintln(USAGE)
+            return 0
+        }
+        .Version => {
+            std.sys.Stdio.eprintln("nats-blood: v$VERSION")
+            return 0
+        }
+        .Bad(why) => return complain([why.clone()])
+    }
+    if opts.check_only && opts.config.len() == 0 {
+        return complain(["must specify [-c, --config] option to check configuration file syntax"])
+    }
+    let cfg = Config {}
+    let warnings: Vec<str> = []
+    if opts.config.len() > 0 {
+        let problems = load_config(opts.config, mut cfg, mut warnings, opts.check_only)
+        if problems.len() > 0 { return complain(problems) }
+    }
+    // Once more, over what the file set.
+    let file_secrets = takes_secrets(cfg)
+    let file_tls = cfg.tls is .Some(_)
+    let _ = read_flags(std.os.args(), mut cfg, mut opts)
+    after_flags(mut cfg, file_tls, file_secrets, mut warnings)
+    let problems = check_config(cfg)
+    if problems.len() > 0 { return complain(problems) }
+    if opts.check_only {
+        if cfg.tls is .Some(t) {
+            match move load_identity(t, mut warnings) {
+                .Ok(id) => id.close()
+                .Err(why) => return complain([why.clone()])
+            }
+        }
+        for warning in warnings { std.sys.Stdio.eprintln("nats-blood: warning: $warning") }
+        std.sys.Stdio.eprintln("nats-blood: configuration file ${opts.config} is valid")
+        return 0
+    }
+    serve(move cfg, opts.config, warnings)
+}
+
+test "flags take one dash or two, and a value after a space or an equals sign" {
+    let args: Vec<str> = [
+        "-a", "::1", "--port=0", "-server_name", "n1", "--ping_interval", "5", "--max_payload=10", "--max_pending", "20", "--max_connections=30",
+        "-m", "8222", "-D", "-t", "--user", "u", "--pass=p=q", "-auth", "k", "-l", "a.log", "-P=b.pid", "--config", "c.conf",
+    ]
+    let c = Config {}
+    let o = Options {}
+    assert read_flags(args, mut c, mut o) is .Serve
+    assert c.host == "::1" && c.port == 0 && c.name == "n1" && c.ping_interval_ns == 5 * SECOND && c.max_payload == 10 && c.max_pending == 20
+    assert c.max_connections == 30 && c.http_port == .Some(8_222) && c.debug && c.log_file == "a.log" && c.pid_file == "b.pid"
+    assert c.user == "u" && c.password == "p=q" && c.token == "k"
+    assert o.check_only && o.config == "c.conf"
+}
+
+test "flags win over what is already set, and only where given" {
+    let c = Config { port: 5_000, name: "file", debug: true, http_port: .Some(8_222) }
+    let o = Options {}
+    let args: Vec<str> = ["-p", "6000", "-D=false", "-m", "0"]
+    assert read_flags(args, mut c, mut o) is .Serve
+    assert c.port == 6_000 && c.name == "file" && !c.debug && c.http_port == .None
+}
+
+test "a certificate or a key alone turns TLS on, and --tls=false turns it off" {
+    let file = Config { tls: .Some(Tls { cert_file: "a", key_file: "b", timeout_ns: 7 }) }
+    let c = file.clone()
+    let o = Options {}
+    assert read_flags(["--tlskey", "k"], mut c, mut o) is .Serve
+    assert c.tls is .Some(t) && t.cert_file == "a" && t.key_file == "k" && t.timeout_ns == 7
+    c = Config {}
+    o = Options {}
+    assert read_flags(["--tlskey=k", "--tlscert", "c", "--tls"], mut c, mut o) is .Serve
+    assert c.tls is .Some(t) && t.cert_file == "c" && t.key_file == "k"
+    c = file.clone()
+    o = Options {}
+    assert read_flags(["--tls=false", "--tlskey=k"], mut c, mut o) is .Serve
+    assert c.tls is .None
+    c = Config {}
+    o = Options {}
+    assert read_flags(["--tls"], mut c, mut o) is .Serve
+    assert check_config(c).len() == 2
+}
+
+test "TLS by flags gives more time to log in, and allow_non_tls a warning when secrets are used" {
+    let t = Tls { cert_file: "a", key_file: "b", timeout_ns: 5 * SECOND }
+    let c = Config { tls: .Some(t.clone()), allow_non_tls: true, user: "u" }
+    let w: Vec<str> = ["f:1:1: \"allow_non_tls\": no effect without TLS: this file has no \"tls\" block"]
+    after_flags(mut c, false, false, mut w)
+    assert c.auth_timeout_ns == 6 * SECOND && w.len() == 1 && w[0].contains("in clear text")
+    w = []
+    c.auth_timeout_ns = 2 * SECOND
+    after_flags(mut c, true, true, mut w)
+    assert c.auth_timeout_ns == 2 * SECOND && w.len() == 0
+    after_flags(mut c, true, false, mut w)
+    assert w.len() == 1
+    let nkeys = Config { tls: .Some(t.clone()), allow_non_tls: true, users: [User { nkey: "U" }] }
+    after_flags(mut nkeys, false, false, mut w)
+    assert w.len() == 1
+}
+
+test "bad flags are refused, without repeating their value" {
+    let cases: Vec<str> = [
+        "--bogus=hunter2", "-p", "-p=65536", "-p=hunter2", "--ping_interval=0", "hunter2", "--pass=", "--auth", "--user=", "-D=hunter2", "--passwd=hunter2",
+        "-m=65536", "-m=-2",
+    ]
+    for arg in cases {
+        let args: Vec<str> = [arg.clone()]
+        let c = Config {}
+        let o = Options {}
+        let refused = match read_flags(args, mut c, mut o) {
+            .Bad(why) => !why.contains("hunter2")
+            _ => false
+        }
+        assert refused
+    }
+}
+
+test "loopback addresses are recognised" {
+    for host in ["localhost", "127.0.0.1", "127.8.0.1", "::1", "[::1]"] { assert is_loopback(host) }
+    for host in ["0.0.0.0", "::", "10.0.0.1", "::ffff:10.0.0.1"] { assert !is_loopback(host) }
+}

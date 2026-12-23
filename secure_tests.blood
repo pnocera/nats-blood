@@ -1,0 +1,343 @@
+/// `Secure` against the package's own client, without sockets. The certificates are made here.
+namespace nats
+
+priv const TLS_AT: u64 = 1_800_000_000
+priv const TLS_CA_KEY: [u8; 32] = [1; 32]
+priv const TLS_LEAF_KEY: [u8; 32] = [2; 32]
+
+priv fn tls_time(seconds: u64) -> std.time.Timestamp { std.time.Timestamp { ns: seconds.to_i64() * 1_000_000_000 } }
+
+priv struct TestCerts {
+    ca: Vec<u8>
+    leaf: Vec<u8>
+}
+
+priv fn test_certs() -> TestCerts fails { tls.CertWriteError } {
+    let validity = tls.CertValidity { not_before: tls_time(TLS_AT), not_after: tls_time(TLS_AT + 1_000) }
+    let ca = tls.cert_ca_p256(tls.CertAuthority { common_name: "test", key: TLS_CA_KEY, serial: [1; 16], validity })?
+    let leaf = tls.cert_leaf_p256("localhost", validity, ca.view_of(), TLS_CA_KEY, TLS_LEAF_KEY, [2; 16])?
+    TestCerts { ca, leaf }
+}
+
+/// What `make_identity` answers: the refusal, or "" with the warnings.
+priv fn try_identity(chain: [u8], key: [u8], at: u64, mut warnings: Vec<str>) -> str {
+    match move make_identity(Tls { cert_file: "c.pem", key_file: "k.pem" }, chain, key, tls_time(at), mut warnings) {
+        .Ok(id) => {
+            id.close()
+            ""
+        }
+        .Err(why) => why
+    }
+}
+
+/// The two ends of a connection and what is on its way between them.
+linear struct Pair {
+    server: tls.TlsServer
+    secure: Secure
+    hs: Vec<tls.TlsHandshake>
+    peer: Vec<tls.Session>
+    /// Clear input of the server.
+    rx: std.bytes.Bytes
+}
+
+priv fn new_pair() -> Pair fails { tls.CertWriteError, tls.CertRejected, std.NotFound } {
+    let certs = test_certs()?
+    let roots = tls.TrustStore.new()
+    roots.insert_der(certs.ca.view_of())?
+    let warnings: Vec<str> = []
+    let made = make_identity(Tls {}, tls.cert_pem(certs.leaf.view_of()).view_of(), tls.p256_pkcs8_pem(TLS_LEAF_KEY)?.view_of(), tls_time(TLS_AT), mut warnings)
+    let id = match move made {
+        .Ok(id) => id
+        .Err(_) => fail std.NotFound {}
+    }
+    let Identity { server, .. } = move id
+    let secure = Secure.new()
+    secure.start(server, [3; 32])
+    let hs = Vec.new_linear<tls.TlsHandshake>()
+    let cfg = tls.ClientConfig { server_name: tls.ServerName.Dns { name: "localhost" }, roots }
+    hs.push_linear(tls.TlsHandshake.client(cfg, [4; 32], tls_time(TLS_AT)))
+    Pair { server, secure, hs, peer: Vec.new_linear<tls.Session>(), rx: std.bytes.Bytes.new() }
+}
+
+priv fn Pair.end(move p: Pair) {
+    let Pair { server, secure, hs, peer, .. } = move p
+    secure.wipe()
+    server.close()
+    Vec.drain_with<tls.TlsHandshake>(move hs) { move h => let _ = h.abort() }
+    Vec.drain_with<tls.Session>(move peer) { move s => s.abort() }
+}
+
+/// Takes all that waits for the client.
+priv fn Pair.arrived(mut p: Pair) -> std.bytes.Bytes {
+    let got = std.bytes.Bytes.new()
+    got.push_bytes(p.secure.out.view_of()[p.secure.out_off..p.secure.out.len()])
+    let _ = p.secure.took(got.len())
+    got
+}
+
+/// The client's side of the handshake: gives what it sends.
+priv fn Pair.client_step(mut p: Pair, mut input: std.bytes.Bytes) -> std.bytes.Bytes fails { tls.Error, std.NotFound } {
+    let out = std.bytes.Bytes.new()
+    match move p.hs.pop_linear()?.step(mut input, mut out)? {
+        tls.Progress.NeedMore { hs } => p.hs.push_linear(move hs)
+        tls.Progress.Established { session, .. } => p.peer.push_linear(move session)
+    }
+    out
+}
+
+/// Runs the handshake with `after` in the client's last flight. Gives the cipher suite.
+priv fn Pair.try_connect(mut p: Pair, after: str, piece: u64) -> str fails { tls.Error, std.NotFound } {
+    let none = std.bytes.Bytes.new()
+    let out = p.client_step(mut none)?
+    for _ in 0..4 {
+        if !p.peer.is_empty_linear() && after.len() > 0 {
+            out.reserve(tls.sealed_len(after.len()))
+            let _ = p.peer[0].seal(after[..], mut out)
+        }
+        let at: u64 = 0
+        while at < out.len() {
+            let n = std.num.min(piece, out.len() - at)
+            p.secure.raw.push_bytes(out.view_of()[at..at + n])
+            at += n
+            match p.secure.shake() {
+                .Done(cipher) => {
+                    p.secure.raw.push_bytes(out.view_of()[at..out.len()])
+                    return cipher.clone()
+                }
+                .Waiting => {}
+                .Refused { why, .. } => return why.clone()
+            }
+        }
+        let input = p.arrived()
+        out = p.client_step(mut input)?
+    }
+    "no end"
+}
+
+priv fn Pair.connect(mut p: Pair, after: str, piece: u64) -> str {
+    p.try_connect(after, piece) catch { _ => "failed" }
+}
+
+priv fn Pair.send(mut p: Pair, text: str) {
+    p.secure.raw.reserve(tls.sealed_len(text.len()))
+    let _ = p.peer[0].seal(text[..], mut p.secure.raw)
+}
+
+/// What the client reads from `input`, and how the last record was.
+priv fn Pair.client_reads(mut p: Pair, mut input: std.bytes.Bytes) -> (std.bytes.Bytes, str) {
+    let clear = std.bytes.Bytes.new()
+    let answers = std.bytes.Bytes.new()
+    loop {
+        match (try p.peer[0].open(mut input, mut clear, mut answers)) {
+            .Ok(tls.Opened.NeedMore) => return (clear, "more")
+            .Ok(tls.Opened.PeerClosed) => return (clear, "closed")
+            .Ok(_) => {}
+            .Err(e) => return (clear, tls_problem(e))
+        }
+    }
+}
+
+test "a handshake in one piece or byte by byte, with the first input right behind it" {
+    for piece in [1u64, 7, 100_000] {
+        let p = new_pair()?
+        assert p.connect("PING\r\n", piece) == "TLS_AES_128_GCM_SHA256"
+        assert p.secure.open(mut p.rx) is .More
+        assert p.rx.view_of().eq("PING\r\n") && p.secure.raw.len() == 0
+        p.end()
+    }
+}
+
+test "input cut anywhere is decrypted as soon as a record is whole" {
+    let p = new_pair()?
+    let _ = p.connect("", 100_000)
+    let text = "0123456789".repeat(5_000)
+    p.send(text)
+    p.send("end")
+    let wire = std.mem.replace<std.bytes.Bytes>(mut p.secure.raw, std.bytes.Bytes.new())
+    let at: u64 = 0
+    while at < wire.len() {
+        let n = std.num.min(997, wire.len() - at)
+        p.secure.raw.push_bytes(wire.view_of()[at..at + n])
+        at += n
+        assert p.secure.open(mut p.rx) is .More
+        assert p.secure.raw.len() < tls.RECORD_HEADER_LEN + tls.RECORD_MAX_CIPHER
+    }
+    assert p.rx.len() == text.len() + 3 && p.rx.view_of()[0..text.len()].eq(text[..]) && p.secure.raw.len() == 0
+    p.end()
+}
+
+test "output is encrypted a part at a time and counts as unsent until the socket has it" {
+    let p = new_pair()?
+    let _ = p.connect("", 100_000)
+    let text = "abcdefgh".repeat(40_000)
+    let at: u64 = 0
+    let clear = std.bytes.Bytes.new()
+    while at < text.len() {
+        assert !p.secure.waits() && p.secure.seal(text[at..text.len()])
+        assert p.secure.sealed <= SEAL_MAX && p.secure.out.len() <= SEAL_MAX + 1_024
+        let part = p.secure.sealed
+        let wire = std.bytes.Bytes.new()
+        wire.push_bytes(p.secure.out.view_of())
+        let done = p.secure.took(1_000)
+        assert done == 1_000
+        done += p.secure.took(p.secure.out.len() - 1_001)
+        // One byte on its way keeps at least one byte of clear output unsent.
+        assert done < part && p.secure.waits()
+        done += p.secure.took(1)
+        assert done == part && p.secure.sealed == 0 && p.secure.out.len() == 0
+        at += part
+        let (got, _) = p.client_reads(mut wire)
+        clear.push_bytes(got.view_of())
+    }
+    assert clear.view_of().eq(text[..])
+    p.end()
+}
+
+test "a request for new keys is answered without other output, once while the answer waits" {
+    let p = new_pair()?
+    let _ = p.connect("", 100_000)
+    assert p.peer[0].update_keys(.Requested, mut p.secure.raw) is .Ok(_)
+    p.send("a")
+    assert p.secure.open(mut p.rx) is .More
+    let waiting = p.secure.out.len()
+    assert waiting > 0 && p.secure.sealed == 0
+    for _ in 0..50 {
+        assert p.peer[0].update_keys(.Requested, mut p.secure.raw) is .Ok(_)
+        p.send("b")
+        assert p.secure.open(mut p.rx) is .More
+    }
+    assert p.secure.out.len() == waiting && p.rx.len() == 51
+    let input = p.arrived()
+    let _ = p.client_reads(mut input)
+    assert p.secure.seal(b"PONG\r\n")
+    input = p.arrived()
+    let (clear, _) = p.client_reads(mut input)
+    assert clear.view_of().eq("PONG\r\n")
+    p.end()
+}
+
+test "both sides can say that they are done" {
+    let p = new_pair()?
+    let _ = p.connect("", 100_000)
+    assert p.secure.seal(b"-ERR 'x'\r\n")
+    p.secure.finish()
+    let input = p.arrived()
+    let (clear, how) = p.client_reads(mut input)
+    assert clear.view_of().eq("-ERR 'x'\r\n") && how == "closed"
+    assert !p.secure.seal(b"late") && !p.secure.waits()
+    p.end()
+
+    let q = new_pair()?
+    let _ = q.connect("", 100_000)
+    q.send("last")
+    q.peer[0].close_notify_in_place(mut q.secure.raw)
+    assert q.secure.open(mut q.rx) is .Closed
+    assert q.rx.view_of().eq("last")
+    q.end()
+}
+
+test "a damaged record or clear text ends the session with an alert, after what came before" {
+    for clear_text in [false, true] {
+        let p = new_pair()?
+        let _ = p.connect("", 100_000)
+        p.send("good")
+        if clear_text {
+            p.secure.raw.push_str("PUB a 1\r\nx\r\n")
+        } else {
+            let bad = p.secure.raw.len() + 9
+            p.send("damaged")
+            let wire = p.secure.raw.view_of().to_vec()
+            wire[bad] = wire[bad] ^ 1
+            p.secure.raw = std.bytes.Bytes.from_vec(move wire)
+        }
+        assert p.secure.open(mut p.rx) is .Broken(_)
+        assert p.rx.view_of().eq("good")
+        let input = p.arrived()
+        let (_, how) = p.client_reads(mut input)
+        assert how.starts_with("the client refused: ")
+        p.end()
+    }
+}
+
+/// How the server takes `input` as the first bytes of a connection, and what it answers.
+priv fn first_bytes(input: [u8]) -> (str, bool, u64) fails { tls.CertWriteError, tls.CertRejected, std.NotFound } {
+    let p = new_pair()?
+    p.secure.raw.push_bytes(input)
+    let result = match p.secure.shake() {
+        .Refused { why, probe } => (why.clone(), probe, p.secure.out.len())
+        .Waiting => ("waiting", false, p.secure.out.len())
+        .Done(_) => ("done", false, p.secure.out.len())
+    }
+    p.end()
+    result
+}
+
+test "what is not TLS gets no answer, and a bad handshake gets an alert" {
+    for text in ["C", "CONNECT {}\r\n", "GET / HTTP/1.1\r\n\r\n", "\x15\x03\x01\x00\x02\x02\x28"] {
+        let (_, probe, answer) = first_bytes(text[..])?
+        assert probe && answer == 0
+    }
+    let bad: Vec<Vec<u8>> = [
+        std.slice.to_vec(b"\x16\x03\x01\x00\x08garbage!")
+        std.slice.to_vec(b"\x16\x03\x01\xff\xff\x01\x00\x00")
+        std.slice.to_vec(b"\x16\x03\x01\x00\x00")
+    ]
+    for input in bad {
+        let (why, probe, answer) = first_bytes(input.view_of())?
+        assert why != "waiting" && !probe && answer == 7
+    }
+    let (why, _, answer) = first_bytes(b"\x16\x03\x01")?
+    assert why == "waiting" && answer == 0
+}
+
+test "a handshake may only use so much input" {
+    let p = new_pair()?
+    let refused = false
+    let fed: u64 = 0
+    // A long message, in many small records.
+    let first = true
+    while !refused && fed < 100_000 {
+        p.secure.raw.push_bytes(b"\x16\x03\x01\x00\x64")
+        p.secure.raw.push_bytes(if first { b"\x01\x00\xf0\x00" } else { b"\x00\x00\x00\x00" })
+        first = false
+        for _ in 0..96 { p.secure.raw.push_byte(0) }
+        fed += 105
+        refused = p.secure.shake() is .Refused { .. }
+    }
+    assert refused && fed <= HANDSHAKE_INPUT_MAX + 105
+    p.end()
+}
+
+test "an identity is refused with what to change, and never with the key" {
+    let certs = test_certs()?
+    let leaf = tls.cert_pem(certs.leaf.view_of())
+    let ca = tls.cert_pem(certs.ca.view_of())
+    let key = tls.p256_pkcs8_pem(TLS_LEAF_KEY)?
+    let other = tls.p256_pkcs8_pem(TLS_CA_KEY)?
+    let none: Vec<str> = []
+    assert try_identity(leaf.view_of(), key.view_of(), TLS_AT, mut none) == "" && none.len() == 0
+    assert try_identity(leaf.view_of(), other.view_of(), TLS_AT, mut none) == "TLS private key file k.pem: the key does not belong to the certificate in c.pem"
+    assert try_identity(ca.view_of(), other.view_of(), TLS_AT, mut none).contains("an authority's certificate")
+    assert try_identity(key.view_of(), key.view_of(), TLS_AT, mut none).contains("c.pem: not PEM")
+    assert try_identity("", key.view_of(), TLS_AT, mut none).contains("no certificate")
+    let twice = std.bytes.Bytes.new()
+    for _ in 0..2 { twice.push_bytes(leaf.view_of()) }
+    assert try_identity(twice.view_of(), key.view_of(), TLS_AT, mut none).contains("put the server's own first")
+    assert try_identity(leaf.view_of(), leaf.view_of(), TLS_AT, mut none).contains("k.pem: not one PEM private key")
+    // Built from parts, so that no scanner takes this file for one with a key.
+    for (kind, want) in [("ENCRYPTED PRIVATE", "without a passphrase"), ("EC PARAMETERS", "EC PARAMETERS")] {
+        let name = if kind.contains("PRIVATE") { "$kind KEY" } else { kind.clone() }
+        let pem = "-----BEGIN $name-----\nBggqhkjOPQMBBw==\n-----END $name-----\n"
+        assert try_identity(leaf.view_of(), pem[..], TLS_AT, mut none).contains(want)
+    }
+}
+
+test "dates outside the certificate's validity give a warning" {
+    let certs = test_certs()?
+    let leaf = tls.cert_pem(certs.leaf.view_of())
+    let key = tls.p256_pkcs8_pem(TLS_LEAF_KEY)?
+    let w: Vec<str> = []
+    assert try_identity(leaf.view_of(), key.view_of(), TLS_AT - 1, mut w) == "" && w.len() == 1 && w[0].contains("not valid yet")
+    assert try_identity(leaf.view_of(), key.view_of(), TLS_AT + 1_000, mut w) == "" && w.len() == 1
+    assert try_identity(leaf.view_of(), key.view_of(), TLS_AT + 1_001, mut w) == "" && w.len() == 2 && w[1].contains("expired on 2027-01-15T08:16:40Z")
+}

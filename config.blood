@@ -1,0 +1,92 @@
+/// Server settings. Defaults are the Go server's.
+namespace nats
+
+pub const VERSION: str = "0.1.0"
+/// The Go server version whose client protocol this one follows. Clients read it from `INFO`.
+pub const PROTOCOL_VERSION: str = "2.16.0"
+
+pub const SECOND: u64 = 1_000_000_000
+
+/// What a user may do. Subjects may hold wildcards; a subscribe entry may name a queue after a
+/// space, as in `"jobs.* workers"`.
+pub struct Permissions {
+    /// `None` allows every subject, an empty list allows none.
+    pub publish_allow: Option<Vec<str>> = .None
+    pub publish_deny: Vec<str> = []
+    /// Empty allows every subject.
+    pub subscribe_allow: Vec<str> = []
+    pub subscribe_deny: Vec<str> = []
+    pub responses: Option<Responses> = .None
+}
+
+/// Leave to publish on the reply subject of a message just received.
+@derive(Copy)
+pub struct Responses {
+    /// Replies per message; negative means no limit.
+    pub max: i64 = 1
+    /// How long the leave lasts; negative means no limit.
+    pub expires_ns: i64 = 120_000_000_000
+}
+
+/// Either `nkey` (a public user key, `U...`) or `name` and `password` is set.
+pub struct User {
+    pub name: str = ""
+    pub password: str = ""
+    pub nkey: str = ""
+    pub permissions: Option<Permissions> = .None
+}
+
+/// The server's certificate, and when the handshake takes place.
+pub struct Tls {
+    /// PEM files: the chain, leaf first, and its key.
+    pub cert_file: str = ""
+    pub key_file: str = ""
+    pub timeout_ns: u64 = 2_000_000_000
+    /// `None`: the handshake follows `INFO`. `Some(0)`: it comes first. `Some(ns)`: it comes first
+    /// if the client starts it within that time, and `INFO` does otherwise.
+    pub handshake_first: Option<u64> = .None
+}
+
+pub struct Config {
+    pub host: str = "0.0.0.0"
+    /// 0 picks a free port.
+    pub port: u16 = 4222
+    /// Empty uses the server id.
+    pub name: str = ""
+    pub max_connections: u64 = 65_536
+    pub max_payload: u64 = 1_048_576
+    pub max_control_line: u64 = 4_096
+    /// Outbound bytes a client may leave unread before it is dropped as a slow consumer.
+    pub max_pending: u64 = 67_108_864
+    pub write_deadline_ns: u64 = 10_000_000_000
+    pub ping_interval_ns: u64 = 120_000_000_000
+    pub max_pings_out: u64 = 2
+
+    // Authentication: at most one of `users`, `user` with `password`, and `token`.
+    pub users: Vec<User> = []
+    pub user: str = ""
+    pub password: str = ""
+    pub token: str = ""
+    /// The user (name or nkey) given to a client that sends no credentials.
+    pub no_auth_user: str = ""
+    pub auth_timeout_ns: u64 = 2_000_000_000
+
+    pub tls: Option<Tls> = .None
+    /// With `tls`, also serve clients that stay in clear text.
+    pub allow_non_tls: bool = false
+
+    /// Subscriptions per client, 0 for no limit.
+    pub max_subscriptions: u64 = 0
+    /// Tokens per subscription subject, 0 for no limit.
+    pub max_sub_tokens: u64 = 0
+    /// Never slow a publisher down for a consumer that lags.
+    pub no_fast_producer_stall: bool = false
+
+    /// HTTP monitoring, off when `http_port` is `None`. An empty host means `host`.
+    pub http_host: str = ""
+    pub http_port: Option<u16> = .None
+
+    pub debug: bool = false
+    pub log_file: str = ""
+    pub pid_file: str = ""
+}

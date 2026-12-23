@@ -1,0 +1,1013 @@
+/// The sockets: a listener for clients, one for HTTP monitoring, one readiness queue and one
+/// descriptor per client. The slot the broker gives a client is also its index here and its token
+/// in the queue.
+namespace nats
+
+priv const LISTENER: u64 = 4_611_686_018_427_387_904
+priv const STOP_SIGNAL: u64 = LISTENER + 1
+priv const HTTP_LISTENER: u64 = LISTENER + 2
+/// The token of the first HTTP connection.
+priv const HTTP_FIRST: u64 = LISTENER + 3
+
+priv const READ_MIN: u64 = 512
+priv const READ_MAX: u64 = 65_536
+priv const DISCARD_READS: u64 = 32
+/// Windows starts from a small receive window, and a fast publisher then spends most of its time
+/// waiting for it. Accepted sockets inherit this size.
+priv const WINDOWS_RECEIVE_BUFFER: i32 = 1_048_576
+/// Connections accepted in one turn before the clients get theirs.
+priv const ACCEPT_MAX: u64 = 256
+/// Longest wait where a signal cannot end one (Windows).
+priv const SIGNAL_CHECK_NS: u64 = 250_000_000
+
+/// Time for handshakes in one turn, before the other clients get theirs. One step always runs.
+priv const HANDSHAKE_TURN_NS: u64 = 1_000_000
+/// How late a deadline before or in a handshake may be noticed.
+priv const HANDSHAKE_LATE_NS: u64 = 5_000_000
+/// Refused handshakes logged in one second; the others are only counted.
+priv const HANDSHAKE_NOTES_MAX: u64 = 10
+
+/// HTTP connections at once. One more takes the place of the oldest that has not asked yet.
+priv const HTTP_MAX: u64 = 128
+/// Answers on their way at once, each of about 1 MiB at most.
+priv const HTTP_ANSWERS_MAX: u64 = 32
+priv const HTTP_ACCEPT_MAX: u64 = 8
+/// From the connection to the end of the request headers, as in Go.
+priv const HTTP_HEADER_NS: u64 = 5 * SECOND
+priv const HTTP_WRITE_NS: u64 = 20 * SECOND
+/// How long to wait for the peer to close after the answer.
+priv const HTTP_LINGER_NS: u64 = 2 * SECOND
+/// After an answer that took `t` to make, the next one waits `HTTP_REST * t`, so monitoring
+/// takes a tenth of the server's time at most.
+priv const HTTP_REST: u64 = 9
+
+/// What the queue reports about a descriptor.
+@derive(Copy, Eq)
+priv enum Watch {
+    Nothing
+    Input
+    Output
+    Both
+}
+
+/// How a connection's bytes are to be taken.
+@derive(Copy, Eq)
+priv enum Stage {
+    /// In clear text, to the end.
+    Clear
+    /// `INFO` is held back: the client may start the handshake before `due`.
+    Offered
+    /// `INFO` is sent, and the client's first byte tells whether it wants TLS.
+    Undecided
+    Shaking
+    Sealed
+    /// The handshake or the session is over: only what `Secure.out` holds may still go.
+    Ended
+}
+
+@derive(Copy)
+priv struct Link {
+    stage: Stage = .Clear
+    /// End of the stages before `Sealed`.
+    due: u64 = 0
+    /// The handshake comes before `INFO`.
+    first: bool = false
+    /// Listed in `Server.steps`.
+    queued: bool = false
+    /// The peer has closed its side; the connection ends once its input is handled.
+    leaving: bool = false
+    read_size: u64 = READ_MIN
+    /// Most bytes held in `rx` since the last sweep.
+    peak: u64 = 0
+    watch: Watch = .Input
+    /// Listed in `Server.paused`.
+    paused: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum HttpPhase {
+    /// Receiving the request.
+    Asking
+    /// The request is complete and waits for its turn.
+    Waiting
+    Answering
+    /// Everything is written; the peer closes first, or the answer could be lost.
+    Leaving
+}
+
+priv struct HttpConn {
+    phase: HttpPhase = .Asking
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    sent: u64 = 0
+    /// Order of arrival.
+    id: u64
+    deadline: u64
+    watch: Watch = .Input
+}
+
+pub linear struct Server {
+    priv poll: std.sys.Poller
+    priv listener: std.os.Fd
+    priv accepting: bool
+    priv fds: Vec<Option<std.os.Fd>>
+    priv links: Vec<Link>
+    /// Slots not read from before their `paused_until`.
+    priv paused: Vec<u32>
+
+    /// Set if clients may use TLS. `secure` then goes with `fds`.
+    priv identity: Option<tls.TlsServer>
+    priv secure: Vec<Secure>
+    /// Slot and cid of the connections with a deadline in `due`. May hold stale ones.
+    priv shaking: Vec<(u32, u64)>
+    /// No deadline of `shaking` is to be looked at before then.
+    priv next_due: u64 = std.u64.MAX
+    /// Slot and cid of the handshakes with input to handle, in order. May hold stale ones.
+    priv steps: std.VecDeque<(u32, u64)>
+    /// Refused handshakes this second.
+    priv refused: u64 = 0
+    /// Large buffers for the connection at work, so that idle ones hold none.
+    priv spare_in: std.bytes.Bytes
+    priv spare_out: std.bytes.Bytes
+
+    priv monitor: Monitor
+    priv http_listener: Option<std.os.Fd>
+    priv http_accepting: bool = true
+    priv http_fds: Vec<Option<std.os.Fd>>
+    /// Goes with `http_fds`; an entry without a descriptor is stale.
+    priv http: Vec<HttpConn>
+    priv http_count: u64 = 0
+    /// No answer is made before then.
+    priv http_rest_until: u64 = 0
+    priv cores: u64
+
+    priv debug: bool
+    /// Log lines of this turn, level first.
+    priv notes: Vec<(str, str)>
+}
+
+priv fn listen_addr(host: str, port: u16) -> std.sys.SocketAddr fails { std.sys.IoError } {
+    if host == "localhost" { return std.sys.SocketAddr.localhost(port) }
+    let bracketed = host.starts_with("[") && host.ends_with("]")
+    let ip: view str = if bracketed { host[1..host.len() - 1] } else { host[..] }
+    std.sys.SocketAddr.parse_ip(ip, port) catch {
+        std.Malformed { .. } => fail std.sys.io(.Invalid, "not an IP address or localhost")
+    }
+}
+
+priv fn listen_on(host: str, port: u16, backlog: i32) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(listen_addr(host, port)?, std.sys.ListenOptions { backlog })?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    listener
+}
+
+/// Binds `cfg.host:cfg.port` and writes the bound port back to `cfg.port`.
+pub fn Server.open(mut cfg: Config) -> Server needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let listener = listen_on(cfg.host, cfg.port, 4096)?
+    errdefer std.sys.Net.close_quiet(move listener)
+    if std.os.target() is .Windows {
+        // Only speed depends on it.
+        std.os.set_option(listener, std.os.SOL_SOCKET, std.os.SO_RCVBUF, WINDOWS_RECEIVE_BUFFER) ?? ()
+    }
+    cfg.port = std.sys.Net.local_port(listener)?
+    let poll = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    Server {
+        poll
+        listener: move listener
+        accepting: true
+        fds: Vec.new_linear<Option<std.os.Fd>>()
+        links: []
+        paused: []
+        identity: .None
+        secure: Vec.new_linear<Secure>()
+        shaking: []
+        steps: std.VecDeque.new()
+        spare_in: std.bytes.Bytes.new()
+        spare_out: std.bytes.Bytes.new()
+        monitor: Monitor.new(std.sys.Clock.now(), std.sys.Clock.wall())
+        http_listener: .None
+        http_fds: Vec.new_linear<Option<std.os.Fd>>()
+        http: []
+        cores: std.os.cpu_count()
+        debug: cfg.debug
+        notes: []
+    }
+}
+
+/// Clients accepted from now on may, or must, use TLS as the broker's settings say.
+pub fn Server.use_tls(mut s: Server, move id: Identity) {
+    let Identity { server, not_after } = move id
+    s.monitor.cert_not_after = .Some(not_after)
+    let old = std.mem.replace<Option<tls.TlsServer>>(mut s.identity, .Some(move server))
+    if move old is .Some(server) { server.close() }
+}
+
+/// Binds the monitoring port and writes the bound one back to `cfg.http_port`.
+pub fn Server.open_monitor(mut s: Server, mut cfg: Config, port: u16) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let listener = listen_on(http_host(cfg), port, 64)?
+    errdefer std.sys.Net.close_quiet(move listener)
+    cfg.http_port = .Some(std.sys.Net.local_port(listener)?)
+    std.sys.Poll.register_fd(mut s.poll, listener.borrow(), std.sys.Token { raw: HTTP_LISTENER }, std.sys.Interest.of(.Readable))?
+    let old = std.mem.replace<Option<std.os.Fd>>(mut s.http_listener, .Some(move listener))
+    if move old is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+pub fn http_host(cfg: Config) -> str { if cfg.http_host.len() > 0 { cfg.http_host.clone() } else { cfg.host.clone() } }
+
+priv fn close_all(move fds: Vec<Option<std.os.Fd>>) needs { std.sys.Net } {
+    Vec.drain_with<Option<std.os.Fd>>(move fds) { move fd =>
+        if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
+    }
+}
+
+pub fn Server.close(move s: Server) needs { std.sys.Net, std.sys.Poll } {
+    let Server { poll, listener, fds, http_listener, http_fds, identity, secure, .. } = move s
+    std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Net.close_quiet(move listener)
+    if move http_listener is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    close_all(move fds)
+    close_all(move http_fds)
+    Vec.drain_with<Secure>(move secure) { move c => c.wipe() }
+    if move identity is .Some(server) { server.close() }
+}
+
+/// Serves until a stop signal arrives or the queue fails.
+pub fn Server.run(mut s: Server, mut b: Broker, log: Log)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError }
+{
+    let stops: Vec<std.sys.Signal> = [.Int, .Term]
+    // Ctrl-Break.
+    if std.os.target() is .Windows { stops.push(.Quit) }
+    let signals = std.sys.Signals.open(stops)?
+    defer { let _ = try std.sys.Signals.close(move signals) }
+    let longest = SECOND
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut s.poll, fd, std.sys.Token { raw: STOP_SIGNAL }, std.sys.Interest.of(.Readable))?
+    } else {
+        longest = SIGNAL_CHECK_NS
+    }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.Poll.batch_capacity())
+    let next_tick = std.sys.Clock.now() + b.tick_every()
+    let next_second = std.sys.Clock.now() + SECOND
+    while !((try std.sys.Signals.try_recv(signals)).ok() is .Some(.Some(_))) {
+        let left = std.num.min(since(s.wake_at(b, std.num.min(next_tick, next_second)), std.sys.Clock.now()), longest)
+        let _ = std.sys.Poll.wait(mut s.poll, mut events, .Some(left))?
+        let now = std.sys.Clock.now()
+
+        // Accepting comes last: a slot freed in this batch cannot then take a new client that a
+        // stale event of the same batch would reach.
+        let accept = false
+        let http_accept = false
+        for ev in events {
+            let id = ev.token.raw
+            if id == LISTENER {
+                accept = true
+            } else if id == HTTP_LISTENER {
+                http_accept = true
+            } else if id >= HTTP_FIRST {
+                s.on_http_event(id - HTTP_FIRST, now)
+            } else if id != STOP_SIGNAL {
+                s.on_event(mut b, ev, now)
+                if b.queued >= FLUSH_AT { s.flush_dirty(mut b, now) }
+            }
+        }
+        s.resume_paused(mut b, now)
+        s.flush_dirty(mut b, now)
+        if accept {
+            s.accept_waiting(mut b, now)
+            s.flush_dirty(mut b, now)
+        }
+        s.run_steps(mut b, now)
+        s.expire_shaking(mut b, now)
+        if http_accept { s.accept_http(now) }
+        s.answer_one(mut b, now)
+        if now >= next_tick {
+            b.tick(now)
+            s.flush_dirty(mut b, now)
+            s.sweep(mut b)
+            next_tick = now + b.tick_every()
+        }
+        if now >= next_second {
+            s.expire_http(now)
+            s.listen_again()
+            if s.refused > HANDSHAKE_NOTES_MAX { s.notes.push(("ERR", "TLS handshake error: ${s.refused - HANDSHAKE_NOTES_MAX} more in the last second")) }
+            s.refused = 0
+            next_second = now + SECOND
+        }
+        for (level, text) in s.notes { log.line(level, text) }
+        s.notes.clear()
+    }
+
+    log.line("INF", "Initiating Shutdown...")
+    let now = std.sys.Clock.now()
+    for slot in 0..s.links.len() {
+        if s.is_open(slot) && s.write(mut b, slot, now) { s.say_goodbye(slot) }
+    }
+}
+
+/// When the loop has something to do even if no descriptor is ready.
+priv fn Server.wake_at(s: Server, b: Broker, next_tick: u64) -> u64 {
+    let at = next_tick
+    for slot in s.paused { at = std.num.min(at, b.clients[slot.to_u64()].paused_until) }
+    if s.next_request() is .Some(_) { at = std.num.min(at, s.http_rest_until) }
+    if !s.steps.is_empty() { 0 } else { std.num.min(at, s.next_due) }
+}
+
+priv fn Server.is_open(s: Server, slot: u64) -> bool { slot < s.links.len() && s.fds[slot] is .Some(_) }
+
+priv fn Server.on_event(mut s: Server, mut b: Broker, ev: std.sys.PollEvent, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let slot = ev.token.raw
+    if !s.is_open(slot) { return }
+    if ev.writable && s.has_output(b, slot) { s.flush(mut b, slot, now) }
+    let ready = (ev.readable && now >= b.clients[slot].paused_until) || ev.hangup || ev.error
+    if s.is_open(slot) && ready && !s.read(mut b, slot, ev.error, now) {
+        s.drop_client(mut b, slot)
+    }
+}
+
+/// Whether something may be written now.
+priv fn Server.has_output(s: Server, b: Broker, slot: u64) -> bool {
+    let link = s.links[slot]
+    let clear = b.clients[slot].tx_off < b.clients[slot].tx.len()
+    if link.stage == .Clear { return clear }
+    if s.secure[slot].waits() { return true }
+    // Before an early handshake `INFO` waits, and after a failed one nothing may follow.
+    clear && link.stage != .Ended && (link.stage == .Sealed || !link.first)
+}
+
+/// Reads once and hands the bytes to the broker. False when the connection is over.
+priv fn Server.read(mut s: Server, mut b: Broker, slot: u64, failed: bool, now: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if s.links[slot].stage != .Clear { return s.read_secure(mut b, slot, failed, now) }
+    let .Some(fd) = s.fds[slot] else { return false }
+    let size = s.links[slot].read_size
+    // What a client announces is only believed as far as it has already sent that much.
+    let trusted = std.num.max(READ_MAX, b.clients[slot].rx.len())
+    let max = std.num.max(size, std.num.min(b.want_read(slot), trusted))
+    let n = match (try std.sys.Net.recv_upto(fd, mut b.clients[slot].rx, max)) {
+        .Ok(n) => n
+        .Err(e) => return is_retry(e) && !failed
+    }
+    if n == 0 { return false }
+    s.links[slot].peak = std.num.max(s.links[slot].peak, b.clients[slot].rx.len())
+    if n >= size {
+        s.links[slot].read_size = std.num.min(size * 2, READ_MAX)
+    } else if n * 2 < size {
+        s.links[slot].read_size = std.num.max(size / 2, READ_MIN)
+    }
+    s.process(mut b, slot, now)
+    true
+}
+
+/// Handles what a client sent, up to where the broker wants a pause.
+priv fn Server.process(mut s: Server, mut b: Broker, slot: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    while b.process(slot, now) {
+        s.flush_dirty(mut b, now)
+        if b.clients[slot].paused_until > now { break }
+    }
+    if b.clients[slot].paused_until > now && s.is_open(slot) {
+        if !s.links[slot].paused {
+            s.links[slot].paused = true
+            s.paused.push(slot.to_u32())
+        }
+        let _ = s.watch(b, slot, now)
+    }
+}
+
+/// Reads again from the clients whose pause is over.
+priv fn Server.resume_paused(mut s: Server, mut b: Broker, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let i: u64 = 0
+    while i < s.paused.len() {
+        let slot = s.paused[i].to_u64()
+        if s.is_open(slot) && b.clients[slot].paused_until > now {
+            i += 1
+            continue
+        }
+        let _ = s.paused.swap_remove(i) ?? 0
+        s.links[slot].paused = false
+        if !s.is_open(slot) { continue }
+        let _ = s.watch(b, slot, now)
+        // Messages may have been left when the pause began.
+        if b.clients[slot].rx.len() > 0 { s.process(mut b, slot, now) }
+        if s.links[slot].leaving { s.leave(mut b, slot, now) }
+    }
+}
+
+priv fn is_retry(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .WouldBlock => true
+        .Other(code) => code == std.os.EINTR
+        _ => false
+    }
+}
+
+priv fn Server.flush_dirty(mut s: Server, mut b: Broker, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    b.queued = 0
+    while b.next_dirty() is .Some(slot) { s.flush(mut b, slot, now) }
+}
+
+/// Writes what a client has pending, then does what its phase asks.
+priv fn Server.flush(mut s: Server, mut b: Broker, slot: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !s.is_open(slot) { return }
+    let keep = match b.clients[slot].phase {
+        .Open => s.write(mut b, slot, now) && s.watch(b, slot, now)
+        .Closing => {
+            if s.write(mut b, slot, now) {
+                s.say_goodbye(slot)
+                s.discard_input(mut b, slot)
+            }
+            false
+        }
+        .Dropped | .Free => false
+    }
+    if !keep { s.drop_client(mut b, slot) }
+}
+
+/// Writes until the socket is full or nothing is left. False when the connection is broken.
+priv fn Server.write(mut s: Server, mut b: Broker, slot: u64, now: u64) -> bool needs { std.sys.Net } {
+    match s.links[slot].stage {
+        .Clear => {}
+        .Sealed => return s.write_sealed(mut b, slot, now)
+        .Offered => return true
+        .Ended => return s.send_secure(slot) is .Some(_)
+        .Undecided => {}
+        .Shaking => if s.links[slot].first || s.secure[slot].waits() { return s.send_secure(slot) is .Some(_) }
+    }
+    let .Some(fd) = s.fds[slot] else { return false }
+    let from = b.clients[slot].tx_off
+    let end = b.clients[slot].tx.len()
+    if from == end { return true }
+    let at = from
+    let alive = true
+    while at < end {
+        match (try std.sys.Net.send_from(fd, b.clients[slot].tx, at)) {
+            .Ok(n) => { at += n }
+            .Err(e) => {
+                alive = is_retry(e)
+                break
+            }
+        }
+    }
+    b.sent(slot, at - from, now)
+    alive
+}
+
+/// Closing a socket with unread input resets the connection, and Windows then takes the last
+/// `-ERR` back from the peer. A client that keeps sending is only listened to for so long.
+priv fn Server.discard_input(s: Server, mut b: Broker, slot: u64) needs { std.sys.Net } {
+    let .Some(fd) = s.fds[slot] else { return }
+    for _ in 0..DISCARD_READS {
+        b.clients[slot].rx.clear()
+        let n = std.sys.Net.recv_upto(fd, mut b.clients[slot].rx, READ_MAX) ?? 0
+        if n == 0 { return }
+    }
+}
+
+priv const HANDSHAKE_FAILED: str = "TLS Handshake Failure"
+
+/// Decides who speaks first on a new connection.
+priv fn Server.expect_tls(mut s: Server, b: Broker, slot: u64, now: u64) {
+    let .Some(t) = b.cfg.tls else { return }
+    let delay = t.handshake_first ?? 0
+    s.links[slot].first = t.handshake_first is .Some(_)
+    s.links[slot].stage = if delay > 0 { .Offered } else if s.links[slot].first { .Shaking } else { greeted_stage(b) }
+    s.links[slot].due = now + (if delay > 0 { delay } else { t.timeout_ns })
+    s.next_due = std.num.min(s.next_due, s.links[slot].due)
+    s.shaking.push((slot.to_u32(), b.clients[slot].cid))
+}
+
+/// What a client that has `INFO` in clear text may do.
+priv fn greeted_stage(b: Broker) -> Stage { if b.cfg.allow_non_tls { .Undecided } else { .Shaking } }
+
+priv fn timeout_of(b: Broker) -> u64 { if b.cfg.tls is .Some(t) { t.timeout_ns } else { SECOND } }
+
+priv fn Server.is_shaking(s: Server, b: Broker, slot: u64, cid: u64) -> bool {
+    let stage = s.links[slot].stage
+    s.is_open(slot) && b.clients[slot].cid == cid && (stage == .Offered || stage == .Undecided || stage == .Shaking)
+}
+
+/// Ends the waits that are over.
+priv fn Server.expire_shaking(mut s: Server, mut b: Broker, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if now < s.next_due { return }
+    let next = std.u64.MAX
+    let i: u64 = 0
+    while i < s.shaking.len() {
+        let (id, cid) = s.shaking[i]
+        let slot = id.to_u64()
+        if s.is_shaking(b, slot, cid) && s.links[slot].due <= now { s.expire_one(mut b, slot, now) }
+        if s.is_shaking(b, slot, cid) {
+            next = std.num.min(next, s.links[slot].due)
+            i += 1
+        } else {
+            let _ = s.shaking.swap_remove(i) ?? (0, 0)
+        }
+    }
+    s.next_due = if next == std.u64.MAX { next } else { std.num.max(next, now + HANDSHAKE_LATE_NS) }
+}
+
+priv fn Server.expire_one(mut s: Server, mut b: Broker, slot: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    match s.links[slot].stage {
+        .Offered => {
+            s.links[slot].first = false
+            s.links[slot].stage = greeted_stage(b)
+            s.links[slot].due = now + timeout_of(b)
+            b.greet_late(slot)
+            s.flush(mut b, slot, now)
+        }
+        .Undecided => {
+            s.links[slot].stage = .Clear
+            b.begin(slot, .None, now)
+        }
+        _ => {
+            if s.debug { s.notes.push(("DBG", "${client_label(b.clients[slot])} - TLS handshake timeout")) }
+            b.clients[slot].closed_because = HANDSHAKE_FAILED
+            s.drop_client(mut b, slot)
+        }
+    }
+}
+
+/// `read` for a connection that is, or may become, encrypted.
+priv fn Server.read_secure(mut s: Server, mut b: Broker, slot: u64, failed: bool, now: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    // What arrives while a step waits for its turn stays in the socket.
+    if s.links[slot].queued { return !failed }
+    let stage = s.links[slot].stage
+    if stage == .Ended || s.links[slot].leaving { return false }
+    // The handshake must not overtake `INFO`.
+    if stage != .Sealed && !s.links[slot].first && s.has_output(b, slot) { return !failed }
+
+    let .Some(fd) = s.fds[slot] else { return false }
+    let raw = std.mem.replace<std.bytes.Bytes>(mut s.spare_in, std.bytes.Bytes.new())
+    raw.clear()
+    raw.push_bytes(s.secure[slot].raw.view_of())
+    let max = if stage == .Sealed { READ_MAX } else { HANDSHAKE_INPUT_MAX - std.num.min(raw.len(), HANDSHAKE_INPUT_MAX - 1) }
+    let got = try std.sys.Net.recv_upto(fd, mut raw, max)
+    std.mem.swap(mut raw, mut s.secure[slot].raw)
+    let alive = match got {
+        .Ok(n) => n > 0
+        .Err(e) => is_retry(e) && !failed
+    }
+    // What a session leaves is at most a part of one record, so it moves to a buffer of its size
+    // and the large one serves the next connection.
+    let keep = if !alive {
+        if stage == .Shaking { s.note_refused(b, slot, "the client closed the connection", false) }
+        false
+    } else if !(got is .Ok(_)) {
+        true
+    } else if stage == .Sealed {
+        s.take_sealed(mut b, slot, now)
+        true
+    } else {
+        s.take_first(mut b, slot, now)
+        true
+    }
+    s.keep_spare(slot)
+    keep
+}
+
+priv fn Server.keep_spare(mut s: Server, slot: u64) {
+    if s.secure[slot].raw.cap() == 0 { return }
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(s.secure[slot].raw.view_of())
+    s.spare_in = std.mem.replace<std.bytes.Bytes>(mut s.secure[slot].raw, move rest)
+}
+
+/// Input before the connection is encrypted.
+priv fn Server.take_first(mut s: Server, mut b: Broker, slot: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if s.links[slot].stage == .Undecided && !is_handshake(s.secure[slot].raw.byte(0)) {
+        s.links[slot].stage = .Clear
+        b.clients[slot].rx.push_bytes(s.secure[slot].raw.view_of())
+        s.secure[slot].raw.clear()
+        b.begin(slot, .None, now)
+        s.process(mut b, slot, now)
+        return
+    }
+    if s.links[slot].stage != .Shaking {
+        s.links[slot].stage = .Shaking
+        s.links[slot].due = now + timeout_of(b)
+    }
+    s.links[slot].queued = true
+    s.steps.push_back((slot.to_u32(), b.clients[slot].cid))
+}
+
+/// Goes on with the handshakes that have input, for as long as a turn allows.
+priv fn Server.run_steps(mut s: Server, mut b: Broker, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    if s.steps.is_empty() { return }
+    let from = std.sys.Clock.now()
+    while s.steps.pop_front() is .Some((id, cid)) {
+        let slot = id.to_u64()
+        if !s.is_shaking(b, slot, cid) || !s.links[slot].queued { continue }
+        s.links[slot].queued = false
+        s.run_step(mut b, slot, now)
+        if std.sys.Clock.now() - from >= HANDSHAKE_TURN_NS { return }
+    }
+}
+
+priv fn Server.run_step(mut s: Server, mut b: Broker, slot: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !s.secure[slot].is_started() {
+        let .Some(server) = s.identity else { return }
+        let fresh = (try std.sys.Random.bytes(32)).ok() ?? []
+        if fresh.len() != 32 {
+            s.end_secure(mut b, slot, "no random source", false, now)
+            return
+        }
+        let seed: [u8; 32] = [0; 32]
+        for i in 0..32 { seed[i] = fresh[i] }
+        s.secure[slot].start(server, seed)
+        std.mem.volatile_zero(mut seed)
+        std.crypto.Wipe.wipe_in_place(mut fresh)
+    }
+    match s.secure[slot].shake() {
+        .Waiting => {
+            if !s.write(mut b, slot, now) || !s.watch(b, slot, now) { s.drop_client(mut b, slot) }
+        }
+        .Refused { why, probe } => s.end_secure(mut b, slot, why, probe, now)
+        .Done(cipher) => {
+            if s.debug {
+                s.notes.push(("DBG", "${client_label(b.clients[slot])} - TLS handshake complete"))
+                s.notes.push(("DBG", "${client_label(b.clients[slot])} - TLS version 1.3, cipher suite $cipher"))
+            }
+            s.links[slot].stage = .Sealed
+            b.begin(slot, .Some(TlsInfo { cipher: cipher.clone(), first: s.links[slot].first }), now)
+            s.flush(mut b, slot, now)
+            if s.is_open(slot) && s.secure[slot].raw.len() > 0 { s.take_sealed(mut b, slot, now) }
+        }
+    }
+}
+
+/// Ends a handshake that failed. What it left in `out`, an alert, still goes.
+priv fn Server.end_secure(mut s: Server, mut b: Broker, slot: u64, why: str, probe: bool, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    s.note_refused(b, slot, why, probe)
+    s.links[slot].stage = .Ended
+    b.clients[slot].phase = .Closing
+    b.clients[slot].closed_because = HANDSHAKE_FAILED
+    s.flush(mut b, slot, now)
+}
+
+/// As in Go, those that did not try TLS are of interest for debugging only.
+priv fn Server.note_refused(mut s: Server, b: Broker, slot: u64, why: str, probe: bool) {
+    if probe && !s.debug { return }
+    s.refused += 1
+    if s.refused > HANDSHAKE_NOTES_MAX { return }
+    s.notes.push((if probe { "DBG" } else { "ERR" }, "${client_label(b.clients[slot])} - TLS handshake error: $why"))
+}
+
+/// Decrypts all that has arrived: the queue would not report what stays behind here.
+priv fn Server.take_sealed(mut s: Server, mut b: Broker, slot: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let got = s.secure[slot].open(mut b.clients[slot].rx)
+    s.links[slot].peak = std.num.max(s.links[slot].peak, b.clients[slot].rx.len())
+    s.links[slot].leaving = !(got is .More)
+    if got is .Broken(why) {
+        if s.debug { s.notes.push(("DBG", "${client_label(b.clients[slot])} - TLS error: $why")) }
+    }
+    s.process(mut b, slot, now)
+    if !s.is_open(slot) { return }
+    if s.links[slot].leaving {
+        s.leave(mut b, slot, now)
+    } else if s.secure[slot].waits() {
+        // An answer of the protocol itself, or output that already waited.
+        s.flush(mut b, slot, now)
+    }
+}
+
+/// Ends a connection whose peer has closed its side, unless a pause still holds input back.
+priv fn Server.leave(mut s: Server, mut b: Broker, slot: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !s.is_open(slot) || b.clients[slot].paused_until > now { return }
+    if s.write(mut b, slot, now) { s.say_goodbye(slot) }
+    s.drop_client(mut b, slot)
+}
+
+/// Sends `close_notify` if all before it is sent.
+priv fn Server.say_goodbye(mut s: Server, slot: u64) needs { std.sys.Net } {
+    if s.links[slot].stage != .Sealed || s.secure[slot].waits() { return }
+    s.links[slot].stage = .Ended
+    s.secure[slot].finish()
+    let _ = s.send_secure(slot)
+}
+
+/// Encrypts what is pending, no more at a time than the socket is about to take. The broker
+/// counts it as sent once the socket has it.
+priv fn Server.write_sealed(mut s: Server, mut b: Broker, slot: u64, now: u64) -> bool needs { std.sys.Net } {
+    let alive = true
+    while alive {
+        if !s.secure[slot].waits() {
+            let from = b.clients[slot].tx_off
+            if from == b.clients[slot].tx.len() { break }
+            if s.spare_out.cap() > s.secure[slot].out.cap() { std.mem.swap(mut s.spare_out, mut s.secure[slot].out) }
+            alive = s.secure[slot].seal(b.clients[slot].tx.view_of()[from..b.clients[slot].tx.len()])
+            if !alive { break }
+        }
+        match s.send_secure(slot) {
+            .Some(n) => { if b.clients[slot].tx.len() > 0 { b.sent(slot, n, now) } }
+            .None => { alive = false }
+        }
+        if s.secure[slot].waits() { break }
+    }
+    if !s.secure[slot].waits() && s.secure[slot].out.cap() > 0 {
+        s.spare_out = std.mem.replace<std.bytes.Bytes>(mut s.secure[slot].out, std.bytes.Bytes.new())
+    }
+    alive
+}
+
+/// Writes what is encrypted. Gives how much clear output has gone with it, `None` when the
+/// connection is broken.
+priv fn Server.send_secure(mut s: Server, slot: u64) -> Option<u64> needs { std.sys.Net } {
+    let .Some(fd) = s.fds[slot] else { return .None }
+    let done: u64 = 0
+    while s.secure[slot].waits() {
+        match (try std.sys.Net.send_from(fd, s.secure[slot].out, s.secure[slot].out_off)) {
+            .Ok(n) => { done += s.secure[slot].took(n) }
+            .Err(e) => return if is_retry(e) { .Some(done) } else { .None }
+        }
+    }
+    .Some(done)
+}
+
+/// Asks for writability only while output waits, and for input unless the client is paused.
+priv fn Server.watch(mut s: Server, b: Broker, slot: u64, now: u64) -> bool needs { std.sys.Poll } {
+    let input = now >= b.clients[slot].paused_until
+    let output = s.has_output(b, slot)
+    let want: Watch = if input && output { .Both } else if input { .Input } else if output { .Output } else { .Nothing }
+    let .Some(fd) = s.fds[slot] else { return false }
+    let done = set_watch(mut s.poll, fd, slot, s.links[slot].watch, want)
+    s.links[slot].watch = want
+    done
+}
+
+/// Changes what the queue reports about `fd`. It takes no empty interest, hence `Nothing`.
+priv fn set_watch(mut poll: std.sys.Poller, fd: std.os.Fd, id: u64, old: Watch, want: Watch) -> bool needs { std.sys.Poll } {
+    if old == want { return true }
+    let interest = std.sys.Interest.of(if want == .Output { .Writable } else { .Readable })
+    if want == .Both { interest = interest.with(.Writable) }
+    let token = std.sys.Token { raw: id }
+    let done = if want == .Nothing { try std.sys.Poll.deregister_fd(mut poll, fd.borrow()) }
+        else if old == .Nothing { try std.sys.Poll.register_fd(mut poll, fd.borrow(), token, interest) }
+        else { try std.sys.Poll.modify_fd(mut poll, fd.borrow(), token, interest) }
+    done is .Ok(_)
+}
+
+priv fn Server.drop_client(mut s: Server, mut b: Broker, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    s.log_closed(b, slot)
+    b.close(slot)
+    if s.links[slot].stage != .Clear { s.secure[slot].reset() }
+    s.links[slot] = Link {}
+    let taken = std.mem.replace<Option<std.os.Fd>>(mut s.fds[slot], .None)
+    if move taken is .Some(fd) {
+        std.sys.Poll.deregister_fd(mut s.poll, fd.borrow()) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// `ip:port - cid:n`, as much of it as is known.
+priv fn client_label(c: Client) -> str {
+    let ip = if c.ip.len() > 0 { c.ip.clone() } else { "unknown address" }
+    if c.port > 0 { "$ip:${c.port} - cid:${c.cid}" } else { "$ip - cid:${c.cid}" }
+}
+
+priv fn Server.log_closed(mut s: Server, b: Broker, slot: u64) {
+    let c = b.clients[slot]
+    if c.phase is .Free { return }
+    let why = c.closed_because
+    if why.starts_with(HANDSHAKE_FAILED) {
+        // Already logged.
+    } else if why.starts_with("Authorization Violation") || why.starts_with("Authentication Timeout") {
+        s.notes.push(("ERR", "${client_label(c)} - authentication error: $why"))
+    } else if why.starts_with("Slow Consumer") {
+        s.notes.push(("INF", "${client_label(c)} - Slow Consumer Detected"))
+    }
+    if s.debug { s.notes.push(("DBG", "${client_label(c)} - Client connection closed: ${if why.len() > 0 { why.clone() } else { "Client Closed" }}")) }
+}
+
+priv fn Server.accept_waiting(mut s: Server, mut b: Broker, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc }
+{
+    for _ in 0..ACCEPT_MAX {
+        match move (try std.sys.Net.accept_nonblocking(s.listener)) {
+            .Ok(fd) => s.add_client(mut b, move fd, now)
+            .Err(e) => {
+                if e.kind is .WouldBlock { return }
+                if is_aborted(e) { continue }
+                // Out of descriptors or memory: the connection stays queued and the listener
+                // readable, so stop watching it until the next tick.
+                s.notes.push(("ERR", "Accept error: ${e.kind.message()}; retrying in 1s"))
+                s.accepting = false
+                std.sys.Poll.deregister_fd(mut s.poll, s.listener.borrow()) ?? ()
+                return
+            }
+        }
+    }
+}
+
+/// Whether an accept failed because of that one connection.
+priv fn is_aborted(e: std.sys.IoError) -> bool {
+    let .Other(code) = e.kind else { return false }
+    code == std.os.ECONNABORTED || code == std.os.ECONNRESET || code == std.os.EPROTO || code == std.os.EINTR
+}
+
+priv fn Server.listen_again(mut s: Server) needs { std.sys.Poll } {
+    let listening = std.sys.Interest.of(.Readable)
+    if !s.accepting {
+        s.accepting = (try std.sys.Poll.register_fd(mut s.poll, s.listener.borrow(), std.sys.Token { raw: LISTENER }, listening)) is .Ok(_)
+    }
+    let .Some(http) = s.http_listener else { return }
+    if !s.http_accepting {
+        s.http_accepting = (try std.sys.Poll.register_fd(mut s.poll, http.borrow(), std.sys.Token { raw: HTTP_LISTENER }, listening)) is .Ok(_)
+    }
+}
+
+/// The client's IPv4 address. Empty for IPv6, which std cannot read.
+priv fn peer_ip(fd: std.os.Fd) -> str needs { std.os.Libc } {
+    let bits = std.os.peer_addr(fd) catch { std.os.Errno { .. } => return "" }
+    std.sys.Ipv4Addr.from_bits(bits).text()
+}
+
+/// The client's port. 0 on Windows, where std has no way to read it.
+priv fn peer_port(fd: std.os.Fd) -> u16 needs { std.os.Libc } {
+    if std.os.target() is .Windows { return 0 }
+    let addr = std.os.sockaddr_in(0, 0)
+    let len = std.os.SockLen { len: 128 }
+    // The port has the same place for IPv4 and IPv6.
+    if (try std.os.Libc.getpeername(fd.borrow().raw_fd(), mut addr, mut len)) is .Ok(_) { std.os.htons(addr.port) } else { 0 }
+}
+
+priv fn Server.add_client(mut s: Server, mut b: Broker, move fd: std.os.Fd, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc }
+{
+    let slot = b.open(peer_ip(fd), now)
+    b.clients[slot].port = peer_port(fd)
+    while s.links.len() <= slot {
+        s.fds.push_linear(.None)
+        s.links.push(Link {})
+        if s.identity is .Some(_) { s.secure.push_linear(Secure.new()) }
+    }
+    if s.identity is .Some(_) && b.clients[slot].before_tls && b.clients[slot].phase is .Open { s.expect_tls(b, slot, now) }
+    let watched = (try std.sys.Poll.register_fd(mut s.poll, fd.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))) is .Ok(_)
+    let old = std.mem.replace<Option<std.os.Fd>>(mut s.fds[slot], .Some(move fd))
+    if move old is .Some(stale) { std.sys.Net.close_quiet(move stale) }
+    if s.debug { s.notes.push(("DBG", "${client_label(b.clients[slot])} - Client connection created")) }
+    if !watched { s.drop_client(mut b, slot) }
+}
+
+/// Gives back buffers much larger than what their client needed since the last sweep.
+priv fn Server.sweep(mut s: Server, mut b: Broker) {
+    for slot in 0..s.links.len() {
+        if !s.is_open(slot) { continue }
+        let peak = s.links[slot].peak
+        s.links[slot].peak = 0
+        let rx = b.clients[slot].rx.len()
+        if rx == 0 && b.clients[slot].rx.cap() > peak * 4 {
+            b.clients[slot].rx = std.bytes.Bytes.new()
+            if peak == 0 { s.links[slot].read_size = READ_MIN }
+        }
+        if peak == 0 && b.clients[slot].tx.len() == 0 && b.clients[slot].tx.cap() > 0 {
+            b.clients[slot].tx = std.bytes.Bytes.new()
+        }
+    }
+}
+
+priv fn Server.accept_http(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    for _ in 0..HTTP_ACCEPT_MAX {
+        let .Some(listener) = s.http_listener else { return }
+        let accepted = try std.sys.Net.accept_nonblocking(listener)
+        match move accepted {
+            .Ok(fd) => s.add_http(move fd, now)
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) && !is_aborted(e) {
+                    // As for clients: try again at the next tick.
+                    s.http_accepting = false
+                    std.sys.Poll.deregister_fd(mut s.poll, listener.borrow()) ?? ()
+                }
+                return
+            }
+        }
+    }
+}
+
+priv fn Server.add_http(mut s: Server, move fd: std.os.Fd, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    s.http_count += 1
+    let place: Option<u64> = .None
+    let oldest: Option<u64> = .None
+    for i in 0..s.http.len() {
+        if s.http_fds[i] is .None {
+            place = .Some(i)
+        } else if s.http[i].phase == .Asking || s.http[i].phase == .Leaving {
+            let older = if oldest is .Some(o) { s.http[i].id < s.http[o].id } else { true }
+            if older { oldest = .Some(i) }
+        }
+    }
+    if place is .None && s.http.len() < HTTP_MAX {
+        place = .Some(s.http.len())
+        s.http_fds.push_linear(.None)
+        s.http.push(HttpConn { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), id: 0, deadline: 0 })
+    }
+    if place is .None && oldest is .Some(i) {
+        s.drop_http(i)
+        place = oldest
+    }
+    let .Some(i) = place else {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    s.http[i] = HttpConn { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), id: s.http_count, deadline: now + HTTP_HEADER_NS }
+    let watched = (try std.sys.Poll.register_fd(mut s.poll, fd.borrow(), std.sys.Token { raw: HTTP_FIRST + i }, std.sys.Interest.of(.Readable))) is .Ok(_)
+    let old = std.mem.replace<Option<std.os.Fd>>(mut s.http_fds[i], .Some(move fd))
+    if move old is .Some(stale) { std.sys.Net.close_quiet(move stale) }
+    if !watched { s.drop_http(i) }
+}
+
+priv fn Server.drop_http(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let taken = std.mem.replace<Option<std.os.Fd>>(mut s.http_fds[i], .None)
+    if move taken is .Some(fd) {
+        std.sys.Poll.deregister_fd(mut s.poll, fd.borrow()) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+    s.http[i].rx = std.bytes.Bytes.new()
+    s.http[i].tx = std.bytes.Bytes.new()
+}
+
+priv fn Server.watch_http(mut s: Server, i: u64, want: Watch) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(fd) = s.http_fds[i] else { return }
+    let done = set_watch(mut s.poll, fd, HTTP_FIRST + i, s.http[i].watch, want)
+    s.http[i].watch = want
+    if !done { s.drop_http(i) }
+}
+
+priv fn Server.on_http_event(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if i >= s.http.len() { return }
+    let .Some(fd) = s.http_fds[i] else { return }
+    match s.http[i].phase {
+        .Waiting => {}
+        .Answering => s.write_http(i, now)
+        .Asking | .Leaving => {
+            let seen = s.http[i].rx.len()
+            match (try std.sys.Net.recv_upto(fd, mut s.http[i].rx, 4_096)) {
+                .Ok(n) => {
+                    if n == 0 { s.drop_http(i) }
+                    else if s.http[i].phase == .Leaving { s.http[i].rx.clear() }
+                    else if request_complete(s.http[i].rx.view_of(), seen) {
+                        s.http[i].phase = .Waiting
+                        s.watch_http(i, .Nothing)
+                    }
+                }
+                .Err(e) => { if !is_retry(e) { s.drop_http(i) } }
+            }
+        }
+    }
+}
+
+/// The oldest request to answer, unless too many answers are still on their way.
+priv fn Server.next_request(s: Server) -> Option<u64> {
+    let next: Option<u64> = .None
+    let answering: u64 = 0
+    for i in 0..s.http.len() {
+        if s.http_fds[i] is .None { continue }
+        if s.http[i].phase == .Answering { answering += 1 }
+        if s.http[i].phase != .Waiting { continue }
+        let older = if next is .Some(n) { s.http[i].id < s.http[n].id } else { true }
+        if older { next = .Some(i) }
+    }
+    if answering < HTTP_ANSWERS_MAX { next } else { .None }
+}
+
+/// Answers the oldest request, if the last answer is long enough ago.
+priv fn Server.answer_one(mut s: Server, mut b: Broker, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if now < s.http_rest_until { return }
+    let .Some(i) = s.next_request() else { return }
+    let start = std.sys.Clock.now()
+    let machine = Machine { now: start, wall: std.sys.Clock.wall(), memory: std.perf.rss_bytes() ?? 0, cores: s.cores }
+    s.http[i].tx = s.monitor.answer(mut b, s.http[i].rx.view_of(), machine)
+    s.http[i].rx = std.bytes.Bytes.new()
+    s.http[i].phase = .Answering
+    s.http[i].deadline = start + HTTP_WRITE_NS
+    s.write_http(i, start)
+    let end = std.sys.Clock.now()
+    s.http_rest_until = end + (end - start) * HTTP_REST
+}
+
+priv fn Server.write_http(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(fd) = s.http_fds[i] else { return }
+    while s.http[i].sent < s.http[i].tx.len() {
+        match (try std.sys.Net.send_from(fd, s.http[i].tx, s.http[i].sent)) {
+            .Ok(n) => { s.http[i].sent += n }
+            .Err(e) => {
+                if is_retry(e) { s.watch_http(i, .Output) } else { s.drop_http(i) }
+                return
+            }
+        }
+    }
+    s.http[i].tx = std.bytes.Bytes.new()
+    s.http[i].sent = 0
+    std.sys.Net.shutdown_write(fd) ?? ()
+    s.http[i].phase = .Leaving
+    s.http[i].deadline = now + HTTP_LINGER_NS
+    s.watch_http(i, .Input)
+}
+
+/// Closes the HTTP connections that take too long.
+priv fn Server.expire_http(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..s.http.len() {
+        if s.http_fds[i] is .Some(_) && s.http[i].phase != .Waiting && now >= s.http[i].deadline { s.drop_http(i) }
+    }
+}

@@ -1,0 +1,586 @@
+namespace nats
+
+priv fn fresh() -> Sublist { Sublist.new(std.crypto.SipKey.from_bytes([7; 16])) }
+
+priv fn add(mut s: Sublist, subject: str, sub: u32) -> Place { s.insert(subject, "", sub) ?? NOWHERE }
+
+priv fn join(mut s: Sublist, subject: str, queue: str, sub: u32) -> Place { s.insert(subject, queue, sub) ?? NOWHERE }
+
+priv const NOWHERE: Place = Place { node: 0, pos: 0 }
+
+/// The plain receivers of `subject`, sorted.
+priv fn plain(mut s: Sublist, subject: str) -> Vec<u32> {
+    let i = s.find(subject)
+    let subs = s.results[i].plain.clone()
+    subs.sort()
+    subs
+}
+
+/// The members of `queue` among the receivers of `subject`, sorted.
+priv fn members(mut s: Sublist, subject: str, queue: str) -> Vec<u32> {
+    let i = s.find(subject)
+    let out: Vec<u32> = []
+    for group in s.results[i].groups {
+        if std.slice.eq(group.name.view_of(), queue) { out.append_copy(group.subs) }
+    }
+    out.sort()
+    out
+}
+
+priv fn group_count(mut s: Sublist, subject: str) -> u64 {
+    let i = s.find(subject)
+    s.results[i].groups.len()
+}
+
+// The cases below named after a Go test come from sublist_test.go.
+
+test "TestSublistInsertCount" {
+    let s = fresh()
+    assert s.count == 0 && s.node_count() == 0
+    let _ = add(mut s, "foo", 1)
+    let _ = add(mut s, "bar", 2)
+    let _ = add(mut s, "foo.bar", 3)
+    assert s.count == 3
+    assert s.node_count() == 3
+}
+
+test "TestSublistSimple, TestSublistSimpleMultiTokens" {
+    let s = fresh()
+    let _ = add(mut s, "foo", 1)
+    let _ = add(mut s, "foo.bar.baz", 2)
+    assert plain(mut s, "foo") == [1]
+    assert plain(mut s, "foo.bar.baz") == [2]
+    assert plain(mut s, "foo.bar").is_empty()
+    assert plain(mut s, "foo.bar.baz.x").is_empty()
+    assert plain(mut s, "fo").is_empty()
+    assert plain(mut s, "FOO").is_empty()
+}
+
+test "TestSublistPartialWildcard, AtEnd" {
+    let s = fresh()
+    let _ = add(mut s, "a.b.c", 1)
+    let _ = add(mut s, "a.*.c", 2)
+    let _ = add(mut s, "a.b.*", 3)
+    let _ = add(mut s, "*.b.c", 4)
+    let _ = add(mut s, "*", 5)
+    assert plain(mut s, "a.b.c") == [1, 2, 3, 4]
+    assert plain(mut s, "a.x.c") == [2]
+    assert plain(mut s, "a.b.x") == [3]
+    assert plain(mut s, "a.b").is_empty()
+    assert plain(mut s, "a.b.c.d").is_empty()
+    assert plain(mut s, "a") == [5]
+}
+
+test "TestSublistFullWildcard" {
+    let s = fresh()
+    let _ = add(mut s, "a.b.c", 1)
+    let _ = add(mut s, "a.>", 2)
+    assert plain(mut s, "a.b.c") == [1, 2]
+    assert plain(mut s, "a.>") == [2]
+}
+
+test "`>` needs at least one token in its place" {
+    let s = fresh()
+    let _ = add(mut s, "foo.>", 1)
+    assert plain(mut s, "foo").is_empty()
+    assert plain(mut s, "foo.a") == [1]
+    assert plain(mut s, "foo.a.b.c") == [1]
+    assert plain(mut s, "bar.a").is_empty()
+    let _ = add(mut s, "foo.*.>", 2)
+    assert plain(mut s, "foo.a") == [1]
+    assert plain(mut s, "foo.a.b") == [1, 2]
+    let _ = add(mut s, ">", 3)
+    assert plain(mut s, "foo") == [3]
+    assert plain(mut s, "foo.a.b") == [1, 2, 3]
+}
+
+test "TestSublistTwoTokenPubMatchSingleTokenSub" {
+    let s = fresh()
+    let _ = add(mut s, "foo", 1)
+    assert plain(mut s, "foo") == [1]
+    assert plain(mut s, "foo.bar").is_empty()
+}
+
+test "TestSublistInsertWithWildcardsAsLiterals" {
+    let s = fresh()
+    let subjects: Vec<str> = ["foo.*-", "foo.>-", "foo*", "foo>", "*foo", ">foo", "foo.**", "foo.>>", "**", ">>", "*>", "foo.*bar.x"]
+    for i in 0..subjects.len() {
+        let place = add(mut s, subjects[i], i.to_u32())
+        assert plain(mut s, subjects[i]) == [i.to_u32()]
+        assert plain(mut s, "foo.bar").is_empty()
+        assert plain(mut s, "foobar").is_empty()
+        assert plain(mut s, "foo.bar.x").is_empty()
+        assert s.remove(place, "") is .None
+        assert s.count == 0 && s.node_count() == 0
+    }
+}
+
+test "wildcards in a published subject are plain tokens" {
+    let s = fresh()
+    let _ = add(mut s, "foo.bar", 1)
+    let _ = add(mut s, "foo.*", 2)
+    let _ = add(mut s, "foo.>", 3)
+    let _ = add(mut s, "*.bar", 4)
+    let _ = add(mut s, "foo.bar.baz", 5)
+    assert plain(mut s, "foo.*") == [2, 3]
+    assert plain(mut s, "foo.>") == [2, 3]
+    assert plain(mut s, "*.bar") == [4]
+    assert plain(mut s, "*.*").is_empty()
+    assert plain(mut s, ">").is_empty()
+    assert plain(mut s, "foo.>.baz") == [3]
+    assert plain(mut s, "foo.*.baz") == [3]
+}
+
+test "TestSublistInvalidSubjectsInsert" {
+    let s = fresh()
+    for subject in empty_tokens() { assert s.insert(subject, "", 1) is .None }
+    let bad: Vec<str> = ["foo.>.bar", ">.foo", ">.>", "a.b..d", "a.>.b"]
+    for subject in bad {
+        assert s.insert(subject, "", 1) is .None
+        assert s.insert(subject, "q", 1) is .None
+    }
+    // A refused subject leaves nothing behind.
+    assert s.count == 0 && s.node_count() == 0
+}
+
+test "TestSublistMatchWithEmptyTokens" {
+    let s = fresh()
+    let _ = add(mut s, ">", 1)
+    let _ = join(mut s, ">", "queue", 2)
+    for subject in empty_tokens() {
+        // Twice: the second answer comes from the cache.
+        for _ in 0..2 {
+            assert plain(mut s, subject).is_empty()
+            assert group_count(mut s, subject) == 0
+        }
+    }
+    assert plain(mut s, "foo") == [1]
+}
+
+test "TestSublistRemove" {
+    let s = fresh()
+    let place = add(mut s, "a.b.c.d", 1)
+    assert plain(mut s, "a.b.c.d") == [1]
+    assert s.remove(place, "") is .None
+    assert s.count == 0
+    assert plain(mut s, "a.b.c.d").is_empty()
+}
+
+test "TestSublistRemoveWildcard" {
+    let s = fresh()
+    let sub = add(mut s, "a.b.c.d", 1)
+    let psub = add(mut s, "a.b.*.d", 2)
+    let fsub = add(mut s, "a.b.>", 3)
+    assert s.count == 3 && plain(mut s, "a.b.c.d") == [1, 2, 3]
+    let _ = s.remove(sub, "")
+    assert s.count == 2 && plain(mut s, "a.b.c.d") == [2, 3]
+    let _ = s.remove(fsub, "")
+    assert s.count == 1 && plain(mut s, "a.b.c.d") == [2]
+    let _ = s.remove(psub, "")
+    assert s.count == 0 && plain(mut s, "a.b.c.d").is_empty()
+}
+
+test "TestSublistRemoveCleanup, Wildcards" {
+    let s = fresh()
+    for _ in 0..3 {
+        let a = add(mut s, "a.b.c.d.e.f", 1)
+        assert s.node_count() == 6
+        let b = add(mut s, "a.b.*.d.e.>", 2)
+        assert s.node_count() == 10
+        let c = join(mut s, "a.b", "q", 3)
+        assert s.node_count() == 10
+        let _ = s.remove(a, "")
+        assert s.node_count() == 6
+        let _ = s.remove(b, "")
+        assert s.node_count() == 2
+        let _ = s.remove(c, "q")
+        assert s.node_count() == 0 && s.count == 0
+    }
+    // The six and four nodes of the first round were used again.
+    assert s.nodes.len() == 11
+}
+
+test "a node is kept while a deeper one needs it" {
+    let s = fresh()
+    let deep = add(mut s, "a.b.c", 1)
+    let mid = add(mut s, "a.b", 2)
+    let _ = s.remove(mid, "")
+    assert s.node_count() == 3 && plain(mut s, "a.b.c") == [1]
+    let mid2 = add(mut s, "a.b", 3)
+    let _ = s.remove(deep, "")
+    assert s.node_count() == 2 && plain(mut s, "a.b") == [3]
+    let _ = s.remove(mid2, "")
+    assert s.node_count() == 0
+}
+
+test "a reused node keeps nothing of its former life" {
+    let s = fresh()
+    let old = join(mut s, "x.*", "q", 1)
+    let _ = s.remove(old, "q")
+    let _ = add(mut s, "y.z", 2)
+    assert plain(mut s, "x.z").is_empty() && group_count(mut s, "x.z") == 0
+    assert plain(mut s, "y.z") == [2] && group_count(mut s, "y.z") == 0
+    assert plain(mut s, "y.w").is_empty()
+}
+
+// TestSublistRemoveWithLargeSubs, with the moves checked.
+test "removing from a long list names the member that moved" {
+    let s = fresh()
+    let places: Vec<Place> = []
+    for i: u64 in 0..512 { places.push(add(mut s, "foo", i.to_u32())) }
+    assert plain(mut s, "foo").len() == 512
+    // Middle, first, last.
+    assert s.remove(places[256], "") == .Some(511)
+    places[511] = places[256]
+    assert s.remove(places[0], "") == .Some(510)
+    places[510] = places[0]
+    assert s.remove(places[509], "") is .None
+    assert s.count == 509 && plain(mut s, "foo").len() == 509
+    // The moved ones are found at their new places.
+    assert s.remove(places[511], "") == .Some(508)
+    let left = plain(mut s, "foo")
+    assert !left.contains(511) && left.contains(510) && left.contains(508)
+}
+
+test "a member that moves within its group is named, others are not touched" {
+    let s = fresh()
+    let a = join(mut s, "foo", "q", 1)
+    let _ = join(mut s, "foo", "q", 2)
+    let c = join(mut s, "foo", "q", 3)
+    let other = join(mut s, "foo", "r", 4)
+    let lone = add(mut s, "foo", 5)
+    assert s.remove(a, "q") == .Some(3)
+    assert members(mut s, "foo", "q") == [2, 3]
+    assert s.remove(a, "q") == .Some(2)
+    assert s.remove(Place { node: c.node, pos: 0 }, "q") is .None
+    assert group_count(mut s, "foo") == 1
+    assert members(mut s, "foo", "r") == [4] && plain(mut s, "foo") == [5]
+    // Its group moved to another index; the place still holds.
+    assert s.remove(other, "r") is .None
+    assert s.remove(lone, "") is .None
+    assert s.node_count() == 0
+}
+
+test "TestSublistBasicQueueResults" {
+    let s = fresh()
+    let sub1 = join(mut s, "foo", "bar", 1)
+    assert plain(mut s, "foo").is_empty() && group_count(mut s, "foo") == 1
+    let sub2 = join(mut s, "foo", "baz", 2)
+    assert group_count(mut s, "foo") == 2
+    let sub = add(mut s, "foo", 0)
+    let _ = join(mut s, "foo", "bar", 3)
+    let _ = join(mut s, "foo", "baz", 4)
+    assert plain(mut s, "foo") == [0] && group_count(mut s, "foo") == 2
+    assert members(mut s, "foo", "bar") == [1, 3] && members(mut s, "foo", "baz") == [2, 4]
+    let _ = s.remove(sub, "")
+    assert plain(mut s, "foo").is_empty() && group_count(mut s, "foo") == 2
+    assert s.remove(sub1, "bar") == .Some(3)
+    assert members(mut s, "foo", "bar") == [3] && members(mut s, "foo", "baz") == [2, 4]
+    assert s.remove(sub1, "bar") is .None
+    assert group_count(mut s, "foo") == 1 && members(mut s, "foo", "baz") == [2, 4]
+    assert s.remove(sub2, "baz") == .Some(4)
+    assert s.remove(sub2, "baz") is .None
+    assert group_count(mut s, "foo") == 0 && s.count == 0 && s.node_count() == 0
+}
+
+test "a queue group spread over several subjects is one group" {
+    let s = fresh()
+    let _ = join(mut s, "foo.bar", "q", 1)
+    let _ = join(mut s, "foo.*", "q", 2)
+    let _ = join(mut s, "foo.>", "q", 3)
+    let _ = join(mut s, ">", "q", 4)
+    let _ = join(mut s, "*.bar", "r", 5)
+    let _ = join(mut s, "foo.*", "Q", 6)
+    assert group_count(mut s, "foo.bar") == 3
+    assert members(mut s, "foo.bar", "q") == [1, 2, 3, 4]
+    assert members(mut s, "foo.bar", "r") == [5]
+    assert members(mut s, "foo.bar", "Q") == [6]
+    assert group_count(mut s, "foo.baz") == 2
+    assert members(mut s, "foo.baz", "q") == [2, 3, 4]
+}
+
+// TestSublistCache.
+test "the cache follows inserts and removes" {
+    let s = fresh()
+    let sub = add(mut s, "a.b.c.d", 1)
+    assert plain(mut s, "a.b.c.d") == [1]
+    let psub = add(mut s, "a.b.*.d", 2)
+    let fsub = add(mut s, "a.b.>", 3)
+    assert plain(mut s, "a.b.c.d") == [1, 2, 3]
+    let q = join(mut s, "a.b.c.d", "q", 4)
+    assert members(mut s, "a.b.c.d", "q") == [4]
+    let _ = s.remove(sub, "")
+    assert plain(mut s, "a.b.c.d") == [2, 3]
+    let _ = s.remove(q, "q")
+    assert group_count(mut s, "a.b.c.d") == 0
+    let _ = s.remove(fsub, "")
+    let _ = s.remove(psub, "")
+    assert plain(mut s, "a.b.c.d").is_empty()
+
+    let _ = add(mut s, "foo.*", 5)
+    let _ = add(mut s, "foo.bar", 6)
+    assert plain(mut s, "foo.baz") == [5] && plain(mut s, "foo.bar") == [5, 6]
+    let _ = add(mut s, "foo.>", 7)
+    assert plain(mut s, "foo.bar") == [5, 6, 7]
+}
+
+test "a cached answer is stored once" {
+    let s = fresh()
+    let _ = add(mut s, "foo", 1)
+    let first = s.find("foo")
+    let miss = s.find("bar")
+    assert first != miss
+    assert s.find("foo") == first && s.find("bar") == miss
+    assert s.results.len() == 2
+}
+
+test "a literal change drops only its own answer, a wildcard change drops all" {
+    let s = fresh()
+    let subjects: Vec<str> = ["a", "a.b", "a.b.c", "b", "a.*", "b.>", "c.d", "x"]
+    for subject in subjects { let _ = plain(mut s, subject) }
+    assert s.results.len() == 8
+    // From the middle of the cache, so that the last answer moves.
+    let ab = add(mut s, "a.b", 1)
+    assert s.results.len() == 7
+    for subject in subjects { assert plain(mut s, subject) == (if subject == "a.b" { [1] } else { [] }) }
+    assert s.results.len() == 8
+    let q = join(mut s, "a", "q", 2)
+    assert s.results.len() == 7
+    assert members(mut s, "a", "q") == [2] && plain(mut s, "a.b") == [1]
+    // Never asked for: nothing to drop.
+    let _ = add(mut s, "never.asked", 3)
+    assert s.results.len() == 8
+    let _ = s.remove(ab, "")
+    let _ = s.remove(q, "q")
+    assert s.results.len() == 6
+    for subject in subjects { assert plain(mut s, subject).is_empty() && group_count(mut s, subject) == 0 }
+    let star = add(mut s, "a.*", 4)
+    assert s.results.is_empty()
+    assert plain(mut s, "a.*") == [4] && plain(mut s, "a.b") == [4]
+    let _ = s.remove(star, "")
+    assert s.results.is_empty()
+    let _ = plain(mut s, "a.b.c")
+    // A literal token under a wildcard is still a wildcard subject.
+    let _ = add(mut s, "*.b.c", 5)
+    assert s.results.is_empty() && plain(mut s, "a.b.c") == [5]
+}
+
+test "the cache stays bounded and right past its limit" {
+    let s = fresh()
+    let _ = add(mut s, "n.*", 1)
+    let _ = add(mut s, "n.7", 2)
+    for i in 0..CACHE_MAX * 2 + 10 {
+        let subject = "n.$i"
+        assert plain(mut s, subject).len() == (if i == 7 { 2 } else { 1 })
+        assert s.results.len() <= CACHE_MAX && s.cached.len() == s.results.len()
+    }
+    assert plain(mut s, "n.7") == [1, 2]
+    assert plain(mut s, "m.7").is_empty()
+}
+
+test "the same subscriber may appear twice" {
+    let s = fresh()
+    let a = add(mut s, "foo", 1)
+    let _ = add(mut s, "foo", 1)
+    let _ = add(mut s, "*", 1)
+    assert plain(mut s, "foo") == [1, 1, 1] && s.count == 3
+    assert s.remove(a, "") == .Some(1)
+    assert plain(mut s, "foo") == [1, 1]
+}
+
+test "a very deep subject" {
+    let s = fresh()
+    let deep = "a"
+    for _ in 0..2000 { deep.push(".a") }
+    let place = add(mut s, deep, 1)
+    let stars = add(mut s, deep.replace("a", "*"), 2)
+    assert plain(mut s, deep) == [1, 2] && s.node_count() == 4002
+    let _ = s.remove(place, "")
+    let _ = s.remove(stars, "")
+    assert s.node_count() == 0
+}
+
+// The property: after any inserts and removes, `find` answers what a plain list does.
+
+priv struct Listed {
+    subject: str
+    queue: str
+    place: Place
+    live: bool
+}
+
+priv fn draw_subject(mut t: std.Tape) -> str {
+    let tokens: Vec<str> = ["a", "b", "*", ">", "a*", ""]
+    let out = ""
+    let n = t.uint_span(1, 4)
+    for i in 0..n {
+        if i > 0 { out.push(".") }
+        // Empty tokens are rare: they make the whole subject invalid.
+        let k = t.pick(16)
+        out.push(tokens[if k == 15 { 5 } else { k % 5 }])
+    }
+    out
+}
+
+priv fn draw_queue(mut t: std.Tape) -> str {
+    match t.pick(4) {
+        0 | 1 => ""
+        2 => "q"
+        _ => "r"
+    }
+}
+
+priv fn listed_valid(subject: str) -> bool {
+    let tokens = subject.split(".")
+    for i in 0..tokens.len() {
+        if tokens[i].is_empty() || (tokens[i] == ">" && i + 1 < tokens.len()) { return false }
+    }
+    true
+}
+
+priv fn listed_match(filter: str, subject: str) -> bool {
+    let f = filter.split(".")
+    let s = subject.split(".")
+    for token in s { if token.is_empty() { return false } }
+    for i in 0..f.len() {
+        if i >= s.len() { return false }
+        if f[i] == ">" { return true }
+        if f[i] != "*" && f[i] != s[i] { return false }
+    }
+    f.len() == s.len()
+}
+
+/// How many trie nodes the live subjects need: their distinct prefixes.
+priv fn listed_nodes(list: Vec<Listed>) -> u64 {
+    let prefixes: Set<str> = Set.new()
+    for l in list {
+        if l.live {
+            let prefix = ""
+            for token in l.subject.split(".") {
+                prefix.push(token)
+                prefix.push(".")
+                let _ = prefixes.insert(prefix.clone())
+            }
+        }
+    }
+    prefixes.len()
+}
+
+/// What is wrong with the answer for `subject`, or "".
+priv fn compare(mut s: Sublist, list: Vec<Listed>, subject: str) -> str {
+    let i = s.find(subject)
+    let queues: Vec<str> = ["", "q", "r"]
+    let groups: u64 = 0
+    for queue in queues {
+        let want: Vec<u32> = []
+        for id in 0..list.len() {
+            if list[id].live && list[id].queue == queue && listed_match(list[id].subject, subject) { want.push(id.to_u32()) }
+        }
+        let got: Vec<u32> = []
+        if queue.is_empty() {
+            got.append_copy(s.results[i].plain)
+        } else {
+            if !want.is_empty() { groups += 1 }
+            for group in s.results[i].groups {
+                if std.slice.eq(group.name.view_of(), queue) { got.append_copy(group.subs) }
+            }
+        }
+        got.sort()
+        if got != want { return "find('$subject') queue '$queue': wrong receivers" }
+    }
+    // One entry a queue name, none empty.
+    if s.results[i].groups.len() != groups { return "find('$subject'): wrong number of groups" }
+    ""
+}
+
+/// One random history. Answers what went wrong, or "".
+priv fn history(mut t: std.Tape, steps: u64) -> str {
+    let s = fresh()
+    let list: Vec<Listed> = []
+    let live: u64 = 0
+    // Asked after every step, so most answers were cached before it.
+    let asked: Vec<str> = ["a", "a.b", "a.b.a", "a.*", "a.>", "a*.a", "b.a.a.b", ">"]
+    for _ in 0..steps {
+        if live == 0 || t.pick(5) < 3 {
+            let subject = draw_subject(mut t)
+            let queue = draw_queue(mut t)
+            let id = list.len().to_u32()
+            match s.insert(subject, queue, id) {
+                .Some(place) => {
+                    if !listed_valid(subject) { return "insert('$subject') accepted" }
+                    list.push(Listed { subject, queue, place, live: true })
+                    live += 1
+                }
+                .None => { if listed_valid(subject) { return "insert('$subject') refused" } }
+            }
+        } else {
+            let nth = t.pick(live)
+            let id: u64 = 0
+            loop {
+                if list[id].live {
+                    if nth == 0 { break }
+                    nth -= 1
+                }
+                id += 1
+            }
+            list[id].live = false
+            live -= 1
+            if s.remove(list[id].place, list[id].queue) is .Some(moved) {
+                let m = moved.to_u64()
+                if m >= list.len() || !list[m].live { return "remove moved a dead member" }
+                list[m].place = list[id].place
+            }
+        }
+
+        if s.cached.len() != s.results.len() { return "the cache and its results differ in length" }
+        if s.count != live { return "count is ${s.count}, not $live" }
+        let nodes = listed_nodes(list)
+        if s.node_count() != nodes { return "${s.node_count()} nodes, not $nodes" }
+        for id in 0..list.len() {
+            if list[id].live {
+                let p = list[id].place
+                let found = if list[id].queue.is_empty() {
+                    s.nodes[p.node.to_u64()].plain.get_cloned(p.pos.to_u64())
+                } else {
+                    let g = group_index(s.nodes[p.node.to_u64()].groups, list[id].queue)
+                    if g == s.nodes[p.node.to_u64()].groups.len() { return "the group of $id is gone" }
+                    s.nodes[p.node.to_u64()].groups[g].subs.get_cloned(p.pos.to_u64())
+                }
+                if found != .Some(id.to_u32()) { return "the place of $id is wrong" }
+            }
+        }
+        for subject in asked {
+            let wrong = compare(mut s, list, subject)
+            if !wrong.is_empty() { return wrong }
+        }
+        let wrong = compare(mut s, list, draw_subject(mut t))
+        if !wrong.is_empty() { return wrong }
+    }
+    ""
+}
+
+test "any history answers like a plain list" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let steps = t.uint_span(1, 60)
+    assert history(mut t, steps) == ""
+}
+
+// The same on many fixed seeds, natively. To shrink a failure, search with `--fuzz` on the test above.
+test "two hundred long histories" {
+    for seed: u64 in 0..200 {
+        let t = std.tape.fresh(seed)
+        let wrong = history(mut t, 100)
+        assert "$seed: $wrong" == "$seed: "
+    }
+}
+
+test "the cache is also bounded by the receivers it holds" {
+    let s = Sublist.new(std.crypto.SipKey.from_bytes([3; 16]))
+    for i in 0..10_000 { assert s.insert(b">", b"", i.to_u32()) is .Some(_) }
+    for i in 0..1000 {
+        let subject = std.bytes.of_str("a.$i")
+        let at = s.find(subject.view_of())
+        assert s.results[at].plain.len() == 10_000
+        assert s.cached_ids <= CACHE_IDS_MAX + 10_000
+    }
+}
