@@ -6,17 +6,15 @@ A core NATS server written in [Blood](https://github.com/anomalyco/blood). It sp
 protocol of nats-server 2.16: `INFO`, `CONNECT`, `PING`/`PONG`, `PUB`, `HPUB`, `SUB`, `UNSUB`,
 wildcards, queue groups, headers and no-responders replies.
 
-It also has nkeys, tokens, passwords, permissions by subject, configuration files, limits and HTTP
-monitoring.
-
-TLS 1.3 for clients is in progress: it works, but is not yet fully tested.
+It also has TLS 1.3 for clients, nkeys, tokens, passwords, permissions by subject, configuration files,
+limits and HTTP monitoring.
 
 Not there yet: client certificates, accounts and JWT, bcrypt passwords, JetStream, clusters. A
 configuration file that asks for one of these is refused.
 
 Do not rely on it to protect anything of value. Blood is a pre-release, and its authors describe its
-cryptography and TLS as unaudited. Without TLS, passwords, tokens and
-messages cross the network in clear text.
+cryptography and TLS as unaudited. Without TLS, passwords, tokens and messages cross the network in
+clear text.
 
 ## Run
 
@@ -54,12 +52,33 @@ authorization {
 As in nats-server, an empty permission list allows everything: write `deny: ">"` to allow nothing.
 The monitoring pages have no authentication, so keep `http` on a private address.
 
+## Encrypt
+
+    ./nats-blood -a 127.0.0.1 --tls --tlscert server.pem --tlskey server.key
+
+Or in the file:
+
+```
+tls {
+  cert_file: "server.pem"
+  key_file: "server.key"
+}
+```
+
+- Prefer a P-256 or Ed25519 certificate. An RSA 2048 key costs the server about 3 ms per connection, so
+  many clients that connect at once can run into the timeout.
+- `handshake_first: true` encrypts from the first byte. `auto`, or a delay such as `"300ms"`, also
+  accepts clients that wait for `INFO` in clear text.
+- `allow_non_tls: true`, outside the `tls` block, lets clients stay in clear text.
+- Client certificates are not checked: `verify` and `--tlsverify` are refused.
+- The monitoring pages stay in plain HTTP.
+
 ## Test
 
     blood test
     cd conformance
     go test ./... -go /path/to/nats-server -blood /path/to/nats-blood
-    go run ./cmd/bench -server /path/to/nats-blood
+    go run ./cmd/bench -server Blood=/path/to/nats-blood
 
 Measured figures are in [PERFORMANCE.md](PERFORMANCE.md).
 
@@ -95,6 +114,7 @@ replies, then runs both through `nats.go`.
   first and need one more round trip to connect.
 - A TLS client that sends an IP address as server name is refused, as RFC 6066 forbids it. From its
   source, `nats.c` does so when the URL holds an address: give it a host name.
+- `ca_file` and `--tlscacert` are ignored with a warning, even when the file is missing.
 - Monitoring holds 128 connections at once, keeps no closed clients (`/connz?state=closed` is refused) and
   leaves out the fields of missing features. `/connz` lacks the client's port on Windows.
 - `0.0.0.0` listens on IPv4 only.
