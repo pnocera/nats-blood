@@ -1,3 +1,5 @@
+![nats-blood, dripping with blood above a PING/PONG heartbeat](assets/banner.svg)
+
 # nats-blood
 
 A core NATS server written in [Blood](https://github.com/anomalyco/blood). It speaks the client
