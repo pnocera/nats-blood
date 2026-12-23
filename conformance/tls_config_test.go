@@ -90,6 +90,10 @@ func TestTLSConfig(t *testing.T) {
 						return false, err.Error()
 					}
 					defer s.Stop()
+					// The log comes through a pipe, a little after the port opens.
+					for end := time.Now().Add(2 * time.Second); !strings.Contains(s.Log(), "Server is ready") && time.Now().Before(end); {
+						time.Sleep(5 * time.Millisecond)
+					}
 					return true, s.Log()
 				}},
 			} {

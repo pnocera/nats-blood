@@ -3,6 +3,7 @@ package conformance
 import (
 	"io"
 	"nats-blood/conformance/internal/tls13"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -71,10 +72,12 @@ func TestTLSInfo(t *testing.T) {
 // after the handshake, or when the server gives up waiting for one.
 func TestTLSAuthTimeout(t *testing.T) {
 	t.Parallel()
-	silent := func(d time.Duration) func(*tap) []string {
+	silent := func(d time.Duration, first bool) func(*tap) []string {
 		return func(c *tap) []string {
-			time.Sleep(d)
-			c.taken = skipClear(c)
+			if !first {
+				c.clear(5 * time.Second)
+			}
+			time.Sleep(d - time.Since(c.begin))
 			x := tls13.New(c, tls13.Options{})
 			c.SetReadDeadline(time.Now().Add(time.Second))
 			if err := x.Handshake(); err != nil {
@@ -106,10 +109,41 @@ func TestTLSAuthTimeout(t *testing.T) {
 			t.Parallel()
 			p := startPair(t, "-c", configFile(t, conf.text))
 			atOnce(t, []orderCase{
-				{"handshake at once", silent(50 * time.Millisecond)},
-				{"handshake after 900 ms", silent(900 * time.Millisecond)},
+				{"handshake at once", silent(50*time.Millisecond, conf.name == "first")},
+				{"handshake after 900 ms", silent(900*time.Millisecond, conf.name == "first")},
 				{"nothing", func(c *tap) []string { c.quiet(3600 * time.Millisecond); return nil }},
 			}, orderCase.String, func(t *testing.T, oc orderCase) { compareOrder(t, p, oc) })
 		})
+	}
+}
+
+// TestTLSGlued has the first commands arrive in one segment with the end of the handshake. A server that
+// forgets to look at them until its next event answers late.
+func TestTLSGlued(t *testing.T) {
+	t.Parallel()
+	p := startPair(t, "-c", configFile(t, throwaway(t).Block("p256", "")))
+	for _, s := range p.servers() {
+		var times []time.Duration
+		for i := range 15 {
+			c := tapTo(t, s)
+			c.clear(5 * time.Second)
+			time.Sleep(time.Duration(i) * 7 * time.Millisecond)
+			x := tls13.New(c, tls13.Options{})
+			h, finish := x.Hello()
+			c.Write(h)
+			must(t, finish())
+			begin := time.Now()
+			c.Write(append(x.Finished(false), x.Seal(tls13.Data, []byte(hello), 0)...))
+			if out := talk(x, ""); !slices.Equal(out, []string{"got PONG"}) {
+				t.Fatalf("%s: %q", s.Path, out)
+			}
+			times = append(times, time.Since(begin))
+			c.Close()
+		}
+		slices.Sort(times)
+		t.Logf("%s: median %v, last %v", s.Path, times[7], times[14])
+		if times[7] > 60*time.Millisecond {
+			t.Errorf("%s answers after %v (median)", s.Path, times[7])
+		}
 	}
 }

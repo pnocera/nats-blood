@@ -146,58 +146,18 @@ func TestTLSMonitoring(t *testing.T) {
 			if conf.name == "no TLS" {
 				text = ""
 			}
-			show := func(path string) map[string]string {
-				s := monitor(t, path, text)
-				var conns []*nats.Conn
-				for _, name := range []string{"one", "two", "three"} {
-					opts := []nats.Option{nats.Name(name), nats.NoReconnect()}
-					switch {
-					case conf.name == "no TLS":
-					case name == "two" && strings.Contains(conf.block, "handshake_first"):
-						opts = append(opts, trust(keys.Pool), nats.TLSHandshakeFirst())
-					case name == "three" && strings.HasPrefix(conf.name, "allow") && !strings.Contains(conf.block, "true"):
-					case strings.Contains(conf.block, "true"):
-						opts = append(opts, trust(keys.Pool), nats.TLSHandshakeFirst())
-					default:
-						opts = append(opts, trust(keys.Pool))
-					}
-					nc, err := nats.Connect(s.URL(), opts...)
-					must(t, err)
-					must(t, nc.Flush())
-					conns = append(conns, nc)
-				}
-				defer func() {
-					for _, nc := range conns {
-						nc.Close()
-					}
-				}()
-				out := map[string]string{}
-				keep := func(page string, all map[string]any) {
-					for k, v := range all {
-						if strings.HasPrefix(k, "tls") || k == "auth_required" || k == "name" {
-							if k == "tls_cert_not_after" {
-								v = "a date: " + fmt.Sprint(v)
-							}
-							out[page+" "+k] = fmt.Sprint(v)
-						}
-					}
-				}
-				keep("/varz", s.object(t, "/varz"))
-				list, _ := s.object(t, "/connz?sort=cid")["connections"].([]any)
-				for i, c := range list {
-					keep(fmt.Sprintf("/connz %d", i), c.(map[string]any))
-				}
-				noSecret(t, s.Server, []string{"PRIVATE KEY"})
+			show := func(name, path string) (out map[string]string) {
+				t.Run(name, func(t *testing.T) { out = pages(t, path, text, conf.name, conf.block) })
 				return out
 			}
-			want := show(*goPath)
+			want := show("server go", *goPath)
 			for _, k := range slices.Sorted(maps.Keys(want)) {
 				t.Logf("go: %s = %s", k, want[k])
 			}
 			if *bloodPath == "" {
 				return
 			}
-			got := show(*bloodPath)
+			got := show("server blood", *bloodPath)
 			for _, k := range slices.Sorted(maps.Keys(got)) {
 				t.Logf("blood: %s = %s", k, got[k])
 			}
@@ -206,4 +166,52 @@ func TestTLSMonitoring(t *testing.T) {
 			}
 		})
 	}
+}
+
+// pages gives the TLS fields after three clients came in the ways that this mode allows. Its servers stop
+// when t ends.
+func pages(t *testing.T, path, text, mode, block string) map[string]string {
+	keys := throwaway(t)
+	s := monitor(t, path, text)
+	var conns []*nats.Conn
+	for _, name := range []string{"one", "two", "three"} {
+		opts := []nats.Option{nats.Name(name), nats.NoReconnect()}
+		switch {
+		case mode == "no TLS":
+		case name == "two" && strings.Contains(block, "handshake_first"):
+			opts = append(opts, trust(keys.Pool), nats.TLSHandshakeFirst())
+		case name == "three" && strings.HasPrefix(mode, "allow") && !strings.Contains(block, "true"):
+		case strings.Contains(block, "true"):
+			opts = append(opts, trust(keys.Pool), nats.TLSHandshakeFirst())
+		default:
+			opts = append(opts, trust(keys.Pool))
+		}
+		nc, err := nats.Connect(s.URL(), opts...)
+		must(t, err)
+		must(t, nc.Flush())
+		conns = append(conns, nc)
+	}
+	defer func() {
+		for _, nc := range conns {
+			nc.Close()
+		}
+	}()
+	out := map[string]string{}
+	keep := func(page string, all map[string]any) {
+		for k, v := range all {
+			if strings.HasPrefix(k, "tls") || k == "auth_required" || k == "name" {
+				if k == "tls_cert_not_after" {
+					v = "a date: " + fmt.Sprint(v)
+				}
+				out[page+" "+k] = fmt.Sprint(v)
+			}
+		}
+	}
+	keep("/varz", s.object(t, "/varz"))
+	list, _ := s.object(t, "/connz?sort=cid")["connections"].([]any)
+	for i, c := range list {
+		keep(fmt.Sprintf("/connz %d", i), c.(map[string]any))
+	}
+	noSecret(t, s.Server, []string{"PRIVATE KEY"})
+	return out
 }

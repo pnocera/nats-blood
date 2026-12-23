@@ -52,6 +52,7 @@ priv struct Options {
     tls: Option<bool> = .None
     tls_cert: str = ""
     tls_key: str = ""
+    tls_ca: bool = false
 }
 
 priv fn number_between(text: str, low: u64, high: u64) -> Option<u64> {
@@ -72,6 +73,8 @@ priv fn read_flags(args: [str], mut cfg: Config, mut opts: Options) -> Request {
         let name = body[..eq]
         if name == "h" || name == "help" { return .Help }
         if name == "v" || name == "version" { return .Version }
+        if name == "tlsverify" && eq < body.len() && body[eq + 1..] == "false" { continue }
+        if name == "tlsverify" { return .Bad("flag -tlsverify: client certificates are not supported") }
         if name == "t" || name == "D" || name == "debug" || name == "tls" {
             let given = if eq < body.len() { body[eq + 1..].clone() } else { "true" }
             if given != "true" && given != "false" { return .Bad("invalid value for flag -$name: want true or false") }
@@ -84,7 +87,7 @@ priv fn read_flags(args: [str], mut cfg: Config, mut opts: Options) -> Request {
         }
         let known: Vec<str> = [
             "a", "addr", "net", "p", "port", "n", "name", "server_name", "P", "pid", "m", "http_port", "c", "config", "l", "log",
-            "user", "pass", "auth", "tlscert", "tlskey", "max_payload", "max_connections", "max_pending", "ping_interval",
+            "user", "pass", "auth", "tlscert", "tlskey", "tlscacert", "max_payload", "max_connections", "max_pending", "ping_interval",
         ]
         if !known.contains(name) { return .Bad("flag provided but not defined: -$name") }
 
@@ -105,6 +108,7 @@ priv fn read_flags(args: [str], mut cfg: Config, mut opts: Options) -> Request {
             "auth" => { cfg.token = value.clone() }
             "tlscert" => { opts.tls_cert = value.clone() }
             "tlskey" => { opts.tls_key = value.clone() }
+            "tlscacert" => { opts.tls_ca = true }
             _ => { text = false }
         }
         if text { continue }
@@ -354,6 +358,7 @@ pub fn main() -> u8
     let file_tls = cfg.tls is .Some(_)
     let _ = read_flags(std.os.args(), mut cfg, mut opts)
     after_flags(mut cfg, file_tls, file_secrets, mut warnings)
+    if opts.tls_ca { warnings.push("flag -tlscacert is ignored: this file serves to check client certificates only, which is not asked for here") }
     let problems = check_config(cfg)
     if problems.len() > 0 { return complain(problems) }
     if opts.check_only {
@@ -410,6 +415,10 @@ test "a certificate or a key alone turns TLS on, and --tls=false turns it off" {
     o = Options {}
     assert read_flags(["--tls"], mut c, mut o) is .Serve
     assert check_config(c).len() == 2
+    assert read_flags(["--tlsverify=false", "--tlscacert", "x"], mut c, mut o) is .Serve && o.tls_ca
+    for arg in ["--tlsverify", "--tlsverify=true", "-tlsverify=optional"] {
+        assert read_flags([arg.clone()], mut c, mut o) is .Bad(why) && why.contains("client certificates are not supported")
+    }
 }
 
 test "TLS by flags gives more time to log in, and allow_non_tls a warning when secrets are used" {

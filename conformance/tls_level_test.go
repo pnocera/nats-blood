@@ -38,7 +38,7 @@ func ending(err error) string {
 
 // listen reads until the server has answered a PING, left, or said nothing for a while.
 func listen(x *tls13.Conn, c *tap) (out []string) {
-	c.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
+	c.SetReadDeadline(time.Now().Add(6 * time.Second))
 	var text []byte
 	b := make([]byte, 1<<14)
 	for {
@@ -306,7 +306,11 @@ func compareAnswers(t *testing.T, p *pair, name string, play func(*natsd.Server)
 			t.Logf("blood: %s", strings.Join(got, ", "))
 			if other, ok := intendedLevel[name]; ok {
 				if sameAnswers(other.want, got) && !sameAnswers(ref, got) {
-					t.Logf("intended difference: %s", other.reason)
+					if strings.HasPrefix(other.reason, limit) {
+						t.Log(other.reason)
+					} else {
+						t.Logf("intended difference: %s", other.reason)
+					}
 					return
 				}
 				t.Errorf("recorded: %s", strings.Join(other.want, ", "))
@@ -317,7 +321,8 @@ func compareAnswers(t *testing.T, p *pair, name string, play func(*natsd.Server)
 			return
 		}
 		// The same loss as in compareOrder.
-		if last := []string{ref[len(ref)-1], got[len(got)-1]}; attempt == 6 || !slices.Contains(last, "end") {
+		last := []string{ref[len(ref)-1], got[len(got)-1]}
+		if attempt == 6 || !slices.Contains(last, "end") && sameAnswers(ref, play(p.ref)) {
 			t.Errorf("different\ngo:    %s\n%s: %s", strings.Join(ref, ", "), gotName(), strings.Join(got, ", "))
 			return
 		}

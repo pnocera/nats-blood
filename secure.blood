@@ -61,7 +61,7 @@ pub fn Secure.shake(mut c: Secure) -> Shake {
     if c.used == 0 && c.raw.len() > 0 && !is_handshake(c.raw.byte(0)) {
         return .Refused { why: "the first byte is not that of a TLS handshake", probe: true }
     }
-    let hs = c.hs.pop_linear() catch { _ => return .Refused { why: "no handshake to go on with", probe: false } }
+    let hs = c.hs.pop_linear() catch { std.NotFound { .. } => return .Refused { why: "no handshake to go on with", probe: false } }
     let before = c.raw.len()
     match move (try hs.step(mut c.raw, mut c.out)) {
         .Ok(progress) => match move progress {
@@ -237,14 +237,69 @@ priv fn read_pem(what: str, path: str) -> Result<std.bytes.Bytes, str> needs { s
     }
 }
 
-priv fn make_identity(t: Tls, chain_pem: [u8], key_pem: [u8], now: std.time.Timestamp, mut warnings: Vec<str>) -> Result<Identity, str> {
+/// Where the line that starts at `at` ends, without white space, and where the next one starts.
+priv fn line_end(text: [u8], at: u64) -> (u64, u64) {
+    let end = std.bytes.find_byte(text, at, text.len, '\n')
+    let last = end
+    while last > at && (text[last - 1] == '\r' || text[last - 1] == ' ' || text[last - 1] == '\t') { last -= 1 }
+    (last, std.num.min(end + 1, text.len))
+}
+
+/// Whether `line` is `-----BEGIN label-----`.
+priv fn is_begin(line: [u8]) -> bool {
+    line.len > 16 && std.bytes.starts_with(line, b"-----BEGIN ") && std.bytes.ends_with(line, b"-----")
+}
+
+/// The certificates of `text`, or its first private key; other blocks and the text around them are
+/// left out. As in Go, a file may hold the certificates and the key.
+priv fn pem_blocks(text: [u8], key: bool) -> std.bytes.Bytes {
+    // Large enough from the start: a buffer that grows leaves copies of the key behind.
+    let out = std.bytes.Bytes.with_capacity(text.len + 1)
+    let at: u64 = 0
+    while at < text.len {
+        let (last, next) = line_end(text, at)
+        let from = at
+        at = next
+        if !is_begin(text[from..last]) { continue }
+        let label = text[from + 11..last - 5]
+        let wanted = if key { label.eq(b"PRIVATE KEY") || std.bytes.ends_with(label, b" PRIVATE KEY") } else { label.eq(b"CERTIFICATE") }
+        // A block without an end is none, and the next one may begin in it.
+        let i = next
+        let end: Option<u64> = .None
+        while i < text.len && end is .None {
+            let (inner, after) = line_end(text, i)
+            if is_begin(text[i..inner]) { break }
+            if std.bytes.starts_with(text[i..inner], b"-----END ") { end = .Some(after) }
+            i = after
+        }
+        let .Some(stop) = end else { continue }
+        at = stop
+        if !wanted { continue }
+        i = from
+        while i < stop {
+            let (inner, after) = line_end(text, i)
+            out.push_bytes(text[i..inner])
+            out.push_byte('\n')
+            i = after
+        }
+        if key { return out }
+    }
+    out
+}
+
+priv fn make_identity(t: Tls, chain_file: [u8], key_file: [u8], now: std.time.Timestamp, mut warnings: Vec<str>) -> Result<Identity, str> {
+    let chain_pem = pem_blocks(chain_file, false)
+    if chain_pem.len() == 0 { return .Err("TLS certificate file ${t.cert_file}: no certificate in it (a BEGIN CERTIFICATE block)") }
+    let key_pem = pem_blocks(key_file, true)
+    defer key_pem.zeroize()
+    if key_pem.len() == 0 { return .Err("TLS private key file ${t.key_file}: no private key in it (a BEGIN PRIVATE KEY block)") }
     try {
-        tls.cfg_validate_chain(tls.cfg_chain_pem(chain_pem)?)?
+        tls.cfg_validate_chain(tls.cfg_chain_pem(chain_pem.view_of())?)?
     } catch {
         e => return .Err("TLS certificate file ${t.cert_file}: ${chain_problem(e)}")
     }
-    let id = tls.ServerIdentity.from_pem(chain_pem, key_pem, []) catch {
-        e => return .Err("TLS private key file ${t.key_file}: ${key_problem(e, key_pem, t.cert_file)}")
+    let id = tls.ServerIdentity.from_pem(chain_pem.view_of(), key_pem.view_of(), []) catch {
+        e => return .Err("TLS private key file ${t.key_file}: ${key_problem(e, t.cert_file)}")
     }
     let is_rsa = id.key.kind() == .Rsa
     let leaf = try { tls.Cert.parse(id.chain[0].view_of())? } catch {
@@ -275,7 +330,7 @@ priv fn make_identity(t: Tls, chain_pem: [u8], key_pem: [u8], now: std.time.Time
 priv fn chain_problem(e: tls.ServerConfigError) -> str {
     match e {
         .EmptyChain => "no certificate in it"
-        .BadPem => "not PEM certificates (BEGIN CERTIFICATE blocks and no other text, the server's own first)"
+        .BadPem => "a certificate in it is damaged"
         .ChainTooLarge => "too many or too large certificates"
         .BadChain { fault, depth } => "certificate number ${depth.to_u64() + 1}: ${cert_fault(fault)}"
         other => "$other"
@@ -299,13 +354,9 @@ priv fn cert_fault(fault: tls.CertError) -> str {
     }
 }
 
-priv fn key_problem(e: tls.ServerConfigError, pem: [u8], cert_file: str) -> str {
+priv fn key_problem(e: tls.ServerConfigError, cert_file: str) -> str {
     match e {
-        .BadPem => if std.bytes.find(pem, 0, pem.len, b"BEGIN EC PARAMETERS") < pem.len {
-            "remove the EC PARAMETERS block and keep only the private key"
-        } else {
-            "not one PEM private key (a single BEGIN PRIVATE KEY block and no other text)"
-        }
+        .BadPem => "the private key in it is damaged"
         .EncryptedKey => "the key is encrypted; store it without a passphrase"
         .UnsupportedKey => "unsupported key; use P-256, P-384, Ed25519 or RSA from 2048 to 4096 bits"
         .KeyMismatch => "the key does not belong to the certificate in $cert_file"

@@ -1,14 +1,16 @@
-// Command bench measures a NATS server through nats.go.
+// Command bench compares NATS servers through nats.go.
 //
-//	go run ./cmd/bench -server PATH [-tls] [-time 1500ms] [-run "1:1 4096"]
+//	go run ./cmd/bench -server Go=PATH -server Blood=PATH [-rounds 5] [-markdown] [-tls]
+//	    [-config FILE [-user NAME:PASSWORD]] [-time 700ms] [-run "1:1 4 KiB"]
 //
-// The clients run in this one process on the same machine as the server, and take most of the
-// CPU. The figures compare two servers under the same load, they are not the maximum of either:
-// see the note printed under the table.
+// The first server is the one the others are compared with. The clients run in this one process on the
+// same machine as the servers, and take most of the CPU. The figures compare servers under the same
+// load, they are not the maximum of any.
 package main
 
 import (
 	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -30,38 +32,81 @@ import (
 
 var (
 	duration = flag.Duration("time", 1500*time.Millisecond, "how long each case publishes")
-	secure   = flag.Bool("tls", false, "encrypt all connections")
-	only     = flag.String("run", "", "regular expression on \"case payload\", such as \"1:1 4096\"")
+	rounds   = flag.Int("rounds", 1, "how many times to measure each case, on one server after the other")
+	markdown = flag.Bool("markdown", false, "print the tables of PERFORMANCE.md")
+	secure   = flag.Bool("tls", false, "encrypt all connections, with a P-256 certificate made for the occasion")
+	config   = flag.String("config", "", "configuration file for all servers, without a port or a tls block")
+	user     = flag.String("user", "", "NAME:PASSWORD of the clients, for a configuration that asks for one")
+	only     = flag.String("run", "", "regular expression on \"case payload\", such as \"1:1 4 KiB\"")
 )
 
-var client []nats.Option // for every connection
+// server is one column of the tables.
+type server struct {
+	name, path string
+	*natsd.Server
+}
 
-func skipped(name string, size int) bool {
-	return !regexp.MustCompile(*only).MatchString(fmt.Sprintf("%s %d", name, size))
+type servers []*server
+
+func (l *servers) String() string { return "" }
+
+func (l *servers) Set(v string) error {
+	name, path, ok := strings.Cut(v, "=")
+	if !ok {
+		name, path = strings.TrimSuffix(filepath.Base(v), ".exe"), v
+	}
+	if name == "" || path == "" {
+		return errors.New("expected PATH or NAME=PATH")
+	}
+	for _, s := range *l {
+		if s.name == name {
+			return fmt.Errorf("two servers are named %s, use NAME=PATH", name)
+		}
+	}
+	*l = append(*l, &server{name: name, path: path})
+	return nil
 }
 
 func main() {
 	log.SetFlags(0)
-	path := flag.String("server", "", "server binary to start")
+	var list servers
+	flag.Var(&list, "server", "`[NAME=]PATH` of a server to start, may be repeated")
 	flag.Parse()
-	if *path == "" {
+	if len(list) == 0 || *rounds < 1 || flag.NArg() > 0 {
 		flag.Usage()
 		os.Exit(2)
 	}
-	if err := run(*path); err != nil {
+	if err := run(list); err != nil {
 		log.Fatal(err)
 	}
 }
 
-type shape struct {
-	name       string
-	pubs, subs int
-}
+var client []nats.Option // for every connection
 
-func run(path string) error {
-	began := time.Now()
+func run(list servers) error {
+	pattern, err := regexp.Compile(*only)
+	if err != nil {
+		return err
+	}
+	var cases []*benchCase
+	for _, c := range allCases() {
+		if pattern.MatchString(c.name + " " + c.payload()) {
+			cases = append(cases, c)
+		}
+	}
+	if len(cases) == 0 {
+		return errors.New("no case matches -run")
+	}
 	var args []string
 	mode := "clear text"
+	if *config != "" {
+		args = append(args, "-c", *config)
+		mode += ", " + filepath.Base(*config)
+	}
+	if *user != "" {
+		name, password, _ := strings.Cut(*user, ":")
+		client = append(client, nats.UserInfo(name, password))
+	}
 	if *secure {
 		dir, err := os.MkdirTemp("", "bench-pki-")
 		if err != nil {
@@ -72,49 +117,126 @@ func run(path string) error {
 		if err != nil {
 			return err
 		}
-		args = []string{"--tls", "--tlscert", keys.Cert("p256"), "--tlskey", keys.Key("p256")}
+		args = append(args, "--tls", "--tlscert", keys.Cert("p256"), "--tlskey", keys.Key("p256"))
 		client = append(client, nats.Secure(&tls.Config{RootCAs: keys.Pool, MinVersion: tls.VersionTLS13}))
-		mode = "TLS 1.3"
+		mode = strings.Replace(mode, "clear text", "TLS 1.3", 1)
 	}
-	s, err := natsd.Start(path, args...)
+	for _, s := range list {
+		if s.Server, err = natsd.Start(s.path, args...); err != nil {
+			return err
+		}
+		defer s.Stop()
+	}
+	for round := range *rounds {
+		for _, c := range cases {
+			order := slices.Clone(list)
+			if round%2 == 1 { // nobody always goes first
+				slices.Reverse(order)
+			}
+			for _, s := range order {
+				log.Printf("round %d of %d: %s, %s, %s", round+1, *rounds, c.name, c.payload(), s.name)
+				if err := c.measure(s); err != nil {
+					return fmt.Errorf("%s, %s, %s: %w\n%s", s.name, c.name, c.payload(), err, s.Log())
+				}
+			}
+		}
+	}
+	fmt.Printf("%s/%s, %d CPUs, clients built with %s, %s, %s of %v for each case.\n",
+		runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), runtime.Version(), mode, plural(*rounds, "round"), *duration)
+	print(os.Stdout, list, cases)
+	return nil
+}
+
+func plural(n int, what string) string {
+	if n == 1 {
+		return "1 " + what
+	}
+	return fmt.Sprintf("%d %ss", n, what)
+}
+
+type benchCase struct {
+	name string
+	shape
+	callers int // of requests, 0 for a throughput case
+	size    int
+	samples map[string]map[string][]float64 // metric, server name
+	notes   []string
+}
+
+// The metrics. Rates are in thousands of messages, or requests, per second, and delays in microseconds.
+const (
+	rate     = "rate"
+	requests = "requests"
+	p50      = "p50"
+	p99      = "p99"
+	longest  = "max"
+)
+
+type shape struct{ pubs, subs int }
+
+func allCases() (all []*benchCase) {
+	for _, sh := range []struct {
+		name string
+		shape
+	}{{"Publish only", shape{1, 0}}, {"1:1", shape{1, 1}}, {"1:8", shape{1, 8}}, {"4:4", shape{4, 4}}} {
+		for _, size := range []int{16, 128, 4096} {
+			all = append(all, &benchCase{name: sh.name, shape: sh.shape, size: size})
+		}
+	}
+	for _, callers := range []int{1, 16} {
+		for _, size := range []int{16, 128, 4096} {
+			all = append(all, &benchCase{name: plural(callers, "caller"), callers: callers, size: size})
+		}
+	}
+	return all
+}
+
+func (c *benchCase) payload() string {
+	if c.size >= 1024 {
+		return fmt.Sprintf("%d KiB", c.size/1024)
+	}
+	return fmt.Sprintf("%d B", c.size)
+}
+
+func (c *benchCase) measure(s *server) error {
+	add := func(metric string, v float64) {
+		if c.samples == nil {
+			c.samples = map[string]map[string][]float64{}
+		}
+		if c.samples[metric] == nil {
+			c.samples[metric] = map[string][]float64{}
+		}
+		c.samples[metric][s.name] = append(c.samples[metric][s.name], v)
+	}
+	if c.callers > 0 {
+		persec, times, err := latency(s.Server, c.callers, c.size)
+		if err != nil {
+			return err
+		}
+		add(requests, persec)
+		for metric, q := range map[string]float64{p50: 0.5, p99: 0.99, longest: 1} {
+			add(metric, float64(times[int(q*float64(len(times)-1))].Microseconds()))
+		}
+		return nil
+	}
+	r, err := throughput(s.Server, c.shape, c.size)
 	if err != nil {
 		return err
 	}
-	defer s.Stop()
-	fmt.Printf("%s, %s   %s/%s, %d CPUs, %s, %v per case\n\n", filepath.Base(path), mode, runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), runtime.Version(), *duration)
-	fmt.Printf("%-18s %8s %14s %14s %10s  %s\n", "case", "payload", "published/s", "delivered/s", "MB/s", "")
-	for _, sh := range []shape{{"publish only", 1, 0}, {"1:1", 1, 1}, {"1:8 fan-out", 1, 8}, {"4:4", 4, 4}} {
-		for _, size := range []int{16, 128, 4096} {
-			if skipped(sh.name, size) {
-				continue
-			}
-			r, err := throughput(s, sh, size)
-			if err != nil {
-				return fmt.Errorf("%s, %d B: %w\n%s", sh.name, size, err, s.Log())
-			}
-			fmt.Printf("%-18s %6d B %14s %14s %10.0f  %s\n", sh.name, size, group(r.pubRate), group(r.subRate), r.mb, r.note)
-		}
+	v := r.subRate
+	if c.subs == 0 {
+		v = r.pubRate
 	}
-	fmt.Printf("\n%-18s %8s %14s %10s %10s %10s\n", "request/reply", "payload", "requests/s", "p50", "p99", "max")
-	for _, callers := range []int{1, 16} {
-		for _, size := range []int{16, 128, 4096} {
-			if skipped(fmt.Sprintf("%d callers", callers), size) {
-				continue
-			}
-			if err := latency(s, callers, size); err != nil {
-				return fmt.Errorf("request/reply, %d callers, %d B: %w\n%s", callers, size, err, s.Log())
-			}
-		}
+	add(rate, v/1000)
+	if r.note != "" {
+		c.notes = append(c.notes, s.name+": "+r.note)
 	}
-	fmt.Printf("\nTook %.0f s. Clients share the %d CPUs with the server. Publishers batch many messages per\n"+
-		"write; each subscriber handles its messages in one goroutine. Small-payload rates are often\n"+
-		"limited by these clients. A publisher waits when a subscriber is 32 MiB behind.\n", time.Since(began).Seconds(), runtime.NumCPU())
 	return nil
 }
 
 type result struct {
-	pubRate, subRate, mb float64
-	note                 string
+	pubRate, subRate float64
+	note             string
 }
 
 // throughput publishes for a while, then waits for the last delivery. Rates cover the whole time.
@@ -215,7 +337,6 @@ func throughput(s *natsd.Server, sh shape, size int) (result, error) {
 		got += received[i].Load()
 	}
 	r := result{pubRate: float64(sent.Load()) / published.Seconds(), subRate: float64(got) / elapsed.Seconds()}
-	r.mb = (r.pubRate + r.subRate) * float64(size) / 1e6
 	var notes []string
 	if n := waits.Load(); n > 0 {
 		notes = append(notes, fmt.Sprintf("publishers waited %d times", n))
@@ -227,17 +348,19 @@ func throughput(s *natsd.Server, sh shape, size int) (result, error) {
 	return r, nil
 }
 
-func latency(s *natsd.Server, callers, size int) error {
+// latency has callers send one request after the other. It gives the requests per second and all the
+// delays, sorted.
+func latency(s *natsd.Server, callers, size int) (float64, []time.Duration, error) {
 	svc, err := nats.Connect(s.URL(), client...)
 	if err != nil {
-		return err
+		return 0, nil, err
 	}
 	defer svc.Close()
 	if _, err := svc.Subscribe("svc", func(m *nats.Msg) { m.Respond(m.Data) }); err != nil {
-		return err
+		return 0, nil, err
 	}
 	if err := svc.Flush(); err != nil {
-		return err
+		return 0, nil, err
 	}
 	all := make([][]time.Duration, callers)
 	errs := make([]error, callers)
@@ -247,7 +370,7 @@ func latency(s *natsd.Server, callers, size int) error {
 	for i := range callers {
 		nc, err := nats.Connect(s.URL(), client...)
 		if err != nil {
-			return err
+			return 0, nil, err
 		}
 		defer nc.Close()
 		wg.Go(func() {
@@ -266,25 +389,13 @@ func latency(s *natsd.Server, callers, size int) error {
 	elapsed := time.Since(begin)
 	for _, err := range errs {
 		if err != nil {
-			return err
+			return 0, nil, err
 		}
 	}
 	times := slices.Concat(all...)
 	slices.Sort(times)
-	at := func(q float64) time.Duration {
-		return times[int(q*float64(len(times)-1))].Round(time.Microsecond)
+	if len(times) == 0 {
+		return 0, nil, errors.New("no request was answered")
 	}
-	fmt.Printf("%-18s %6d B %14s %10v %10v %10v\n", fmt.Sprintf("%d callers", callers), size, group(float64(len(times))/elapsed.Seconds()), at(0.5), at(0.99), at(1))
-	return nil
-}
-
-func group(f float64) string {
-	if f == 0 {
-		return "-"
-	}
-	s := fmt.Sprintf("%.0f", f)
-	for i := len(s) - 3; i > 0; i -= 3 {
-		s = s[:i] + " " + s[i:]
-	}
-	return s
+	return float64(len(times)) / elapsed.Seconds(), times, nil
 }

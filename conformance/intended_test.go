@@ -76,6 +76,19 @@ var intendedConfig = map[string]string{
 	`lame_duck_duration: "10s"`: "This server has no lame duck mode. It ignores the field with a warning, whatever the value.",
 	"http_base_path: 1":         "This server ignores the field with a warning, whatever the value.",
 
+	"tls { PAIR, timeout: -1 }":              whyNegative,
+	"tls { PAIR, handshake_first: \"-1s\" }": whyNegative,
+	"tls {}":                                 whyNoCertificate,
+	"tls {  }":                               whyNoCertificate,
+	"tls { PAIR }\ntls { }":                  whyNoCertificate,
+	"tls { cert_file: '', key_file: '' }":    whyNoCertificate,
+	"tls { certs: [] }":                      whyNoCertificate,
+	"tls { PAIR, cipher_suites: [\"TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256\"] }": whyOnly13,
+	"tls { PAIR, curve_preferences: [CurveP384] }":                               whyGroups,
+	"tls { PAIR, curve_preferences: [X25519MLKEM768] }":                          whyGroups,
+	"tls { PAIR, ca_file: 'DIR/none.pem' }":                                      whyCA,
+	"tls { PAIR, ca_file: 'DIR/text.pem' }":                                      whyCA,
+
 	"authorization { user: a, password: b, timeout: -1 }":            "The Go server sends 'Authentication Timeout' before a client can log in.",
 	"authorization { user: a, password: p, timeout: -1 }":            "The Go server sends 'Authentication Timeout' before a client can log in.",
 	"authorization { password: a, users: [{user: c, password: d}] }": "The Go server ignores the password without a word, and nobody can log in with it.",
@@ -89,7 +102,7 @@ type absence struct {
 }
 
 var absent = []absence{
-	{page: varz, field: regexp.MustCompile(`^(cluster|gateway|leaf|mqtt|websocket|jetstream|feature_flags|key_algorithms|system_account|tls_timeout)\b`), reason: "It describes a feature that this server does not have."},
+	{page: varz, field: regexp.MustCompile(`^(cluster|gateway|leaf|mqtt|websocket|jetstream|feature_flags|key_algorithms|system_account)\b`), reason: "It describes a feature that this server does not have."},
 	{page: varz, field: regexp.MustCompile(`^(gomaxprocs|git_commit|config_digest|disk_io_wait_stats|cpu)\b`), reason: "It describes the Go build or process, or is not measured."},
 	{page: varz, field: regexp.MustCompile(`^(stale_connections|stale_connection_stats|stalled_clients)\b`), reason: "This server does not count them."},
 	{page: varz, field: regexp.MustCompile(`^http_req_stats\./(accstatz|raftz)$`), reason: "It counts the requests to a page that this server does not have."},
@@ -133,21 +146,31 @@ var otherFields = map[string]map[string]string{
 }
 
 const (
-	whyOnly13 = "This server only speaks TLS 1.3."
-	whyGroups = "The TLS library has the groups X25519 and P-256."
-	whyShort  = "The Go server waits for six bytes, up to the TLS timeout, to look at the first. This server looks at once."
+	whyClientKeys    = "This server does not check client certificates, so it does not start when asked to."
+	whyNegative      = "A negative time is a mistake. The Go server closes every connection at once, or takes it as no delay."
+	whyNoCertificate = "The Go server starts, and then every handshake fails."
+	whyCA            = "The file only serves to check clients, which this server does not do. It says so and goes on."
+	whyLoose         = "The Go library is more tolerant than RFC 8446."
+	whyLeave         = "The Go server answers with close_notify, this one just closes."
+	whyOnly13        = "This server only speaks TLS 1.3."
+	whyGroups        = "The TLS library has the groups X25519 and P-256."
+	whyShort         = "The Go server waits for six bytes, up to the TLS timeout, to look at the first. This server looks at once."
 )
 
 // intendedLevel holds what the Blood server answers instead in TestTLSLevel.
-var intendedLevel = map[string]struct {
-	reason string
-	want   []string
-}{
-	"crypto/tls, 1.2 only":          {whyOnly13, []string{"handshake: alert: protocol version not supported"}},
-	"crypto/tls, hybrid group only": {whyGroups, []string{"handshake: alert: handshake failure"}},
-	"group P-384":                   {whyGroups, []string{"handshake: alert 40"}},
-	"group P-521":                   {whyGroups, []string{"handshake: alert 40"}},
-	"share P-384, P-256 possible":   {whyGroups, []string{`TLS_AES_128_GCM_SHA256, group 23, retried true, protocol ""`, "got PONG"}},
+var intendedLevel = map[string]intendedAnswer{
+	"crypto/tls, 1.2 only":                   {whyOnly13, []string{"handshake: alert: protocol version not supported"}},
+	"crypto/tls, hybrid group only":          {whyGroups, []string{"handshake: alert: handshake failure"}},
+	"change cipher spec after the handshake": {whyLoose, []string{"got PONG", "then", "alert 10, encrypted"}},
+	"share of a group not listed":            {whyLoose, []string{"handshake: alert 47"}},
+	"20 KeyUpdates, request":                 {"Both servers limit them. The Go server stops at 16.", []string{"got PONG", "then", "got PONG"}},
+	"the end without notice":                 {whyLeave, []string{"got PONG", "then", "end"}},
+	"the end inside a record":                {whyLeave, []string{"got PONG", "then", "end"}},
+	"fatal alert":                            {whyLeave, []string{"got PONG", "then", "end"}},
+	"name is an address":                     {limit + "The TLS library refuses such a name, which RFC 6066 forbids.", []string{"handshake: alert 47"}},
+	"group P-384":                            {whyGroups, []string{"handshake: alert 40"}},
+	"group P-521":                            {whyGroups, []string{"handshake: alert 40"}},
+	"share P-384, P-256 possible":            {whyGroups, []string{`TLS_AES_128_GCM_SHA256, group 23, retried true, protocol ""`, "got PONG"}},
 }
 
 // intendedEarly lists the cases of TestTLSOrder where the answer comes sooner.
@@ -165,7 +188,32 @@ var intendedEarly = map[string]string{
 }
 
 // intendedFlags are the command lines of TestTLSFlags that the Blood server treats otherwise.
-var intendedFlags = map[string]struct{ reason, answer string }{}
+var intendedFlags = map[string]struct{ reason, answer string }{
+	"--tls --tlscert DIR/p256.pem --tlskey DIR/p256.key --tlsverify":                        {whyClientKeys, "no file, start: refused"},
+	"--tls --tlscert DIR/p256.pem --tlskey DIR/p256.key --tlsverify --tlscacert DIR/ca.pem": {whyClientKeys, "no file, start: refused"},
+	"--tls --tlscert DIR/p256.pem --tlskey DIR/p256.key --tlscacert DIR/none.pem":           {whyCA, "no file, INFO tls_required, conformance p256"},
+	"-c FILE --tls": {"The file has the certificate and its key. The Go server wants them on the command line too.", "-t: accepted, INFO tls_required, conformance p256"},
+}
 
 // twice is the error that the Go server repeats when a PUB comes in pieces, see whyTwice.
 const twice = `"-ERR 'Invalid Publish Subject'"`
+
+func init() {
+	for _, name := range []string{"sub \"a\\rb\" plain", "sub \"a\\rb\" pedantic"} {
+		intendedCut["subject/"+name] = "The Go server drops the \\r of a subject when the PUB comes in pieces."
+	}
+	for _, conf := range []string{"usual", "auto", "300ms", "allow", "allow, auto", "allow, 300ms", "usual, users", "allow, users"} {
+		intendedLevel["client 1.2 only, "+conf] = intendedAnswer{whyOnly13, []string{"refused: nats: tls error: alert: protocol version not supported"}}
+	}
+}
+
+// intendedCut names scenarios where the Go server answers otherwise over TLS, because of the cuts.
+var intendedCut = map[string]string{}
+
+// limit starts the reason of a difference that nobody chose.
+const limit = "known limit: "
+
+type intendedAnswer struct {
+	reason string
+	want   []string
+}

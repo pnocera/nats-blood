@@ -115,7 +115,8 @@ priv fn Pair.try_connect(mut p: Pair, after: str, piece: u64) -> str fails { tls
 }
 
 priv fn Pair.connect(mut p: Pair, after: str, piece: u64) -> str {
-    p.try_connect(after, piece) catch { _ => "failed" }
+    let cipher: Option<str> = try p.try_connect(after, piece)
+    cipher ?? "failed"
 }
 
 priv fn Pair.send(mut p: Pair, text: str) {
@@ -318,18 +319,62 @@ test "an identity is refused with what to change, and never with the key" {
     assert try_identity(leaf.view_of(), key.view_of(), TLS_AT, mut none) == "" && none.len() == 0
     assert try_identity(leaf.view_of(), other.view_of(), TLS_AT, mut none) == "TLS private key file k.pem: the key does not belong to the certificate in c.pem"
     assert try_identity(ca.view_of(), other.view_of(), TLS_AT, mut none).contains("an authority's certificate")
-    assert try_identity(key.view_of(), key.view_of(), TLS_AT, mut none).contains("c.pem: not PEM")
+    assert try_identity(key.view_of(), key.view_of(), TLS_AT, mut none).contains("c.pem: no certificate")
     assert try_identity("", key.view_of(), TLS_AT, mut none).contains("no certificate")
     let twice = std.bytes.Bytes.new()
     for _ in 0..2 { twice.push_bytes(leaf.view_of()) }
     assert try_identity(twice.view_of(), key.view_of(), TLS_AT, mut none).contains("put the server's own first")
-    assert try_identity(leaf.view_of(), leaf.view_of(), TLS_AT, mut none).contains("k.pem: not one PEM private key")
-    // Built from parts, so that no scanner takes this file for one with a key.
-    for (kind, want) in [("ENCRYPTED PRIVATE", "without a passphrase"), ("EC PARAMETERS", "EC PARAMETERS")] {
-        let name = if kind.contains("PRIVATE") { "$kind KEY" } else { kind.clone() }
-        let pem = "-----BEGIN $name-----\nBggqhkjOPQMBBw==\n-----END $name-----\n"
-        assert try_identity(leaf.view_of(), pem[..], TLS_AT, mut none).contains(want)
+    assert try_identity(leaf.view_of(), leaf.view_of(), TLS_AT, mut none).contains("k.pem: no private key")
+    assert try_identity(leaf.view_of(), test_block("ENCRYPTED PRIVATE", "Bggq").view_of(), TLS_AT, mut none).contains("without a passphrase")
+    assert try_identity(leaf.view_of(), test_block("PRIVATE", "Bggq").view_of(), TLS_AT, mut none).contains("damaged")
+}
+
+/// Built from parts, so that no scanner takes this file for one with a key.
+priv fn test_block(kind: str, body: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("-----BEGIN $kind KEY-----\n$body\n-----END $kind KEY-----\n")
+    out
+}
+
+test "PEM files may hold other blocks, text, any line ends and the certificate with its key" {
+    let certs = test_certs()?
+    let leaf = tls.cert_pem(certs.leaf.view_of())
+    let key = tls.p256_pkcs8_pem(TLS_LEAF_KEY)?
+    let other = tls.p256_pkcs8_pem(TLS_CA_KEY)?
+    let none: Vec<str> = []
+    let texts: Vec<str> = [
+        "Bag Attributes\n  friendlyName: x\n"
+        "-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n"
+        // Never ends.
+        "-----BEGIN CERTIFICATE-----\nAAAA\n"
+        ""
+    ]
+    for text in texts {
+        for key_first in [false, true] {
+            let all = std.bytes.Bytes.new()
+            all.push_str(text)
+            all.push_bytes(if key_first { key.view_of() } else { leaf.view_of() })
+            all.push_str(text)
+            all.push_bytes(if key_first { leaf.view_of() } else { key.view_of() })
+            all.push_str(text)
+            // Only the first key counts.
+            all.push_bytes(other.view_of())
+            assert try_identity(all.view_of(), all.view_of(), TLS_AT, mut none) == ""
+            all.truncate(all.len() - 1)
+            assert try_identity(all.view_of(), all.view_of(), TLS_AT, mut none) == ""
+            let crlf = std.bytes.Bytes.new()
+            for b in all.view_of() {
+                if b == '\n' { crlf.push_byte('\r') }
+                crlf.push_byte(b)
+            }
+            assert try_identity(crlf.view_of(), crlf.view_of(), TLS_AT, mut none) == ""
+        }
     }
+    // The first key wins, even if only the second fits.
+    let keys = std.bytes.Bytes.new()
+    keys.push_bytes(other.view_of())
+    keys.push_bytes(key.view_of())
+    assert try_identity(leaf.view_of(), keys.view_of(), TLS_AT, mut none).contains("does not belong")
 }
 
 test "dates outside the certificate's validity give a warning" {

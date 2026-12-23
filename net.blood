@@ -275,14 +275,16 @@ pub fn Server.run(mut s: Server, mut b: Broker, log: Log)
                 if b.queued >= FLUSH_AT { s.flush_dirty(mut b, now) }
             }
         }
+        // Whatever may queue output is followed by a flush: nothing else would wake the loop for it.
         s.resume_paused(mut b, now)
+        s.flush_dirty(mut b, now)
+        s.run_steps(mut b, now)
+        s.expire_shaking(mut b, now)
         s.flush_dirty(mut b, now)
         if accept {
             s.accept_waiting(mut b, now)
             s.flush_dirty(mut b, now)
         }
-        s.run_steps(mut b, now)
-        s.expire_shaking(mut b, now)
         if http_accept { s.accept_http(now) }
         s.answer_one(mut b, now)
         if now >= next_tick {
@@ -511,10 +513,7 @@ priv fn Server.expire_shaking(mut s: Server, mut b: Broker, now: u64) needs { st
 priv fn Server.expire_one(mut s: Server, mut b: Broker, slot: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
     match s.links[slot].stage {
         .Offered => {
-            s.links[slot].first = false
-            s.links[slot].stage = greeted_stage(b)
-            s.links[slot].due = now + timeout_of(b)
-            b.greet_late(slot)
+            s.greet(mut b, slot, now)
             s.flush(mut b, slot, now)
         }
         .Undecided => {
@@ -527,6 +526,14 @@ priv fn Server.expire_one(mut s: Server, mut b: Broker, slot: u64, now: u64) nee
             s.drop_client(mut b, slot)
         }
     }
+}
+
+/// Gives up waiting for an early handshake: `INFO` goes first after all.
+priv fn Server.greet(mut s: Server, mut b: Broker, slot: u64, now: u64) {
+    s.links[slot].first = false
+    s.links[slot].stage = greeted_stage(b)
+    s.links[slot].due = now + timeout_of(b)
+    b.greet_late(slot)
 }
 
 /// `read` for a connection that is, or may become, encrypted.
@@ -552,6 +559,11 @@ priv fn Server.read_secure(mut s: Server, mut b: Broker, slot: u64, failed: bool
     // What a session leaves is at most a part of one record, so it moves to a buffer of its size
     // and the large one serves the next connection.
     let keep = if !alive {
+        if stage == .Offered {
+            // As in Go, who leaves before the delay is over still gets `INFO`.
+            s.greet(mut b, slot, now)
+            let _ = s.write(mut b, slot, now)
+        }
         if stage == .Shaking { s.note_refused(b, slot, "the client closed the connection", false) }
         false
     } else if !(got is .Ok(_)) {

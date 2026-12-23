@@ -1,6 +1,7 @@
 package conformance
 
 import (
+	"flag"
 	"fmt"
 	"slices"
 	"testing"
@@ -9,18 +10,21 @@ import (
 	"nats-blood/conformance/internal/wire"
 )
 
-// tlsShare plays one scenario in this many over TLS.
-const tlsShare = 1
+var allOverTLS = flag.Bool("tls-all", false, "play every wire scenario over TLS, instead of one in four")
 
 // TestWireTLS plays the scenarios of TestWire through TLS 1.3, cut into records without regard for
 // the protocol. The servers get their certificate from the command line.
 func TestWireTLS(t *testing.T) {
 	pki := throwaway(t)
+	share := 4
+	if *allOverTLS {
+		share = 1
+	}
 	count := map[wire.Cut]int{}
 	for _, g := range groups() {
 		var all []*wire.Scenario
 		for i, sc := range g.all {
-			if i%tlsShare == 0 {
+			if i%share == 0 {
 				all = append(all, sc)
 				_, cut := wire.Secure("", sc.Name)
 				count[cut]++

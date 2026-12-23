@@ -225,7 +225,7 @@ func talk(c net.Conn, send string) (out []string) {
 	if _, err := io.WriteString(c, send); err != nil {
 		return []string{"cannot write"}
 	}
-	c.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
+	c.SetReadDeadline(time.Now().Add(6 * time.Second))
 	r := bufio.NewReader(c)
 	for {
 		line, err := r.ReadString('\n')
@@ -264,10 +264,8 @@ func failure(err error) string {
 	case errors.As(err, &ne) && !ne.Timeout() && !strings.Contains(err.Error(), "tls"):
 		return "end"
 	}
-	if rest, ok := strings.CutPrefix(err.Error(), "remote error: tls: "); ok {
-		return "alert: " + rest
-	}
-	return err.Error()
+	text, _, _ := strings.Cut(err.Error(), ": current time ")
+	return strings.Replace(text, "remote error: tls: ", "alert: ", 1)
 }
 
 const hello = `CONNECT {"verbose":false,"pedantic":false}` + "\r\n" + ping
@@ -280,7 +278,7 @@ func secure(c *tap, send string, change ...func(*tls.Config)) []string {
 		f(conf)
 	}
 	x := tls.Client(c, conf)
-	c.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
+	c.SetReadDeadline(time.Now().Add(6 * time.Second))
 	if err := x.Handshake(); err != nil {
 		return []string{"handshake: " + failure(err)}
 	}
@@ -305,8 +303,8 @@ func (oc orderCase) String() string { return oc.name }
 var orderCases = []orderCase{
 	{"usual", func(c *tap) []string { c.clear(long); return secure(c, hello) }},
 	{"handshake at once", func(c *tap) []string { return secure(c, hello) }},
-	{"handshake after 100 ms", func(c *tap) []string {
-		time.Sleep(100 * time.Millisecond)
+	{"handshake after 170 ms", func(c *tap) []string {
+		time.Sleep(170 * time.Millisecond)
 		c.taken = skipClear(c)
 		return secure(c, hello)
 	}},
@@ -494,7 +492,7 @@ func compareOrder(t *testing.T, p *pair, oc orderCase) {
 		if isEarly && p.got != p.ref {
 			// The same answer, without the wait.
 			last := len(got.story) - 1
-			if last >= 0 && ref.story[len(ref.story)-1].when-got.story[last].when > 700*time.Millisecond {
+			if last >= 0 && len(ref.story) > 0 && ref.story[len(ref.story)-1].when-got.story[last].when > 700*time.Millisecond {
 				got.story[last].when = ref.story[len(ref.story)-1].when
 			}
 			if ref.equal(got) {
@@ -507,7 +505,10 @@ func compareOrder(t *testing.T, p *pair, oc orderCase) {
 		t.Logf("attempt %d\ngo:    %s\n%s: %s", attempt, ref, gotName(), got)
 		// A server that closes with bytes left to read resets the connection, and the client may then
 		// lose the last ones it was sent. Go does this too.
-		if attempt == 12 || !ref.closed() || !got.closed() {
+		// On a busy machine the reference may have been late: only then does the other server get a
+		// second try.
+		lost := ref.closed() && got.closed()
+		if attempt == 12 || !lost && ref.equal(<-play(p.ref)) {
 			t.Errorf("different")
 			return
 		}

@@ -47,6 +47,9 @@ func TestMain(m *testing.M) {
 // pair is a reference server and the server compared with it, the same one with -go alone.
 type pair struct{ ref, got *natsd.Server }
 
+// clear starts a reference without TLS.
+func (p *pair) clear(t *testing.T) *natsd.Server { return start(t, *goPath) }
+
 // servers lists each process once: with -go alone the reference plays both parts.
 func (p *pair) servers() []*natsd.Server {
 	if p.got == p.ref {
@@ -204,6 +207,8 @@ func compareOver(t *testing.T, p *pair, sc *wire.Scenario, secure bool, dial fun
 		want := diff.transcript()
 		got := play(p.got, quiet, want)
 		switch {
+		case secure && got.Equal(ref):
+			t.Logf("the reference answers like this too when the bytes come in pieces")
 		case !got.Equal(want):
 			t.Errorf("the answer is not the one recorded in intended_test.go\n%s", wire.SideBySide(sc, "recorded", gotName(), want, got))
 		case got.Equal(ref):
@@ -218,6 +223,14 @@ func compareOver(t *testing.T, p *pair, sc *wire.Scenario, secure bool, dial fun
 		t.Logf("the last words of a server got lost:\n%s", wire.SideBySide(sc, "go", gotName(), ref, got))
 		ref = play(p.ref, quiet, nil)
 		got = play(p.got, quiet, ref)
+	}
+	if why := intendedCut[sc.Name]; secure && why != "" && !got.Equal(ref) {
+		clear, err := wire.Run(wire.Clear(p.clear(t).Addr()), sc, quiet, nil)
+		must(t, err)
+		if got.Equal(clear) {
+			t.Logf("intended difference: %s\n%s", why, wire.SideBySide(sc, "go", gotName(), ref, got))
+			return
+		}
 	}
 	if secure && !got.Equal(ref) && got.Equal(ref.Once(twice)) {
 		t.Logf("intended difference: %s\n%s", whyTwice, wire.SideBySide(sc, "go", gotName(), ref, got))
