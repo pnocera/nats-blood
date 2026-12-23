@@ -1,0 +1,8 @@
+nats-blood
+Copyright 2026 The nats-blood authors
+
+This project follows the behaviour of nats-server (https://github.com/nats-io/nats-server) and was
+written after reading its source code. Some messages, option names and test cases come from it.
+nats-server is Copyright 2012-2026 The NATS Authors, licensed under the Apache License, Version 2.0.
+
+This project is not affiliated with or endorsed by the NATS project.

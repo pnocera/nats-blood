@@ -91,8 +91,18 @@ replies, then runs both through `nats.go`.
   server starts and lets everybody in.
 - An nkey signature must be exact base64. The Go server ignores line breaks and stray bits in it.
 - Settings that make no sense, such as a negative `max_payload` or a port above 65535, are refused.
+- TLS is version 1.3 only, with X25519 or P-256. Clients built with Go 1.27 offer other key exchanges
+  first and need one more round trip to connect.
+- A TLS client that sends an IP address as server name is refused, as RFC 6066 forbids it. From its
+  source, `nats.c` does so when the URL holds an address: give it a host name.
 - Monitoring holds 128 connections at once, keeps no closed clients (`/connz?state=closed` is refused) and
   leaves out the fields of missing features. `/connz` lacks the client's port on Windows.
 - `0.0.0.0` listens on IPv4 only.
 - On Windows each wait costs time for every open connection (`WSAPoll`). Prefer Linux for thousands
   of clients.
+
+## License
+
+Apache 2.0, see [LICENSE](LICENSE). The behaviour follows
+[nats-server](https://github.com/nats-io/nats-server), by the NATS Authors, under the same license: see
+[NOTICE](NOTICE). This project is not affiliated with or endorsed by the NATS project.
