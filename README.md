@@ -59,7 +59,7 @@ The monitoring pages have no authentication, so keep `http` on a private address
     go test ./... -go /path/to/nats-server -blood /path/to/nats-blood
     go run ./cmd/bench -server /path/to/nats-blood
 
-Measured figures are in [PERFORMANCES.md](PERFORMANCES.md).
+Measured figures are in [PERFORMANCE.md](PERFORMANCE.md).
 
 Give absolute paths. The conformance suite sends the same bytes to both servers and compares the
 replies, then runs both through `nats.go`.
