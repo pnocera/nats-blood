@@ -84,6 +84,8 @@ jobs:
         id: blood
       - run: |
           mkdir -p out/licenses/blood
+          # An argument for lld-link: without it the exe needs VCRUNTIME140.dll, which Windows does not have.
+          if [ "$RUNNER_OS" = Windows ]; then export LINK=libvcruntime.lib; fi
           blood --no-color build nats.main --release -o "out/$EXE"
       - name: Start it once
         run: |
@@ -96,6 +98,12 @@ jobs:
           newest=$(objdump -p "out/$EXE" | grep -o 'GLIBC_[0-9A-Z_.]*' | sort -Vu | tail -1)
           echo "$newest"
           [ "$(printf '%s\n' GLIBC_2.34 "$newest" | sort -V | tail -1)" = GLIBC_2.34 ]
+      - name: Needs no DLL beyond those of Windows
+        if: runner.os == 'Windows'
+        run: |
+          dlls=$(grep -aoiE '[a-z0-9_-]+\.dll' "out/$EXE" | sort -fu)
+          echo "$dlls"
+          ! grep -viE '^(kernel32|ws2_32|bcrypt|dbghelp|api-ms-win-(core|crt)-[a-z0-9-]+)\.dll$' <<< "$dlls"
       # The binary contains parts of Blood's library, whose licences ask for these texts.
       - name: Add the licences of Blood
         env:

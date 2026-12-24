@@ -91,7 +91,7 @@ jobs:
 
           - Both files need a processor with AVX2 (Intel Haswell, AMD Zen, or newer).
           - Linux: glibc 2.34 or newer (Ubuntu 22.04, Debian 12, RHEL 9). Not for Alpine.
-          - Windows 10 or 11, with the Microsoft Visual C++ Redistributable (x64). The file is not signed.
+          - Windows 10 or 11. The file is not signed.
 
           Check your download with `sha256sum -c --ignore-missing SHA256SUMS`.
           NOTES
