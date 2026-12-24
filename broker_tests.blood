@@ -262,6 +262,31 @@ test "a client that never answers PING is stale" {
     assert b.clients[c].phase == .Closing
 }
 
+test "a client that is held gets no PING until a while after" {
+    let b = broker(Config { ping_interval_ns: 10 * SECOND })
+    let c = enter(mut b, PLAIN)
+    for at in 1..6 {
+        b.hold(c, at * SECOND, at * SECOND + 1)
+        b.tick(at * SECOND)
+        assert take(mut b, c) == ""
+    }
+    assert b.clients[c].paused_until == 5 * SECOND + 1
+    b.tick(6 * SECOND)
+    assert take(mut b, c) == ""
+    b.tick(7 * SECOND)
+    assert take(mut b, c) == "PING\r\n"
+    b.hold(c, 16 * SECOND, 16 * SECOND + 1)
+    b.tick(25 * SECOND)
+    assert take(mut b, c) == ""
+    // The one before the hold does not count.
+    b.tick(26 * SECOND)
+    assert take(mut b, c) == "PING\r\n"
+    b.tick(36 * SECOND)
+    assert take(mut b, c) == "PING\r\n"
+    b.tick(46 * SECOND)
+    assert take(mut b, c) == "-ERR 'Stale Connection'\r\n"
+}
+
 test "connections past the limit are told so" {
     let b = broker(Config { max_connections: 1 })
     let first = b.open("", 0)
@@ -415,4 +440,56 @@ test "no timer runs before the handshake, and then each starts afresh" {
     assert take(mut b, c) == ""
     b.tick(502 * SECOND)
     assert take(mut b, c) == "-ERR 'Authentication Timeout'\r\n"
+}
+
+test "the server's own subscriptions fill the inbox and count as interest" {
+    let b = broker(Config {})
+    let c = enter(mut b, FULL)
+    let id = b.listen("orders.*", 7) ?? 0
+    assert b.listen("a..b", 1) is .None
+    send(mut b, c, "SUB r 1\r\nPUB orders.x r 2\r\nhi\r\nHPUB orders.y 12 13\r\nNATS/1.0\r\n\r\n!\r\n")
+    assert take(mut b, c) == ""
+    assert b.inbox.len() == 2 && b.inbox_bytes > 0
+    assert b.inbox[0].tag == 7 && b.inbox[0].cid == 1
+    assert b.inbox[0].reply.view_of().eq("r") && b.inbox[0].payload.view_of().eq("hi") && b.inbox[0].header.len() == 0
+    assert b.inbox[1].header.view_of().eq("NATS/1.0\r\n\r\n") && b.inbox[1].payload.view_of().eq("!")
+    b.unlisten(id)
+    b.unlisten(id)
+    assert ask(mut b, c, "PUB orders.x r 2\r\nhi\r\n").contains("NATS/1.0 503")
+    assert b.inbox.len() == 2
+}
+
+test "the server sends to one subject what clients see on another" {
+    let b = broker(Config {})
+    let c = enter(mut b, FULL)
+    let _ = b.listen("kept.*", 1)
+    assert !b.has_interest("inbox.1") && b.has_interest("kept.1")
+    let before = b.interest_version
+    send(mut b, c, "SUB inbox.* 4\r\n")
+    assert b.interest_version > before && b.has_interest("inbox.1")
+    assert b.send("inbox.1", "orders.x", "ack.1", "", "hi", 0)
+    assert take(mut b, c) == "MSG orders.x 4 ack.1 2\r\nhi\r\n"
+    assert b.send("inbox.1", "orders.x", "", "NATS/1.0\r\n\r\n", "hi", 0)
+    assert take(mut b, c) == "HMSG orders.x 4 12 14\r\nNATS/1.0\r\n\r\nhi\r\n"
+    assert !b.send("nobody", "orders.x", "", "", "hi", 0)
+    assert b.inbox.len() == 0
+    assert b.send("kept.1", "orders.x", "", "", "hi", 0)
+    assert b.inbox.len() == 1 && b.inbox[0].cid == 0 && b.inbox[0].subject.view_of().eq("orders.x")
+}
+
+test "INFO tells about JetStream" {
+    let b = broker(Config { jetstream: .Some(JetStreamSettings { store_dir: "x" }) })
+    let info = take(mut b, b.open("", 0))
+    assert info.contains(",\"max_payload\":1048576,\"jetstream\":true,\"client_id\":1")
+}
+
+test "only a subscription to the subject itself, in the right queue, counts as subscribed" {
+    let b = broker(Config {})
+    let c = enter(mut b, FULL)
+    send(mut b, c, "SUB > 1\r\nSUB in.* q 2\r\n")
+    assert b.has_interest("in.box") && !b.is_subscribed("in.box", "") && !b.is_subscribed("in.box", "q")
+    send(mut b, c, "SUB in.box q 3\r\n")
+    assert b.is_subscribed("in.box", "q") && !b.is_subscribed("in.box", "") && !b.is_subscribed("in.box", "other")
+    send(mut b, c, "SUB in.box 4\r\nUNSUB 3\r\n")
+    assert b.is_subscribed("in.box", "") && !b.is_subscribed("in.box", "q")
 }

@@ -1,7 +1,7 @@
 // Command bench compares NATS servers through nats.go.
 //
 //	go run ./cmd/bench -server Go=PATH -server Blood=PATH [-rounds 5] [-markdown] [-tls]
-//	    [-config FILE [-user NAME:PASSWORD]] [-time 700ms] [-run "1:1 4 KiB"]
+//	    [-config FILE [-user NAME:PASSWORD]] [-js [-sync-always]] [-time 700ms] [-run "1:1 4 KiB"]
 //
 // The first server is the one the others are compared with. The clients run in this one process on the
 // same machine as the servers, and take most of the CPU. The figures compare servers under the same
@@ -38,6 +38,9 @@ var (
 	config   = flag.String("config", "", "configuration file for all servers, without a port or a tls block")
 	user     = flag.String("user", "", "NAME:PASSWORD of the clients, for a configuration that asks for one")
 	only     = flag.String("run", "", "regular expression on \"case payload\", such as \"1:1 4 KiB\"")
+
+	stored = flag.Bool("js", false, "measure JetStream instead, each server with a store in a temporary folder")
+	always = flag.Bool("sync-always", false, "with -js: bring every message to the disk before its acknowledgement")
 )
 
 // server is one column of the tables.
@@ -72,7 +75,7 @@ func main() {
 	var list servers
 	flag.Var(&list, "server", "`[NAME=]PATH` of a server to start, may be repeated")
 	flag.Parse()
-	if len(list) == 0 || *rounds < 1 || flag.NArg() > 0 {
+	if len(list) == 0 || *rounds < 1 || flag.NArg() > 0 || *always && !*stored || *stored && *config != "" {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -89,7 +92,11 @@ func run(list servers) error {
 		return err
 	}
 	var cases []*benchCase
-	for _, c := range allCases() {
+	all := allCases()
+	if *stored {
+		all = storedCases()
+	}
+	for _, c := range all {
 		if pattern.MatchString(c.name + " " + c.payload()) {
 			cases = append(cases, c)
 		}
@@ -121,7 +128,26 @@ func run(list servers) error {
 		client = append(client, nats.Secure(&tls.Config{RootCAs: keys.Pool, MinVersion: tls.VersionTLS13}))
 		mode = strings.Replace(mode, "clear text", "TLS 1.3", 1)
 	}
+	if *stored {
+		mode += ", JetStream"
+		if *always {
+			mode += " with sync_interval: always"
+		}
+	}
 	for _, s := range list {
+		args := args
+		if *stored {
+			dir, err := os.MkdirTemp("", "bench-store-")
+			if err != nil {
+				return err
+			}
+			defer os.RemoveAll(dir)
+			file, err := storeConfig(dir)
+			if err != nil {
+				return err
+			}
+			args = append(slices.Clone(args), "-c", file)
+		}
 		if s.Server, err = natsd.Start(s.path, args...); err != nil {
 			return err
 		}
@@ -158,6 +184,7 @@ type benchCase struct {
 	name string
 	shape
 	callers int // of requests, 0 for a throughput case
+	store   *storedCase
 	size    int
 	samples map[string]map[string][]float64 // metric, server name
 	notes   []string
@@ -208,8 +235,20 @@ func (c *benchCase) measure(s *server) error {
 		}
 		c.samples[metric][s.name] = append(c.samples[metric][s.name], v)
 	}
+	if c.store != nil && c.callers == 0 {
+		persec, err := c.store.stream(s.Server, c.size)
+		if err != nil {
+			return err
+		}
+		add(c.store.metric, persec/1000)
+		return nil
+	}
 	if c.callers > 0 {
-		persec, times, err := latency(s.Server, c.callers, c.size)
+		measure := latency
+		if c.store != nil {
+			measure = c.store.publish
+		}
+		persec, times, err := measure(s.Server, c.callers, c.size)
 		if err != nil {
 			return err
 		}
@@ -351,6 +390,7 @@ func throughput(s *natsd.Server, sh shape, size int) (result, error) {
 // latency has callers send one request after the other. It gives the requests per second and all the
 // delays, sorted.
 func latency(s *natsd.Server, callers, size int) (float64, []time.Duration, error) {
+	body := make([]byte, size)
 	svc, err := nats.Connect(s.URL(), client...)
 	if err != nil {
 		return 0, nil, err
@@ -362,6 +402,14 @@ func latency(s *natsd.Server, callers, size int) (float64, []time.Duration, erro
 	if err := svc.Flush(); err != nil {
 		return 0, nil, err
 	}
+	return repeat(s, callers, func(nc *nats.Conn) error {
+		_, err := nc.Request("svc", body, 5*time.Second)
+		return err
+	})
+}
+
+// repeat has callers, each on its connection, call one time after the other.
+func repeat(s *natsd.Server, callers int, call func(*nats.Conn) error) (float64, []time.Duration, error) {
 	all := make([][]time.Duration, callers)
 	errs := make([]error, callers)
 	begin := time.Now()
@@ -374,10 +422,9 @@ func latency(s *natsd.Server, callers, size int) (float64, []time.Duration, erro
 		}
 		defer nc.Close()
 		wg.Go(func() {
-			body := make([]byte, size)
 			for time.Now().Before(end) {
 				t := now()
-				if _, err := nc.Request("svc", body, 5*time.Second); err != nil {
+				if err := call(nc); err != nil {
 					errs[i] = err
 					return
 				}

@@ -23,7 +23,7 @@ priv fn refused_feature(key: str) -> Option<str> {
         "cluster" => .Some("clustering")
         "gateway" => .Some("gateways")
         "leaf" | "leafnodes" => .Some("leaf nodes")
-        "jetstream" | "default_js_domain" => .Some("JetStream")
+        "default_js_domain" => .Some("a JetStream domain")
         "websocket" | "ws" => .Some("WebSocket")
         "mqtt" => .Some("MQTT")
         "proxies" | "proxy_protocol" | "proxy_required" => .Some("the PROXY protocol")
@@ -35,7 +35,7 @@ priv fn refused_feature(key: str) -> Option<str> {
 priv fn is_ignored(key: str) -> bool {
     match key {
         "client_advertise" | "trace" | "trace_verbose" | "trace_headers" | "logtime_utc" | "max_traced_msg_len" => true
-        "disable_sublist_cache" | "no_sublist_cache" | "http_base_path" | "store_dir" | "storedir" => true
+        "disable_sublist_cache" | "no_sublist_cache" | "http_base_path" => true
         "logfile_size_limit" | "log_size_limit" | "logfile_max_num" | "log_max_num" | "syslog" | "remote_syslog" => true
         "ports_file_dir" | "prof_port" | "prof_block_rate" | "max_connect_line" | "max_closed_clients" => true
         "lame_duck_duration" | "lame_duck_grace_period" | "connect_error_reports" | "reconnect_error_reports" => true
@@ -43,6 +43,26 @@ priv fn is_ignored(key: str) -> bool {
         "server_tags" | "server_metadata" | "feature_flags" => true
         // Of use only next to `accounts`, which are refused.
         "system_account" | "system" => true
+        _ => false
+    }
+}
+
+/// The missing feature a setting of the `jetstream` block belongs to.
+priv fn refused_jetstream(key: str) -> Option<str> {
+    match key {
+        "domain" | "extension_hint" => .Some("a JetStream domain")
+        "key" | "ek" | "encryption_key" | "prev_key" | "prev_ek" | "prev_encryption_key" | "cipher" | "tpm" => .Some("encryption of the stored messages")
+        "limits" => .Some("limiting what clients ask of JetStream")
+        "unique_tag" => .Some("clustering")
+        _ => .None
+    }
+}
+
+/// Settings of the `jetstream` block for Go's own queues and for clusters.
+priv fn is_ignored_jetstream(key: str) -> bool {
+    match key {
+        "max_outstanding_catchup" | "max_buffered_size" | "max_buffered_msgs" | "request_queue_limit" | "info_queue_limit" => true
+        "meta_compact" | "meta_compact_size" | "meta_compact_sync" | "max_concurrent_io" => true
         _ => false
     }
 }
@@ -175,6 +195,8 @@ priv struct Loader {
     entries: u64 = 0
     /// Whether the file sets the time to log in, whose default depends on TLS.
     login_time: bool = false
+    /// Whether the folder of the streams is known: by the flag -sd, or by one of two places in the file.
+    has_store_dir: bool = false
     /// Whether what Go only doubts is a problem, as with its flag `-t`.
     strict: bool
 }
@@ -367,6 +389,8 @@ priv fn Loader.top(mut l: Loader, slot: ConfSlot, mut cfg: Config) {
         "pidfile" | "pid_file" => if l.text(slot) is .Some(s) { cfg.pid_file = s.clone() }
         "authorization" => l.authorization(slot, mut cfg)
         "tls" => { cfg.tls = l.tls(slot) }
+        "jetstream" => { cfg.jetstream = l.jetstream(slot, mut cfg) }
+        "store_dir" | "storedir" => l.store_dir(slot, mut cfg)
         "allow_non_tls" => if l.flag(slot) is .Some(b) { cfg.allow_non_tls = b }
         "no_auth_user" => if l.text(slot) is .Some(s) { cfg.no_auth_user = s.clone() }
         _ => {
@@ -377,6 +401,86 @@ priv fn Loader.top(mut l: Loader, slot: ConfSlot, mut cfg: Config) {
             }
         }
     }
+}
+
+/// Go refuses a second folder, at the top of the file or in the `jetstream` block.
+priv fn Loader.store_dir(mut l: Loader, slot: ConfSlot, mut cfg: Config) {
+    let .Some(dir) = l.text(slot) else { return }
+    if dir.len() == 0 { return }
+    if l.has_store_dir { return l.bad(slot, "\"store_dir\" is set twice, in the file or with the flag -sd") }
+    l.has_store_dir = true
+    cfg.store_dir = dir.clone()
+}
+
+/// Reads `jetstream`: a flag, a word or a block. None when it is off.
+priv fn Loader.jetstream(mut l: Loader, block: ConfSlot, mut cfg: Config) -> Option<JetStreamSettings> {
+    match l.tree.values[block.value.to_u64()] {
+        .Flag(on) => { return if on { .Some(JetStreamSettings {}) } else { .None } }
+        .Text(s) => match lower(s) {
+            "enabled" | "enable" => { return .Some(JetStreamSettings {}) }
+            "disabled" | "disable" => { return .None }
+            _ => {}
+        }
+        _ => {}
+    }
+    if !(l.tree.values[block.value.to_u64()] is .Table(_)) {
+        l.bad(block, "expected true, false, \"enabled\", \"disabled\" or a block between braces")
+        return .None
+    }
+    let .Some(slots) = l.table(block) else { return .None }
+    let set = JetStreamSettings {}
+    let enabled = true
+    for slot in slots {
+        let key = lower(slot.key)
+        match key {
+            "enabled" | "enable" => { enabled = l.flag(slot) ?? true }
+            "store" | "store_dir" | "storedir" => l.store_dir(slot, mut cfg)
+            "max_memory_store" | "max_mem_store" | "max_mem" => if l.size(slot) is .Some(n) { set.max_memory = no_less(n) }
+            "max_file_store" | "max_file" => if l.size(slot) is .Some(n) { set.max_file = no_less(n) }
+            "sync" | "sync_interval" => {
+                if l.tree.values[slot.value.to_u64()] is .Text(s) && lower(s) == "always" { set.sync_always = true }
+                else if l.interval(slot) is .Some(ns) { set.sync_interval_ns = ns }
+            }
+            "strict" => if l.flag(slot) is .Some(b) {
+                if !b { l.bad(slot, "\"strict\": taking requests with unknown fields is not supported by this server") }
+            }
+            _ => if refused_jetstream(key) is .Some(feature) {
+                if !(l.tree.values[slot.value.to_u64()] is .Text(s) && s.len() == 0) { l.bad(slot, "\"$key\": $feature is not supported by this server") }
+            } else if is_ignored_jetstream(key) {
+                l.warn(slot, "\"$key\" is not supported by this server and is ignored")
+            } else if !slot.used {
+                l.unknown(slot, key, true)
+            }
+        }
+    }
+    if enabled { .Some(set) } else { .None }
+}
+
+/// Go takes a negative size for "not set".
+priv fn no_less(n: i64) -> Option<u64> { if n < 0 { .None } else { .Some(n.to_u64()) } }
+
+/// A size of storage: a number, or in quotes a number that ends in K, M, G or T.
+priv fn Loader.size(mut l: Loader, slot: ConfSlot) -> Option<i64> {
+    let n: Option<i64> = match l.tree.values[slot.value.to_u64()] {
+        .Int(n) => .Some(n)
+        .Text(s) => storage_size(s)
+        _ => .None
+    }
+    if n is .None { l.bad(slot, "expected a size such as 1GB, or \"1G\" in quotes") }
+    n
+}
+
+priv fn storage_size(text: str) -> Option<i64> {
+    if text.len() == 0 { return .Some(0) }
+    let unit: i64 = match text.byte(text.len() - 1) {
+        'K' => 1 << 10
+        'M' => 1 << 20
+        'G' => 1 << 30
+        'T' => 1 << 40
+        _ => { return .None }
+    }
+    let n = std.num.parse_i64(text[..text.len() - 1]) catch { std.Malformed { .. } | std.Overflow { .. } => { return .None } }
+    (try n.checked_mul(unit)).ok()
 }
 
 /// Reads the `tls` block. One that cannot be served as written is refused, so that no file asking
@@ -732,10 +836,15 @@ priv fn Loader.mixed(mut l: Loader, slot: ConfSlot, cfg: Config) {
 
 /// The part of `load_config` that follows the reading.
 priv fn fill_config(move tree: ConfTree, mut cfg: Config, mut warnings: Vec<str>, strict: bool) -> Vec<str> {
-    let l = Loader { tree, strict }
+    let l = Loader { tree, strict, has_store_dir: cfg.store_dir.len() > 0 }
     let slots = l.tree.root.clone()
     for slot in slots { l.top(slot, mut cfg) }
     if l.problems.len() == 0 {
+        if cfg.jetstream is .Some(set) && l.has_store_dir {
+            let js = set.clone()
+            js.store_dir = cfg.store_dir.clone()
+            cfg.jetstream = .Some(js)
+        }
         if cfg.tls is .Some(tls) && !l.login_time { cfg.auth_timeout_ns = std.num.min(tls.timeout_ns + SECOND, I64_MAX) }
         if cfg.allow_non_tls {
             for slot in slots { if lower(slot.key) == "allow_non_tls" { l.mixed(slot, cfg) } }
@@ -747,6 +856,7 @@ priv fn fill_config(move tree: ConfTree, mut cfg: Config, mut warnings: Vec<str>
 
 /// Fills `cfg` from the file at `path`. Returns the problems found, one line each as
 /// "path:line:col: text"; none means success. Neither list ever holds a password, a token or a hash.
+/// `cfg.store_dir` holds the folder of the flag -sd, if any: as in Go, the file may not name one too.
 /// With `check_only`, for the flag `-t`, the warnings Go gives too count as problems.
 pub fn load_config(path: str, mut cfg: Config, mut warnings: Vec<str>, check_only: bool = false) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
     let first = match read_or_why(path) {
@@ -790,6 +900,10 @@ pub fn check_config(cfg: Config) -> Vec<str> {
         if tls.key_file.len() == 0 { bad.push("tls: the key file is missing (key_file or --tlskey)") }
         if tls.timeout_ns == 0 || tls.timeout_ns > I64_MAX { bad.push("tls: the timeout is out of range") }
         if (tls.handshake_first ?? 0) > I64_MAX { bad.push("tls: handshake_first is out of range") }
+    }
+    if cfg.jetstream is .Some(js) {
+        if js.sync_interval_ns == 0 || js.sync_interval_ns > I64_MAX { bad.push("jetstream: sync_interval is out of range") }
+        if (js.max_memory ?? 0) > I64_MAX || (js.max_file ?? 0) > I64_MAX { bad.push("jetstream: a limit is out of range") }
     }
 
     let single = cfg.user.len() > 0

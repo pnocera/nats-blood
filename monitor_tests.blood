@@ -2,6 +2,8 @@ namespace nats
 
 priv const MON_NOW: u64 = 10_000_000_000
 
+priv const MON_MACHINE: Machine = Machine { now: MON_NOW, wall: std.time.Timestamp { ns: 1_700_000_009_000_000_000 }, memory: 4_096, cores: 3 }
+
 priv struct MonServer {
     m: Monitor
     b: Broker
@@ -16,8 +18,13 @@ priv fn mon_server(move cfg: Config) -> MonServer {
 }
 
 priv fn mon_raw(mut s: MonServer, request: str) -> str {
-    let machine = Machine { now: MON_NOW, wall: std.time.Timestamp { ns: 1_700_000_009_000_000_000 }, memory: 4_096, cores: 3 }
-    std.bytes.Bytes.into_str_lossy(s.m.answer(mut s.b, request, machine))
+    let engine = Vec.new_linear<JetStream>()
+    let reply = std.bytes.Bytes.new()
+    provide { std.sys.MemFs } {
+        reply = s.m.answer(mut s.b, mut engine, request, MON_MACHINE)
+        Vec.drain_with<JetStream>(move engine) { move js => { let _ = js.close(mut s.b) } }
+    }
+    std.bytes.Bytes.into_str_lossy(move reply)
 }
 
 priv fn mon_get(mut s: MonServer, target: str) -> str { mon_raw(mut s, "GET $target HTTP/1.1\r\nHost: x\r\n\r\n") }
@@ -253,4 +260,18 @@ test "durations read as in Go" {
     assert round_trip(4_999_500) == "4.9995ms" && round_trip(2 * SECOND) == "2s" && round_trip(1_500_000_000) == "1.5s"
     assert round_trip(3_661 * SECOND) == "1h1m1s" && round_trip(90 * SECOND + 1) == "1m30.000000001s"
     assert seconds(2 * SECOND) == "2" && seconds(250_000_000) == "0.25"
+}
+
+test "without JetStream /jsz says disabled and /healthz has nothing to look at" {
+    let s = mon_server(Config {})
+    let v = mon_json(mut s, "/jsz?consumers=1&config=1")
+    assert mon_text(v, "server_id") == "NID" && mon_num(v, "total") == 0 && field_of(v, "account_details") is .None
+    assert field_of(v, "disabled") is .Some(_)
+    assert field_of(mon_json(mut s, "/varz"), "jetstream") is .None
+    assert mon_body(mon_get(mut s, "/healthz?account=x&stream=y&consumer=z")) == "{\"status\":\"ok\"}"
+    let bad = mon_get(mut s, "/healthz?stream=y")
+    assert bad.starts_with("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n")
+    assert mon_body(bad) == "{\"status\":\"error\",\"error\":\"\\\"account\\\" must not be empty when checking stream health\"}"
+    assert mon_body(mon_get(mut s, "/healthz?consumer=y&details=1"))
+        == "{\"status\":\"error\",\"errors\":[{\"type\":\"BAD_REQUEST\",\"error\":\"\\\"stream\\\" must not be empty when checking consumer health\"}]}"
 }

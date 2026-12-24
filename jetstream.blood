@@ -1,0 +1,2908 @@
+/// JetStream on one server: streams, publishing into them, the `$JS.API`, and consumers put to work.
+/// The caller runs `turn` whenever the broker's inbox holds something or a timer is due. Nothing is
+/// confirmed to a client before the data behind it is written.
+namespace nats
+
+priv const API: str = "$$JS.API."
+priv const API_TYPE: str = "{\"type\":\"io.nats.jetstream.api.v1."
+priv const NAMES_LIMIT: u64 = 1024
+priv const LIST_LIMIT: u64 = 256
+priv const SUBJECTS_LIMIT: u64 = 100_000
+/// Consumers of a stream that sets no limit of its own, as in Go. One that is set counts as it is.
+pub const DEFAULT_MAX_CONSUMERS: u64 = 1000
+priv const NEVER: u64 = std.u64.MAX
+
+/// What a subscription of the server is for: the low byte of its tag. The rest names the stream or consumer.
+priv const FOR_API: u64 = 0
+priv const FOR_STREAM: u64 = 1
+priv const FOR_GET: u64 = 2
+priv const FOR_GET_LAST: u64 = 3
+/// For a consumer: pull requests, acks in both forms, and answers about flow control.
+priv const FOR_NEXT: u64 = 4
+priv const FOR_ACK: u64 = 5
+priv const FOR_ACK_NEW: u64 = 6
+priv const FOR_FLOW: u64 = 7
+/// Timers only: a consumer to look at, one to delete when unused, and data to bring to the disk.
+priv const FOR_DELIVER: u64 = 8
+priv const FOR_IDLE: u64 = 9
+priv const FOR_SYNC: u64 = 10
+
+pub struct JetStreamSummary {
+    pub memory: u64 = 0
+    pub storage: u64 = 0
+    pub reserved_memory: u64 = 0
+    pub reserved_storage: u64 = 0
+    pub api_total: u64 = 0
+    pub api_errors: u64 = 0
+    pub streams: u64 = 0
+    pub consumers: u64 = 0
+    pub messages: u64 = 0
+    pub bytes: u64 = 0
+}
+
+@derive(Copy)
+priv struct Slot {
+    /// Tells apart the owners a slot has had.
+    gen: u32
+    /// Index of the owner.
+    at: u32
+    live: bool
+}
+
+priv linear struct Stream {
+    cfg: StreamConfig
+    created: i64
+    /// Its folder, empty for a memory stream.
+    dir: str
+    slot: u32
+    store: Store
+    /// Broker subscriptions for its subjects, and for direct gets.
+    subs: Vec<u32>
+    direct: Vec<u32>
+    /// Slots of its consumers, and which of them wants what.
+    members: Vec<u32> = []
+    filters: Sublist
+    wants: Vec<Want> = []
+    free_wants: Vec<u32> = []
+    /// Subjects of the purges since the last commit.
+    purged: Vec<str> = []
+    /// A consumer could not be recovered, so retention keeps every message.
+    hold: bool = false
+    write_told: Told = Told {}
+    /// One of its consumers may be `behind`.
+    unready: bool = false
+    /// Sweep all messages again, for a commit failed.
+    recheck: bool = false
+    unsynced: bool = false
+    /// Its next timer.
+    armed: u64 = NEVER
+    ids: RecentIds
+    /// Last sequence that is written.
+    committed: u64
+    dirty: bool
+    /// The next write holds something a client is told of: with `sync_always` it goes to the disk
+    /// before the answer. What retention removes can wait, for it is removed again after a restart.
+    promised: bool = false
+    /// The last warning of its store, and when it was passed on.
+    told: str = ""
+    told_at: u64 = 0
+    /// Bytes counted in `JetStream.used`.
+    counted: u64
+    /// The last write error, empty once a write succeeds again.
+    failed: str
+}
+
+/// `Nats-Msg-Id` of the messages in the duplicate window.
+priv struct RecentIds {
+    seqs: std.SecureMap<Vec<u8>, u64>
+    /// Oldest first, from `head`.
+    order: Vec<RecentId>
+    head: u64
+    /// The id of the last message, empty if it had none.
+    last: Vec<u8>
+    /// False until the stream was read for them, which waits for the first message that needs it.
+    ready: bool
+}
+
+priv struct RecentId {
+    id: Vec<u8>
+    seq: u64
+    time: i64
+}
+
+/// A direct get of many messages, sent a part at a time.
+priv struct GetJob {
+    stream: u64
+    to: Vec<u8>
+    bare: bool
+    filters: Vec<str>
+    /// Next sequence to look at, or for `multi` the next index in `seqs`.
+    at: u64
+    left: u64
+    pending: u64
+    last: u64 = 0
+    sent: u64 = 0
+    most: u64
+    seqs: Vec<u64> = []
+    up_to: Option<u64> = .None
+}
+
+/// An answer that waits for its stream to be written.
+priv struct Answer {
+    /// Slot of the stream, or `NO_STREAM`.
+    stream: u32
+    to: Vec<u8>
+    header: Vec<u8>
+    body: Vec<u8>
+}
+
+priv const NO_STREAM: u32 = std.u32.MAX
+
+/// Something taken in, and when.
+priv struct Taken {
+    m: Inbound
+    at: u64
+}
+
+/// What a client sent from its first request on that may have to wait for the disk. Others are served
+/// in between; what the client itself sent stays in its order. It outlives the connection, as in Go.
+priv struct Lane {
+    /// The connection, not its slot: that may have another client by now.
+    cid: u64
+    items: std.VecDeque<Taken>
+    bytes: u64 = 0
+    /// The client was not read from, so it may have sent more than is here, and earlier than it seems.
+    paused: bool = false
+    /// When it was last too full to read from the client, and the turns since that is long enough ago.
+    full_at: u64 = 0
+    turns: u64 = 0
+    /// The last turn that brought something, and the arrival time for what a turn brings.
+    seen_at: u64
+    stamp: u64
+}
+
+/// Bytes in one lane that make the server stop reading from its client, and bytes in all lanes from
+/// which on nobody gets a new one.
+priv const LANE_MOST: u64 = 65_536
+priv const LANES_MOST: u64 = 67_108_864
+/// So long, at most, does what waits in lanes put off the end of an ack wait or of an idle consumer.
+priv const HOLD_MOST: u64 = 30 * SECOND
+/// How soon to look again at a consumer with something put off.
+priv const HOLD_LOOK: u64 = 50_000_000
+/// What a connection held back is here for sure so long after its lane was full and some turns of the
+/// main loop later, two at least: one resumes the client, the next one reads. A turn can take long on
+/// a slow disk. `LINGER_MOST` is enough without the turns.
+priv const LINGER: u64 = 100_000_000
+priv const LINGER_MOST: u64 = 10 * SECOND
+priv const LINGER_TURNS: u64 = 5
+/// Users of a consumer to look through for connections that are gone.
+priv const USERS_LOOK: u64 = 64
+
+pub linear struct JetStream {
+    settings: JetStreamSettings
+    /// `<store_dir>/nats-blood`
+    dir: str
+    lock: std.os.Fd
+    streams: Vec<Stream>
+    cons: Vec<Cons>
+    slots: Vec<Slot>
+    /// Subscriptions of the API.
+    calls: Vec<u32> = []
+    free_slots: Vec<u32>
+    /// Given back in this turn. They are used again from the next one on, when no list has them left.
+    freed: Vec<u32>
+    /// Slot by stream name.
+    names: std.SecureMap<Vec<u8>, u32>
+    /// Slot by `<stream>.<consumer>`.
+    consumer_names: std.SecureMap<Vec<u8>, u32>
+    key: std.crypto.SipKey
+    random: std.rand.Rng
+    answers: Vec<Answer>
+    /// Slots of the streams with writes to commit.
+    dirty: Vec<u32>
+    /// Direct gets, answered once the writes before them are committed.
+    gets: Vec<Inbound>
+    /// Bytes in memory streams and in file streams.
+    used_memory: u64
+    used_file: u64
+    api_total: u64
+    api_errors: u64
+    problems: Vec<(str, str)>
+    msg: StoredMsg
+    scratch: std.bytes.Bytes
+    /// What was taken in and not handled yet.
+    backlog: Vec<Taken> = []
+    answer_bytes: u64 = 0
+    /// Something in this turn waited for the disk: more of that kind is for the next turn, so that all
+    /// other clients are served in between.
+    waited: bool = false
+    lanes: Vec<Lane> = []
+    /// Index of the lane by connection.
+    lane_of: std.SecureMap<u64, u64>
+    lanes_bytes: u64 = 0
+    lane_next: u64 = 0
+    /// Lanes that are `paused`, and when to look at those again that are empty.
+    lanes_paused: u64 = 0
+    lanes_at: u64 = NEVER
+    jobs: Vec<GetJob> = []
+    /// `(time, tag)`; one that no longer counts is dropped when it comes up.
+    timers: std.BinaryHeap<std.Reverse<(u64, u64)>>
+    /// Consumers that may have something to deliver.
+    ready: Vec<u32> = []
+    again: Vec<u32> = []
+    /// Consumers that changed in this turn.
+    touched: Vec<u32> = []
+    confirms: Vec<Confirm> = []
+    done: Vec<(u64, u64)> = []
+    events: Vec<Vec<u8>> = []
+    sweeps: Vec<Sweep> = []
+    /// Push consumers, how many are still to be asked who listens, and the last one asked.
+    pushes: Vec<u32> = []
+    push_left: u64 = 0
+    push_at: u64 = 0
+    interest_seen: u64 = 0
+    /// Tags of what is written but maybe not on the disk yet, and of what is being brought there.
+    unsynced: Vec<u64> = []
+    syncing: Vec<u64> = []
+    sync_set: bool = false
+    warnings: Vec<str> = []
+    /// Time of the last turn.
+    turned_at: u64 = 0
+}
+
+// Clients and settings name any number, and the clock may stand before 1970: these stop at the end
+// of the range where the plain operation would stop the server.
+
+priv fn plus(a: u64, b: u64) -> u64 { if b > std.u64.MAX - a { std.u64.MAX } else { a + b } }
+
+/// `at - from` for times.
+priv fn span(at: i64, from: i64) -> i64 {
+    if from < 0 && at > std.i64.MAX + from { return std.i64.MAX }
+    if from > 0 && at < std.i64.MIN + from { return std.i64.MIN }
+    at - from
+}
+
+// Folders
+
+/// A folder or file name for `name` that is safe on every system and tells letter case apart.
+priv fn safe_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("n-")
+    for c in std.bytes.of_str(name) {
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+            out.push_byte(c)
+        } else if c >= 'A' && c <= 'Z' {
+            out.push_byte('+')
+            out.push_byte(c + 32)
+        } else {
+            out.push_byte('%')
+            out.push_hex(c.to_u64(), 2, .Lower)
+        }
+    }
+    if out.len() <= 180 { return std.bytes.Bytes.into_str_lossy(move out) }
+    // The real name is in the settings file.
+    let digest = std.crypto.sha256(name)
+    let short = std.bytes.Bytes.new()
+    short.push_str("h-")
+    for c in digest { short.push_hex(c.to_u64(), 2, .Lower) }
+    std.bytes.Bytes.into_str_lossy(move short)
+}
+
+/// Opens the store below `settings.store_dir`, recovers every stream and subscribes. The error is
+/// a text for the log.
+pub fn JetStream.open(settings: JetStreamSettings, mut b: Broker, now: u64, wall: i64, mut warnings: Vec<str>) -> Result<JetStream, str>
+    needs { std.sys.Fs, std.sys.Random } {
+    let dir = std.path.join(settings.store_dir, "nats-blood")
+    let key = std.crypto.SipKey.random() catch { std.os.Errno { .. } => return .Err("cannot open JetStream: no random source") }
+    let seed: u64 = 1
+    let bytes = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => return .Err("cannot open JetStream: no random source") }
+    for x in bytes { seed = (seed << 8) | x.to_u64() }
+    let streams_dir = std.path.join(dir, "streams")
+    try { make_folders(streams_dir)? } catch {
+        std.sys.IoError { kind, path } => return .Err("cannot create the JetStream folder $dir: ${kind.message()}")
+    }
+    let lock = match move (try std.sys.Fs.open(std.path.join(dir, "lock"), .ReadWriteCreate)) {
+        .Ok(fd) => fd
+        .Err(e) => return .Err("cannot open ${std.path.join(dir, "lock")}: ${e.kind.message()}")
+    }
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Err(e) {
+        let _ = try std.sys.Fs.close(move lock)
+        return .Err(if e.kind is .WouldBlock {
+            "the JetStream folder $dir is in use by another server: give each server its own store_dir"
+        } else {
+            "cannot lock the JetStream folder $dir: ${e.kind.message()}"
+        })
+    }
+    if (try check_format(std.path.join(dir, "format"))) is .Err(e) {
+        let _ = try std.sys.Fs.close(move lock)
+        return .Err(e.why)
+    }
+    let js = JetStream {
+        settings: JetStreamSettings { store_dir: settings.store_dir.clone(), max_memory: settings.max_memory, max_file: settings.max_file, sync_always: settings.sync_always, sync_interval_ns: settings.sync_interval_ns }
+        dir
+        lock
+        streams: Vec.new_linear()
+        slots: []
+        free_slots: []
+        freed: []
+        names: std.SecureMap.with_key(key)
+        key
+        random: std.rand.seeded(seed)
+        answers: []
+        dirty: []
+        gets: []
+        used_memory: 0
+        used_file: 0
+        api_total: 0
+        api_errors: 0
+        problems: []
+        msg: StoredMsg.new()
+        cons: Vec.new_linear()
+        consumer_names: std.SecureMap.with_key(key)
+        lane_of: std.SecureMap.with_key(key)
+        scratch: std.bytes.Bytes.new()
+        timers: std.BinaryHeap.new()
+    }
+    // `CONSUMER.MSG.NEXT` and `DIRECT.GET` are left out: a request nobody can answer gets a 503.
+    for subject in [
+        "$$JS.API.*", "$$JS.API.STREAM.>", "$$JS.API.CONSUMER.*", "$$JS.API.CONSUMER.CREATE.>", "$$JS.API.CONSUMER.DURABLE.>"
+        "$$JS.API.CONSUMER.DELETE.>", "$$JS.API.CONSUMER.INFO.>", "$$JS.API.CONSUMER.NAMES.>", "$$JS.API.CONSUMER.LIST.>"
+        "$$JS.API.CONSUMER.PAUSE.>", "$$JS.API.CONSUMER.UNPIN.>", "$$JS.API.CONSUMER.RESET.>", "$$JS.API.CONSUMER.LEADER.>"
+        "$$JS.API.CONSUMER.PEER.>", "$$JS.API.META.>", "$$JS.API.SERVER.>", "$$JS.API.ACCOUNT.>"
+    ] { if b.listen(subject, FOR_API) is .Some(id) { js.calls.push(id) } }
+    js.recover(streams_dir, mut b, now, wall, mut warnings)
+    .Ok(js)
+}
+
+/// Makes a folder and those above it. Each new name is brought to the disk.
+priv fn make_folders(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { return }
+    let above = (try std.path.parent(path)).ok() ?? "."
+    if above.len() == 0 { above = "." }
+    if above != path { make_folders(above)? }
+    std.sys.Fs.make_dir_all(path)?
+    sync_dir(above)?
+}
+
+priv struct BadFormat { why: str }
+
+priv const FORMAT: str = "nats-blood jetstream 1\n"
+
+priv fn check_format(path: str) needs { std.sys.Fs } fails { BadFormat } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => {
+            std.sys.Fs.write_durable(path, FORMAT, .Stable) catch {
+                e => fail BadFormat { why: "cannot write $path: ${e.kind.message()}" }
+            }
+            FORMAT.clone()
+        }
+        std.sys.IoError { kind, .. } => fail BadFormat { why: "cannot read $path: ${kind.message()}" }
+        std.Malformed { .. } => ""
+    }
+    if text != FORMAT { fail BadFormat { why: "$path does not name a format this server knows: it was written by another version" } }
+}
+
+/// Opens every stream below `dir`. What is left of an unfinished creation or deletion has no
+/// settings file and goes away.
+priv fn JetStream.recover(mut js: JetStream, dir: str, mut b: Broker, now: u64, wall: i64, mut warnings: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind, .. } => {
+            js.problems.push(("*", "could not be recovered"))
+            warnings.push("cannot read the JetStream folder $dir: ${kind.message()}")
+            return
+        }
+    }
+    for entry in entries {
+        let path = std.path.join(dir, entry.name)
+        let file = std.path.join(path, "stream.json")
+        let present = std.sys.Fs.exists(file) ?? true
+        if !present {
+            if (try std.sys.Fs.remove_tree(path)) is .Err(e) { warnings.push("cannot remove the rest of a deleted stream, $path: ${e.kind.message()}") }
+            continue
+        }
+        js.recover_stream(path, file, mut b, now, wall, mut warnings) catch {
+            BadFormat { why } => {
+                warnings.push("the stream in $path could not be recovered: $why")
+                js.problems.push((entry.name.clone(), "could not be recovered"))
+            }
+        }
+    }
+}
+
+priv fn JetStream.recover_stream(mut js: JetStream, path: str, file: str, mut b: Broker, now: u64, wall: i64, mut warnings: Vec<str>) needs { std.sys.Fs } fails { BadFormat } {
+    let json = std.sys.Fs.read(file) catch { std.sys.IoError { kind, .. } => fail BadFormat { why: "cannot read $file: ${kind.message()}" } }
+    // The first line is the time of creation, the rest the settings.
+    let line = std.bytes.find_byte(json.view_of(), 0, json.len(), '\n')
+    let created = parse_time(json.view_of()[0..line])
+    let from = std.num.min(line + 1, json.len())
+    let cfg = match move parse_stream_config(json.view_of()[from..json.len()]) {
+        .Ok(request) => request.cfg
+        .Err(e) => fail BadFormat { why: "$file is damaged: ${e.description}" }
+    }
+    let .Some(since) = created else { fail BadFormat { why: "$file is damaged" } }
+    let store = match move (try Store.open(.Some(std.path.join(path, "msgs")), cfg, wall)) {
+        .Ok(s) => s
+        .Err(e) => fail BadFormat { why: "${e.path}: ${e.kind.message()}" }
+    }
+    for w in store.take_warnings() { warnings.push("stream ${cfg.name}: $w") }
+    js.adopt(move cfg, since, path, move store, mut b, now, wall)
+    js.recover_consumers(js.streams.len_linear() - 1, mut b, now, wall, mut warnings)
+}
+
+/// Adds an opened stream and subscribes to its subjects.
+priv fn JetStream.adopt(mut js: JetStream, move cfg: StreamConfig, created: i64, dir: str, move store: Store, mut b: Broker, now: u64, wall: i64) {
+    let at = js.streams.len()
+    let slot = js.new_slot(at)
+    js.names.insert(std.bytes.of_str(cfg.name), slot)
+    let state = store.state()
+    js.streams.push_linear(Stream {
+        cfg
+        created
+        dir: dir.clone()
+        slot
+        store
+        subs: []
+        direct: []
+        filters: Sublist.new(js.key)
+        ids: RecentIds { seqs: std.SecureMap.with_key(js.key), order: [], head: 0, last: [], ready: state.last_seq == 0 }
+        committed: state.last_seq
+        dirty: false
+        counted: 0
+        failed: ""
+    })
+    js.count_bytes(at)
+    js.subscribe(at, mut b)
+    js.watch_expiry(at, now, wall)
+}
+
+priv fn JetStream.tag(js: JetStream, slot: u32, what: u64) -> u64 {
+    (js.slots[slot.to_u64()].gen.to_u64() << 40) | (slot.to_u64() << 8) | what
+}
+
+/// The index of the stream a tag was made for, if it still exists.
+priv fn JetStream.stream_of(js: JetStream, tag: u64) -> Option<u64> {
+    let slot = js.slots[(tag >> 8) & 0xFFFFFFFF]
+    if slot.live && slot.gen.to_u64() == tag >> 40 { .Some(slot.at.to_u64()) } else { .None }
+}
+
+priv fn JetStream.subscribe(mut js: JetStream, i: u64, mut b: Broker) {
+    let slot = js.streams[i].slot
+    let to_stream = js.tag(slot, FOR_STREAM)
+    for n in 0..js.streams[i].cfg.subjects.len() {
+        if b.listen(js.streams[i].cfg.subjects[n], to_stream) is .Some(id) { js.streams[i].subs.push(id) }
+    }
+    if js.streams[i].cfg.allow_direct {
+        let base = "$$JS.API.DIRECT.GET.${js.streams[i].cfg.name}"
+        if b.listen(base, js.tag(slot, FOR_GET)) is .Some(id) { js.streams[i].direct.push(id) }
+        if b.listen("$base.>", js.tag(slot, FOR_GET_LAST)) is .Some(id) { js.streams[i].direct.push(id) }
+    }
+}
+
+priv fn JetStream.unsubscribe(mut js: JetStream, i: u64, mut b: Broker) {
+    for id in js.streams[i].subs { b.unlisten(id) }
+    for id in js.streams[i].direct { b.unlisten(id) }
+    js.streams[i].subs.clear()
+    js.streams[i].direct.clear()
+}
+
+/// Brings `used_memory` and `used_file` up to date with stream `i`.
+priv fn JetStream.count_bytes(mut js: JetStream, i: u64) {
+    let bytes = js.streams[i].store.state().bytes
+    let before = js.streams[i].counted
+    js.streams[i].counted = bytes
+    if js.streams[i].cfg.storage == .Memory {
+        js.used_memory = js.used_memory + bytes - before
+    } else {
+        js.used_file = js.used_file + bytes - before
+    }
+}
+
+/// Sets the timer for the next message that expires. Those that follow within a moment go together.
+priv fn JetStream.watch_expiry(mut js: JetStream, i: u64, now: u64, wall: i64) {
+    let due = NEVER
+    if js.streams[i].store.next_expiry(js.streams[i].cfg) is .Some(at) { due = plus(now, std.num.max(span(at, wall), 10_000_000).to_u64()) }
+    if js.streams[i].recheck { due = std.num.min(due, now + SECOND) }
+    if due < js.streams[i].armed {
+        js.streams[i].armed = due
+        js.set_timer(due, js.tag(js.streams[i].slot, FOR_STREAM))
+    }
+}
+
+// A turn
+
+/// Handles what the broker took in, then lets consumers deliver. True when there is more to do at
+/// once: flush and call again.
+pub fn JetStream.turn(mut js: JetStream, mut b: Broker, now: u64, wall: i64) -> bool needs { std.sys.Fs } {
+    let work = std.mem.take(mut js.backlog)
+    let inbox = std.mem.take(mut b.inbox)
+    // With so much it may be a turn within the main loop, that read from one client only.
+    let whole = b.inbox_bytes < INBOX_AT
+    b.inbox_bytes = 0
+    js.answer_bytes = 0
+    js.waited = false
+    js.turned_at = now
+    for t in move work {
+        js.forget_sign(t)
+        js.sort_in(move t, mut b, now, wall)
+    }
+    for m in move inbox { js.sort_in(Taken { m, at: now }, mut b, now, wall) }
+    js.run_lanes(mut b, now, wall)
+    js.tidy_lanes(whole, now)
+    js.run_timers(mut b, now, wall)
+    js.watch_interest(mut b, now)
+    js.commit(now, wall)
+    js.send_answers(mut b, now)
+    js.answer_gets(mut b, now)
+    js.run_jobs(mut b, now)
+    js.deliver(mut b, now, wall)
+    js.collect_done()
+    js.commit_consumers(mut b, now)
+    js.sync_one()
+    for slot in std.mem.take(mut js.freed) { js.free_slots.push(slot) }
+    js.backlog.len() > 0 || js.jobs.len() > 0 || js.ready.len() > 0 || js.sweeps.len() > 0 || js.push_left > 0 || js.syncing.len() > 0 || js.dirty.len() > 0 || b.inbox.len() > 0 || js.lanes_at <= now || js.wake_at() <= now
+}
+
+// Lanes
+
+/// Whether a request to the API may have to wait for the disk.
+priv fn may_wait(m: Inbound) -> bool {
+    if m.tag & 0xFF != FOR_API { return false }
+    let s = m.subject.view_of()
+    if s.len < 8 { return false }
+    let call = s[8..s.len]
+    for start in ["STREAM.CREATE.", "STREAM.UPDATE.", "STREAM.DELETE.", "STREAM.PURGE.", "STREAM.MSG.DELETE.", "CONSUMER.CREATE.", "CONSUMER.DURABLE.", "CONSUMER.DELETE.", "CONSUMER.PAUSE."] {
+        if call.len >= start.len() && std.slice.eq(call[0..start.len()], start) { return true }
+    }
+    false
+}
+
+priv fn cost(m: Inbound) -> u64 { m.subject.len() + m.reply.len() + m.header.len() + m.payload.len() + INBOUND_COST }
+
+/// Handles what came in at once, unless its client has a lane, or gets one with this.
+priv fn JetStream.sort_in(mut js: JetStream, move t: Taken, mut b: Broker, now: u64, wall: i64) needs { std.sys.Fs } {
+    if js.lanes.len() > 0 && js.lane_of.get_cloned(t.m.cid) is .Some(n) { return js.queue_up(n, move t, now) }
+    if js.answer_bytes >= FLUSH_AT {
+        // It counts as input still, so that clients cannot send without end meanwhile.
+        b.inbox_bytes += cost(t.m)
+        js.note_sign(t)
+        js.backlog.push(move t)
+        return
+    }
+    if may_wait(t.m) {
+        if js.lanes_bytes >= LANES_MOST { return js.api(t.m, true, mut b, now, wall) }
+        let n = js.lanes.len()
+        js.lane_of.insert(t.m.cid, n)
+        js.lanes.push(Lane { cid: t.m.cid, items: std.VecDeque.new(), seen_at: now, stamp: now })
+        return js.queue_up(n, move t, now)
+    }
+    js.handle(t.m, mut b, now, wall)
+}
+
+priv fn JetStream.handle(mut js: JetStream, m: Inbound, mut b: Broker, now: u64, wall: i64) needs { std.sys.Fs } {
+    match m.tag & 0xFF {
+        FOR_STREAM => js.publish(m, wall)
+        FOR_API => js.api(m, false, mut b, now, wall)
+        FOR_GET | FOR_GET_LAST => js.gets.push(m.clone())
+        _ => js.for_consumer(m, mut b, now, wall)
+    }
+}
+
+priv fn JetStream.queue_up(mut js: JetStream, n: u64, move t: Taken, now: u64) {
+    if js.lanes[n].seen_at != now {
+        // After a pause this may have waited in the connection since the turn that brought the last.
+        js.lanes[n].stamp = if js.lanes[n].paused { js.lanes[n].seen_at } else { now }
+        js.lanes[n].seen_at = now
+    }
+    t.at = std.num.min(t.at, js.lanes[n].stamp)
+    let size = cost(t.m)
+    js.lanes[n].bytes += size
+    js.lanes_bytes += size
+    if js.is_full(n) { js.pause_lane(n, now) }
+    js.note_sign(t)
+    js.lanes[n].items.push_back(move t)
+}
+
+priv fn JetStream.is_full(js: JetStream, n: u64) -> bool { js.lanes[n].bytes >= LANE_MOST || (js.lanes_bytes >= LANES_MOST && js.lanes[n].bytes > 0) }
+
+priv fn JetStream.pause_lane(mut js: JetStream, n: u64, now: u64) {
+    if !js.lanes[n].paused { js.lanes_paused += 1 }
+    js.lanes[n].paused = true
+    js.lanes[n].full_at = now
+    js.lanes[n].turns = 0
+}
+
+/// Whether nothing more should be read from this connection for now. The caller keeps to it.
+pub fn JetStream.is_behind(mut js: JetStream, cid: u64, now: u64) -> bool {
+    if js.lanes.len() == 0 { return false }
+    let .Some(n) = js.lane_of.get_cloned(cid) else { return false }
+    if !js.is_full(n) { return false }
+    js.pause_lane(n, now)
+    true
+}
+
+/// Goes on with the lanes in turns, up to the first request that waited for the disk.
+priv fn JetStream.run_lanes(mut js: JetStream, mut b: Broker, now: u64, wall: i64) needs { std.sys.Fs } {
+    for _ in 0..js.lanes.len() {
+        if js.waited || js.answer_bytes >= FLUSH_AT { break }
+        js.lane_next = js.lane_next % js.lanes.len()
+        js.run_lane(js.lane_next, mut b, now, wall)
+        js.lane_next += 1
+    }
+}
+
+/// Ends the lanes that are empty, once all that their connections held back must be here.
+priv fn JetStream.tidy_lanes(mut js: JetStream, whole: bool, now: u64) {
+    js.lanes_at = NEVER
+    let n: u64 = 0
+    while n < js.lanes.len() {
+        if js.lanes[n].paused {
+            let rest = plus(js.lanes[n].full_at, LINGER)
+            if js.is_full(n) { js.pause_lane(n, now) } else if now >= rest {
+                if whole { js.lanes[n].turns += 1 }
+                if js.lanes[n].turns >= LINGER_TURNS || now >= plus(js.lanes[n].full_at, LINGER_MOST) {
+                    js.lanes[n].paused = false
+                    js.lanes_paused -= 1
+                }
+            }
+            if js.lanes[n].paused { js.lanes_at = std.num.min(js.lanes_at, std.num.max(rest, now + 1_000_000)) }
+        }
+        if !js.lanes[n].items.is_empty() {
+            js.lanes_at = now
+        } else if !js.lanes[n].paused {
+            let _ = js.lane_of.remove(js.lanes[n].cid)
+            let last = js.lanes.len() - 1
+            js.lanes.swap(n, last)
+            js.lanes.truncate(last)
+            if n < last { js.lane_of.insert(js.lanes[n].cid, n) }
+            continue
+        }
+        n += 1
+    }
+}
+
+priv fn JetStream.run_lane(mut js: JetStream, n: u64, mut b: Broker, now: u64, wall: i64) needs { std.sys.Fs } {
+    while js.answer_bytes < FLUSH_AT {
+        if js.waited && (if js.lanes[n].items.front() is .Some(t) { may_wait(t.m) } else { true }) { return }
+        let .Some(t) = js.lanes[n].items.pop_front() else { return }
+        let size = cost(t.m)
+        js.lanes[n].bytes -= size
+        js.lanes_bytes -= size
+        js.forget_sign(t)
+        js.handle(t.m, mut b, now, wall)
+    }
+}
+
+/// The consumer that something for the engine is a sign of life for.
+priv fn JetStream.sign_for(js: JetStream, m: Inbound) -> Option<u64> {
+    match m.tag & 0xFF {
+        FOR_NEXT | FOR_ACK | FOR_ACK_NEW | FOR_FLOW => js.stream_of(m.tag)
+        _ => .None
+    }
+}
+
+/// Remembers at its consumer that something for it waits.
+priv fn JetStream.note_sign(mut js: JetStream, t: Taken) {
+    let .Some(k) = js.sign_for(t.m) else { return }
+    js.cons[k].signs.push_back(t.at)
+}
+
+priv fn JetStream.forget_sign(mut js: JetStream, t: Taken) {
+    let .Some(k) = js.sign_for(t.m) else { return }
+    // Nearly always the first one: only what comes from different clients can change places.
+    for i in 0..js.cons[k].signs.len() {
+        if js.cons[k].signs.get(i) is .Some(at) {
+            if at != t.at { continue }
+        }
+        for j in 0..i {
+            let first = js.cons[k].signs.pop_front() ?? 0
+            js.cons[k].signs.push_back(first)
+        }
+        let _ = js.cons[k].signs.pop_front()
+        return
+    }
+}
+
+/// Remembers who uses the consumer, for as long as the connection is there.
+priv fn Cons.note_user(mut one: Cons, m: Inbound, b: Broker) {
+    if one.last_user == m.cid || m.cid == 0 { return }
+    one.last_user = m.cid
+    if one.users.contains(m.cid) { return }
+    if one.users.len() >= one.users_look {
+        one.users.retain { cid, slot => b.clients[slot].cid == cid && !(b.clients[slot].phase is .Free) }
+        one.users_look = std.num.max(2 * one.users.len(), USERS_LOOK)
+    }
+    one.users.insert(m.cid, m.slot)
+}
+
+/// Since when the client of a paused lane may have sent something for consumer `k` that is not here.
+priv fn JetStream.held_since(js: JetStream, k: u64, mut b: Broker) -> u64 {
+    let at = NEVER
+    for lane in js.lanes {
+        if lane.paused && lane.seen_at < at && js.cons[k].users.contains(lane.cid) { at = lane.seen_at }
+    }
+    // Who listens to a push consumer may not have answered yet.
+    let dest = js.cons[k].c.cfg.deliver_subject
+    if dest.len() == 0 { return at }
+    let found = b.sublist.find(dest)
+    let ids = b.sublist.results[found].plain.clone()
+    for group in b.sublist.results[found].groups { for id in group.subs { ids.push(id) } }
+    for id in ids {
+        let from = b.subs[id.to_u64()].client
+        if from == INTERNAL { continue }
+        if js.lane_of.get_cloned(b.clients[from.to_u64()].cid) is .Some(n) { if js.lanes[n].paused { at = std.num.min(at, js.lanes[n].seen_at) } }
+    }
+    at
+}
+
+/// All that clients sent for consumer `k` up to this time was handled. What would happen to it for the
+/// lack of a later word has to wait, but not for ever.
+priv fn JetStream.heard(js: JetStream, k: u64, mut b: Broker, now: u64) -> u64 {
+    let at = if js.lanes_paused == 0 { NEVER } else { js.held_since(k, mut b) }
+    for i in 0..js.cons[k].signs.len() { if js.cons[k].signs.get(i) is .Some(t) { at = std.num.min(at, t.to_owned()) } }
+    if at == NEVER { NEVER } else { std.num.max(at, now - std.num.min(now, HOLD_MOST)) }
+}
+
+/// Monotonic time at which `turn` has something to do by itself, or the largest number.
+pub fn JetStream.wake_at(js: JetStream) -> u64 {
+    match js.timers.peek_cloned() {
+        .Some(top) => std.num.min(top.into_inner().0, js.lanes_at)
+        .None => js.lanes_at
+    }
+}
+
+/// Lines for the log since the last call.
+pub fn JetStream.take_warnings(mut js: JetStream) -> Vec<str> { std.mem.take(mut js.warnings) }
+
+/// Writes everything, brings it to the disk and gives the folder back. Answers what went wrong:
+/// each text is a problem nobody was told of yet, and none means that all is on the disk.
+pub fn JetStream.close(move js: JetStream, mut b: Broker) -> Vec<str> needs { std.sys.Fs } {
+    for id in js.calls { b.unlisten(id) }
+    for k in 0..js.cons.len_linear() {
+        js.cons[k].c.end(mut b, .Shutdown, js.turned_at)
+        for id in js.cons[k].subs { b.unlisten(id) }
+        // A failure told before is told again: it was the last chance.
+        js.cons[k].failed = ""
+        js.cons[k].write_told = Told {}
+        js.commit_consumer(k, true)
+    }
+    for i in 0..js.streams.len_linear() {
+        js.unsubscribe(i, mut b)
+        if (try js.streams[i].store.commit(true)) is .Err(e) {
+            js.warnings.push("cannot write stream ${js.streams[i].cfg.name}: ${e.path}: ${e.kind.message()}")
+        }
+        js.streams[i].told = ""
+        js.hear(i)
+    }
+    let JetStream { streams, cons, lock, warnings, .. } = move js
+    for one in move cons {
+        let Cons { journal, .. } = move one
+        for j in move journal { j.close_quiet() }
+    }
+    for s in move streams {
+        let Stream { store, .. } = move s
+        store.close_quiet()
+    }
+    let _ = try std.sys.Fs.close(move lock)
+    warnings
+}
+
+priv fn JetStream.touch(mut js: JetStream, i: u64) {
+    if !js.streams[i].dirty {
+        js.streams[i].dirty = true
+        js.dirty.push(js.streams[i].slot)
+    }
+}
+
+/// Writes every stream that changed, after retention let go of what consumers are done with.
+priv fn JetStream.commit(mut js: JetStream, now: u64, wall: i64) needs { std.sys.Fs } {
+    js.collect_done()
+    js.run_sweeps()
+    while (try js.dirty.pop()).ok() is .Some(slot) {
+        if js.slots[slot.to_u64()].live { js.commit_stream(js.slots[slot.to_u64()].at.to_u64(), now, wall) }
+    }
+}
+
+priv fn Stream.write(mut s: Stream, sync: bool, wall: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = s.store.enforce(s.cfg, wall)?
+    s.store.commit(sync)?
+}
+
+/// Applies the limits of stream `i` and writes it. When that fails the store undoes the whole
+/// batch, and each answer that waits for it becomes an error.
+priv fn JetStream.commit_stream(mut js: JetStream, i: u64, now: u64, wall: i64) needs { std.sys.Fs } {
+    if !js.streams[i].dirty { return }
+    js.streams[i].dirty = false
+    let sync = js.settings.sync_always && js.streams[i].promised
+    js.streams[i].promised = false
+    match (try js.streams[i].write(sync, wall)) {
+        .Ok(_) => { js.streams[i].failed = "" }
+        .Err(e) => js.fail_batch(i, e)
+    }
+    js.streams[i].committed = js.streams[i].store.state().last_seq
+    if js.streams[i].failed.len() == 0 && !sync && !js.streams[i].unsynced && js.streams[i].dir.len() > 0 {
+        js.streams[i].unsynced = true
+        js.sync_later(js.tag(js.streams[i].slot, FOR_STREAM), now)
+    }
+    js.hear(i)
+    js.tell_gone(i)
+    js.count_bytes(i)
+    js.watch_expiry(i, now, wall)
+}
+
+/// Passes on what the store of stream `i` found while it read or wrote. A consumer tries a message
+/// that cannot be read again every second: the same words come once a minute.
+priv fn JetStream.hear(mut js: JetStream, i: u64) {
+    for w in js.streams[i].store.take_warnings() {
+        if w == js.streams[i].told && js.turned_at < js.streams[i].told_at + 60 * SECOND { continue }
+        js.warnings.push("stream ${js.streams[i].cfg.name}: $w")
+        js.streams[i].told_at = js.turned_at
+        js.streams[i].told = w.clone()
+    }
+}
+
+/// When something that goes wrong again and again was last written to the log.
+priv struct Told { at: Option<u64> = .None }
+
+priv const TELL_EVERY: u64 = 60 * SECOND
+
+priv fn Told.is_due(mut t: Told, now: u64) -> bool {
+    if t.at is .Some(at) { if now < plus(at, TELL_EVERY) { return false } }
+    t.at = .Some(now)
+    true
+}
+
+/// An error for the log, with its path if it has one.
+priv fn cause(e: std.sys.IoError) -> str { if e.path.len() == 0 { e.kind.message() } else { "${e.path}: ${e.kind.message()}" } }
+
+/// Clients are told only the kind of an error: a path shows the salt that keeps what they send from
+/// passing for records.
+priv fn JetStream.disk_error(mut js: JetStream, what: str, e: std.sys.IoError) -> str {
+    js.warnings.push("$what: ${cause(e)}")
+    e.kind.message()
+}
+
+priv fn JetStream.fail_batch(mut js: JetStream, i: u64, e: std.sys.IoError) {
+    if js.streams[i].write_told.is_due(js.turned_at) { js.warnings.push("cannot write stream ${js.streams[i].cfg.name}: ${cause(e)}") }
+    js.streams[i].failed = e.kind.message()
+    let slot = js.streams[i].slot
+    for n in 0..js.answers.len() {
+        if js.answers[n].stream == slot {
+            js.answers[n].header = []
+            js.answers[n].body = std.bytes.Bytes.into_vec(js.refusal(i, api_error_with(10077, js.streams[i].failed)))
+        }
+    }
+    // The ids of the batch are void with it.
+    js.streams[i].ids = RecentIds { seqs: std.SecureMap.with_key(js.key), order: [], head: 0, last: [], ready: false }
+    js.streams[i].purged.clear()
+    js.streams[i].recheck = js.streams[i].cfg.retention != .Limits
+    // Sequences that consumers were told of may come again with other messages.
+    let last = js.streams[i].store.state().last_seq
+    for n in 0..js.streams[i].members.len() { js.cons[js.at(js.streams[i].members[n])].c.removed(plus(last, 1), std.u64.MAX) }
+}
+
+priv fn JetStream.send_answers(mut js: JetStream, mut b: Broker, now: u64) {
+    let answers = std.mem.take(mut js.answers)
+    for a in answers { let _ = b.send(a.to.view_of(), a.to.view_of(), b"", a.header.view_of(), a.body.view_of(), now) }
+}
+
+// Publishing
+
+/// The value of `key` in a header block, as Go's `sliceHeader` finds it: the key as written, at the
+/// start of a line, followed by a colon. `None` when absent.
+priv fn header_value(header: [u8], key: str) -> Option<[u8]> from { header } {
+    let k: [u8] = key
+    let line = std.bytes.find_byte(header, 0, header.len, '\n') + 1
+    while line + k.len < header.len {
+        let colon = line + k.len
+        let end = std.bytes.find_byte(header, line, header.len, '\n')
+        if header[line] == k[0] && end > colon && header[colon] == ':' && std.slice.eq(header[line..colon], k) {
+            let from = colon + 1
+            while from < end && header[from] == ' ' { from += 1 }
+            let to = if end > from && header[end - 1] == '\r' { end - 1 } else { end }
+            return .Some(header[from..to])
+        }
+        line = end + 1
+    }
+    .None
+}
+
+/// The value when it is there and not empty.
+priv fn header_text(header: [u8], key: str) -> Option<[u8]> from { header } {
+    let .Some(v) = header_value(header, key) else { return .None }
+    if v.len == 0 { .None } else { .Some(v) }
+}
+
+/// As Go's `parseInt64` made unsigned: anything that is no number is the largest one.
+priv fn digits_or_max(text: [u8]) -> u64 {
+    if text.len == 0 || text.len > 19 { return std.u64.MAX }
+    let n: u64 = 0
+    for c in text {
+        if c < '0' || c > '9' { return std.u64.MAX }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
+}
+
+priv fn RecentIds.note(mut ids: RecentIds, id: [u8], seq: u64, time: i64) {
+    ids.seqs.insert(id.to_vec(), seq)
+    ids.order.push(RecentId { id: id.to_vec(), seq, time })
+}
+
+/// Forgets the ids older than the window.
+priv fn RecentIds.trim(mut ids: RecentIds, oldest: i64) {
+    while ids.head < ids.order.len() && ids.order[ids.head].time <= oldest {
+        let id = std.mem.take(mut ids.order[ids.head].id)
+        // The same id may have come again since.
+        if ids.seqs.index_of_slice_opt(id.view_of()) is .Some(n) {
+            if ids.seqs.values_view()[n] == ids.order[ids.head].seq { let _ = ids.seqs.remove(id) }
+        }
+        ids.head += 1
+    }
+    if ids.head == ids.order.len() {
+        ids.order.clear()
+        ids.head = 0
+    } else if ids.head >= 1024 && ids.head * 2 >= ids.order.len() {
+        let rest: Vec<RecentId> = []
+        for n in ids.head..ids.order.len() {
+            rest.push(RecentId { id: std.mem.take(mut ids.order[n].id), seq: ids.order[n].seq, time: ids.order[n].time })
+        }
+        ids.order = move rest
+        ids.head = 0
+    }
+}
+
+/// Reads the ids of a recovered stream's recent messages.
+priv fn JetStream.load_ids(mut js: JetStream, i: u64, wall: i64) needs { std.sys.Fs } {
+    if js.streams[i].ids.ready { return }
+    js.streams[i].ids.ready = true
+    let last = js.streams[i].store.state().last_seq
+    if js.streams[i].store.load(last, mut js.msg) {
+        js.streams[i].ids.last = (header_text(js.msg.header.view_of(), "Nats-Msg-Id") ?? b"").to_vec()
+    }
+    let window = js.streams[i].cfg.duplicate_window_ns
+    if window <= 0 { return }
+    let seq = js.streams[i].store.seq_at(span(wall, window))
+    while js.streams[i].store.next([], seq, mut js.msg) is .Some(found) {
+        if header_text(js.msg.header.view_of(), "Nats-Msg-Id") is .Some(id) { js.streams[i].ids.note(id, found, js.msg.time) }
+        if found == std.u64.MAX { break }
+        seq = found + 1
+    }
+}
+
+priv fn JetStream.publish(mut js: JetStream, m: Inbound, wall: i64) needs { std.sys.Fs } {
+    let .Some(i) = js.stream_of(m.tag) else { return }
+    let answers = m.reply.len() > 0 && !js.streams[i].cfg.no_ack
+    let stored = try js.store_message(i, m, wall)
+    if !answers { return }
+    let body = match stored {
+        .Ok(ack) => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"stream\":")
+            write_json_str(mut out, js.streams[i].cfg.name)
+            out.push_str(",\"seq\":")
+            out.push_u64(ack.seq)
+            out.push_str(if ack.duplicate { ",\"duplicate\": true}" } else { "}" })
+            out
+        }
+        .Err(e) => js.refusal(i, e)
+    }
+    js.answer_bytes += body.len()
+    js.answers.push(Answer { stream: js.streams[i].slot, to: m.reply.clone(), header: [], body: std.bytes.Bytes.into_vec(move body) })
+}
+
+/// The answer to a publisher whose message was not stored.
+priv fn JetStream.refusal(js: JetStream, i: u64, e: ApiError) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"error\":")
+    write_error(mut out, e)
+    out.push_str(",\"stream\":")
+    write_json_str(mut out, js.streams[i].cfg.name)
+    out.push_str(",\"seq\":0}")
+    out
+}
+
+@derive(Copy)
+priv struct Stored {
+    seq: u64
+    duplicate: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum Rollup {
+    None
+    Subject
+    All
+}
+
+/// Checks a message and appends it, in the order of the Go server's checks.
+priv fn JetStream.store_message(mut js: JetStream, i: u64, m: Inbound, wall: i64) -> Stored needs { std.sys.Fs } fails { ApiError } {
+    if js.streams[i].cfg.sealed { fail api_error(10109) }
+    if !js.is_ready(i) { fail api_error_with(10077, "the state of a consumer cannot be written") }
+    let subject = m.subject.view_of()
+    let header = m.header.view_of()
+    // A status after the version is not kept, nor a block that holds nothing else.
+    let bare = std.bytes.find_byte(header, 0, header.len, '\r')
+    let plain = std.bytes.Bytes.new()
+    if bare > 8 {
+        plain.push_str("NATS/1.0")
+        plain.push_bytes(header[bare..header.len])
+        header = plain.view_of()
+    }
+    if header.len <= 12 { header = b"" }
+    let payload = m.payload.view_of()
+
+    let max = js.streams[i].cfg.max_msg_size
+    if max >= 0 && header.len + payload.len > max.to_u64() { fail api_error(10054) }
+    if header.len > 65_535 { fail api_error(10097) }
+
+    let id: [u8] = b""
+    let rollup = Rollup.None
+    let bad_ttl = false
+    if fast_batch(m.reply.view_of()) { fail api_error(JS_BATCH_PUBLISH_DISABLED) }
+    if header.len > 0 {
+        if header_value(header, "Nats-Batch-Id") is .Some(_) { fail api_error(JS_ATOMIC_PUBLISH_DISABLED) }
+        if header_text(header, "Nats-Incr") is .Some(text) { fail api_error(if is_integer(text) { JS_MESSAGE_INCR_DISABLED } else { JS_MESSAGE_INCR_INVALID }) }
+        if header_text(header, "Nats-Expected-Stream") is .Some(name) {
+            if !std.slice.eq(name, js.streams[i].cfg.name) { fail api_error(10060) }
+        }
+        if header_text(header, "Nats-TTL") is .Some(ttl) {
+            bad_ttl = !ttl_is_valid(ttl)
+            if !bad_ttl { fail api_error(JS_MESSAGE_TTLDISABLED) }
+        }
+        let for_subject = header_text(header, "Nats-Expected-Last-Subject-Sequence-Subject")
+        if header_text(header, "Nats-Expected-Last-Subject-Sequence") is .Some(text) {
+            let expected = digits_or_max(text)
+            let last = js.last_of(i, for_subject ?? subject) ?? 0
+            if last != expected { fail api_error_with(10071, "$last") }
+        } else if for_subject is .Some(_) {
+            fail api_error(10193)
+        }
+        if header_text(header, "Nats-Expected-Last-Sequence") is .Some(text) {
+            let last = js.streams[i].store.state().last_seq
+            if digits_or_max(text) != last { fail api_error_with(10071, "$last") }
+        }
+        if header_text(header, "Nats-Schedule") is .Some(_) { fail api_error(JS_MESSAGE_SCHEDULES_DISABLED) }
+        let scheduler = header_text(header, "Nats-Scheduler")
+        if header_text(header, "Nats-Schedule-Next") is .Some(next) {
+            let good = if scheduler is .Some(s) { std.slice.eq(next, b"purge") && !std.slice.eq(s, subject) && valid_literal(s) } else { false }
+            fail if good { api_error(JS_MESSAGE_SCHEDULES_DISABLED) } else { other_error(10212) }
+        }
+        if scheduler is .Some(_) { fail other_error(10212) }
+        if header_text(header, "Nats-Stream-Source") is .Some(_) { fail other_error(10227) }
+        if header_text(header, "Nats-Msg-Id") is .Some(text) {
+            id = text
+            js.load_ids(i, wall)
+            js.streams[i].ids.trim(span(wall, js.streams[i].cfg.duplicate_window_ns))
+            if js.streams[i].ids.seqs.index_of_slice_opt(id) is .Some(n) {
+                return Stored { seq: js.streams[i].ids.seqs.values_view()[n], duplicate: true }
+            }
+        }
+        if header_text(header, "Nats-Expected-Last-Msg-Id") is .Some(expected) {
+            js.load_ids(i, wall)
+            if !std.slice.eq(expected, js.streams[i].ids.last.view_of()) {
+                fail api_error_with(10070, std.text.from_utf8_lossy(js.streams[i].ids.last.view_of()))
+            }
+        }
+        if header_text(header, "Nats-Rollup") is .Some(text) {
+            if !js.streams[i].cfg.allow_rollup || js.streams[i].cfg.deny_purge { fail api_error_with(10111, "rollup not permitted") }
+            let kind = std.text.ascii_lower_str(std.text.from_utf8_lossy(text))
+            rollup = match kind {
+                "sub" => .Subject
+                "all" => .All
+                _ => fail api_error_with(10111, "rollup value invalid: \"$kind\"")
+            }
+        }
+    }
+
+    let storage = js.streams[i].cfg.storage
+    let size = stored_size(storage, subject.len, header.len, payload.len)
+    let (used, limit) = if storage == .Memory { (js.used_memory, js.settings.max_memory) } else { (js.used_file, js.settings.max_file) }
+    // As in Go, the message that goes over the limit is the last one taken.
+    if limit is .Some(most) && used > most { fail api_error(10023) }
+    // Without a consumer that wants it, an interest stream only counts the message. On hold there is
+    // one that could not be read, and nobody knows what it wants.
+    let kept = js.streams[i].cfg.retention != .Interest || js.streams[i].hold || js.is_wanted(i, subject)
+    if kept && bad_ttl { fail api_error(JS_MESSAGE_TTLINVALID) }
+    if kept { js.check_room(i, subject, size, rollup != .None)? }
+
+    let done = if kept { try js.streams[i].store.append(subject, header, payload, wall) } else { try js.streams[i].store.skip(wall) }
+    let seq = (match move done { .Ok(n) => n, .Err(e) => fail e }) catch {
+        // What the store itself refuses it says in place of a path.
+        std.sys.IoError { kind, path } => fail api_error_with(10077, if kind == .Invalid && !path.contains("/") && !path.contains("\\") { path } else { kind.message() })
+    }
+    js.streams[i].promised = true
+    js.touch(i)
+    js.streams[i].ids.last = id.to_vec()
+    if id.len > 0 && js.streams[i].cfg.duplicate_window_ns > 0 { js.streams[i].ids.note(id, seq, wall) }
+    match rollup {
+        .None => {}
+        // The message is stored whatever becomes of the older ones: a failure shows at the commit.
+        .Subject => js.roll_up(i, std.text.from_utf8_lossy(subject), kept)
+        .All => js.roll_up(i, "", kept)
+    }
+    if kept { js.offer(i, subject, seq) }
+    js.count_bytes(i)
+    Stored { seq }
+}
+
+priv fn JetStream.roll_up(mut js: JetStream, i: u64, subject: str, kept: bool) needs { std.sys.Fs } {
+    let _ = try js.streams[i].store.purge(subject, 0, if kept { 1 } else { 0 })
+    js.streams[i].purged.push(subject.clone())
+}
+
+/// Whether Go reads a time to live here: `never`, a duration of a second or more, or a number.
+priv fn ttl_is_valid(text: [u8]) -> bool {
+    if std.text.ascii_lower_str(std.text.from_utf8_lossy(text)) == "never" { return true }
+    if go_duration_ns(text) is .Some(ns) { return ns >= SECOND.to_i64() }
+    digits_or_max(text) != std.u64.MAX
+}
+
+/// The time in a text like `1h2m3.5s`, as Go's `ParseDuration`.
+priv fn go_duration_ns(text: [u8]) -> Option<i64> {
+    let at: u64 = 0
+    let negative = text.len > 0 && text[0] == '-'
+    if text.len > 0 && (text[0] == '-' || text[0] == '+') { at = 1 }
+    if text.len == at + 1 && text[at] == '0' { return .Some(0) }
+    if at == text.len { return .None }
+    let total: f64 = 0.0
+    while at < text.len {
+        let from = at
+        while at < text.len && ((text[at] >= '0' && text[at] <= '9') || text[at] == '.') { at += 1 }
+        let number = std.num.parse_f64(std.text.from_utf8_lossy(text[from..at])) catch { _ => return .None }
+        let unit = at
+        while at < text.len && text[at] != '.' && (text[at] < '0' || text[at] > '9') { at += 1 }
+        total += number * match std.text.from_utf8_lossy(text[unit..at]) {
+            "ns" => 1.0
+            "us" | "µs" | "μs" => 1_000.0
+            "ms" => 1_000_000.0
+            "s" => 1_000_000_000.0
+            "m" => 60_000_000_000.0
+            "h" => 3_600_000_000_000.0
+            _ => return .None
+        }
+    }
+    if total >= 9_223_372_036_854_775_807.0 { return .None }
+    .Some(if negative { 0 - total.to_i64() } else { total.to_i64() })
+}
+
+priv fn is_integer(text: [u8]) -> bool {
+    let from: u64 = if text[0] == '-' || text[0] == '+' { 1 } else { 0 }
+    for c in text[from..text.len] { if c < '0' || c > '9' { return false } }
+    text.len > from
+}
+
+/// Whether a reply subject asks for Go's batched publishing.
+priv fn fast_batch(reply: [u8]) -> bool { reply.len > 4 && std.slice.eq(reply[reply.len - 4..reply.len], b".$FI") }
+
+/// The last sequence among the subjects that `filter` matches.
+priv fn JetStream.last_of(js: JetStream, i: u64, filter: [u8]) -> Option<u64> {
+    if valid_literal(filter) { return js.streams[i].store.last_seq_of(filter) }
+    if !valid_filter(filter) { return .None }
+    js.streams[i].store.last_matching(std.text.from_utf8_lossy(filter), std.u64.MAX)
+}
+
+/// Refuses a message that a stream which discards new ones has no room for.
+priv fn JetStream.check_room(js: JetStream, i: u64, subject: [u8], size: u64, rolls_up: bool) fails { ApiError } {
+    if js.streams[i].cfg.discard != .New { return }
+    let cfg = js.streams[i].cfg
+    let state = js.streams[i].store.state()
+    // At the limit of its subject, a message takes the place of the oldest one there.
+    let replaces = cfg.max_msgs_per_subject > 0 && js.streams[i].store.count_of(subject) >= cfg.max_msgs_per_subject.to_u64()
+    if replaces && cfg.discard_new_per_subject && !rolls_up { fail api_error_with(10077, "maximum messages per subject exceeded") }
+    if cfg.max_msgs > 0 && state.messages >= cfg.max_msgs.to_u64() && !replaces { fail api_error_with(10077, "maximum messages exceeded") }
+    if cfg.max_bytes > 0 && state.bytes + size > cfg.max_bytes.to_u64() && !replaces { fail api_error_with(10077, "maximum bytes exceeded") }
+}
+
+
+// The API
+
+priv fn some_collide(xs: Vec<str>, ys: Vec<str>) -> bool {
+    for x in xs { for y in ys { if subjects_collide(x, y) { return true } } }
+    false
+}
+
+/// The value of a jsconf parser, or its error raised.
+priv fn checked<T>(move r: Result<T, ApiError>) -> T fails { ApiError } {
+    match move r {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+/// The API function a request names: the type of its answer, what an answer that is an error holds
+/// besides, and the tokens after the function.
+priv struct Call {
+    kind: str
+    on_error: str = ""
+    /// It needs a cluster.
+    clustered: bool = false
+    from: u64
+}
+
+priv const PAGE: str = ",\"total\":0,\"offset\":0,\"limit\":0"
+
+/// `t` is the subject cut at its dots, `$JS` first.
+priv fn read_call(t: Vec<str>) -> Option<Call> {
+    let n = t.len()
+    if n == 3 && t[2] == "INFO" { return .Some(Call { kind: "account_info", from: 3 }) }
+    if n < 4 { return .None }
+    let verb: view str = t[3]
+    if t[2] == "STREAM" {
+        if n == 4 {
+            return match verb {
+                "NAMES" => .Some(Call { kind: "stream_names", on_error: "$PAGE,\"streams\":null", from: 4 })
+                "LIST" => .Some(Call { kind: "stream_list", on_error: "$PAGE,\"streams\":[]", from: 4 })
+                _ => .None
+            }
+        }
+        if n == 5 {
+            return match verb {
+                "CREATE" => .Some(Call { kind: "stream_create", from: 4 })
+                "UPDATE" => .Some(Call { kind: "stream_update", from: 4 })
+                "INFO" => .Some(Call { kind: "stream_info", on_error: PAGE.clone(), from: 4 })
+                "DELETE" => .Some(Call { kind: "stream_delete", from: 4 })
+                "PURGE" => .Some(Call { kind: "stream_purge", on_error: ",\"purged\":0", from: 4 })
+                "SNAPSHOT" => .Some(Call { kind: "stream_snapshot", from: 4 })
+                "CANCEL_MOVE" => .Some(Call { kind: "stream_cancel_move", clustered: true, from: 4 })
+                "RESTORE" => .Some(Call { kind: "stream_restore", on_error: ",\"deliver_subject\":\"\"", from: 4 })
+                _ => .None
+            }
+        }
+        if n == 6 && verb == "MSG" {
+            return match t[4] {
+                "GET" => .Some(Call { kind: "stream_msg_get", from: 5 })
+                "DELETE" => .Some(Call { kind: "stream_msg_delete", from: 5 })
+                _ => .None
+            }
+        }
+        if n == 6 && verb == "LEADER" && t[4] == "STEPDOWN" { return .Some(Call { kind: "stream_leader_stepdown", clustered: true, from: 5 }) }
+        if n == 6 && verb == "PEER" && t[4] == "REMOVE" { return .Some(Call { kind: "stream_remove_peer", clustered: true, from: 5 }) }
+        return .None
+    }
+    if t[2] != "CONSUMER" { return .None }
+    match verb {
+        "CREATE" if n >= 5 => .Some(Call { kind: "consumer_create", from: 4 })
+        "DURABLE" if n == 7 && t[4] == "CREATE" => .Some(Call { kind: "consumer_create", from: 5 })
+        "NAMES" if n == 5 => .Some(Call { kind: "consumer_names", on_error: "$PAGE,\"consumers\":[]", from: 4 })
+        "LIST" if n == 5 => .Some(Call { kind: "consumer_list", on_error: "$PAGE,\"consumers\":[]", from: 4 })
+        "INFO" if n == 6 => .Some(Call { kind: "consumer_info", from: 4 })
+        "DELETE" if n == 6 => .Some(Call { kind: "consumer_delete", from: 4 })
+        "RESET" if n == 6 => .Some(Call { kind: "consumer_reset", from: 4 })
+        "UNPIN" if n == 6 => .Some(Call { kind: "consumer_unpin", from: 4 })
+        "LEADER" if n == 7 && t[4] == "STEPDOWN" => .Some(Call { kind: "consumer_leader_stepdown", clustered: true, from: 5 })
+        "PEER" if n == 7 && t[4] == "REMOVE" => .Some(Call { kind: "consumer_remove_peer", clustered: true, from: 5 })
+        "PAUSE" if n == 6 => .Some(Call { kind: "consumer_pause", on_error: ",\"paused\":false,\"pause_until\":\"0001-01-01T00:00:00Z\"", from: 4 })
+        _ => .None
+    }
+}
+
+/// `refused`: too much waits already.
+priv fn JetStream.api(mut js: JetStream, m: Inbound, refused: bool, mut b: Broker, now: u64, wall: i64) needs { std.sys.Fs } {
+    let subject = std.text.from_utf8_lossy(m.subject.view_of())
+    let t = subject.split(".")
+    // As in Go, nobody answers a call that does not exist.
+    let .Some(call) = read_call(t) else { return }
+    let out = std.bytes.Bytes.new()
+    out.push_str(API_TYPE)
+    out.push_str(call.kind)
+    out.push_str("_response\"")
+    let head = out.len()
+    // Whatever was published before this request is written before it is looked at.
+    js.commit(now, wall)
+    let done = try {
+        if refused { fail api_error(10023) }
+        if call.clustered { fail other_error(10010) }
+        if too_new(m.header.view_of()) { fail api_error(JS_REQUIRED_API_LEVEL) }
+        js.run_call(call.kind, t, call.from, m, mut out, mut b, now, wall)?
+    }
+    if done is .Err(e) {
+        js.api_errors += 1
+        out.truncate(head)
+        out.push_str(",\"error\":")
+        write_error(mut out, e)
+        out.push_str(call.on_error)
+    }
+    js.api_total += 1
+    out.push_byte('}')
+    js.answer_bytes += out.len()
+    if m.reply.len() > 0 { js.answers.push(Answer { stream: NO_STREAM, to: m.reply.clone(), header: [], body: std.bytes.Bytes.into_vec(move out) }) }
+}
+
+/// Errors about what this server leaves out.
+priv fn other_error(id: u32) -> ApiError {
+    let (code, text): (u32, str) = match id {
+        10010 => (503, "JetStream clustering support required")
+        10160 => (400, "Provided priority group does not exist for this consumer")
+        10212 => (400, "message schedules invalid scheduler")
+        10227 => (400, "message stream source header is not allowed")
+        _ => (400, "bad request")
+    }
+    ApiError { code, err_code: id, description: text.clone() }
+}
+
+/// Whether the request asks for a newer API than this one.
+priv fn too_new(header: [u8]) -> bool {
+    let .Some(text) = header_text(header, "Nats-Required-Api-Level") else { return false }
+    let level = std.num.parse_i64(std.text.from_utf8_lossy(text)) catch { _ => return true }
+    level > JS_API_LEVEL.to_i64()
+}
+
+priv fn JetStream.run_call(mut js: JetStream, kind: str, t: Vec<str>, from: u64, m: Inbound, mut out: std.bytes.Bytes, mut b: Broker, now: u64, wall: i64) needs { std.sys.Fs } fails { ApiError } {
+    let body = m.payload.view_of()
+    let name = if from < t.len() { t[from].clone() } else { "" }
+    match kind {
+        "account_info" => js.write_account(mut out)
+        "stream_create" => js.create_stream(name, body, mut out, mut b, now, wall)?
+        "stream_update" => js.update_stream(name, body, mut out, mut b, now, wall)?
+        "stream_names" => js.list_streams(body, false, mut out, wall)?
+        "stream_list" => js.list_streams(body, true, mut out, wall)?
+        "stream_info" => js.stream_info(name, leader_of(b), body, mut out, wall)?
+        "stream_delete" => {
+            if !is_empty_request(body) { fail api_error(10038) }
+            js.delete_stream(js.find_stream(name)?, mut b, now)?
+            out.push_str(",\"success\":true")
+        }
+        "stream_purge" => js.purge_stream(name, body, mut out, now, wall)?
+        "stream_msg_delete" => js.delete_message(name, body, mut out, now, wall)?
+        "stream_msg_get" => js.get_message(name, body, mut out)?
+        "consumer_create" => js.create_consumer(t, body, mut out, mut b, now, wall)?
+        "consumer_names" => js.list_consumers(name, body, false, mut out, mut b, now, wall)?
+        "consumer_list" => js.list_consumers(name, body, true, mut out, mut b, now, wall)?
+        "consumer_info" => js.write_consumer(js.find_consumer(name, t[5])?, true, true, mut out, mut b, now, wall)
+        "consumer_delete" => {
+            if !is_empty_request(body) { fail api_error(10038) }
+            let k = js.find_consumer(name, t[5])?
+            js.remove_consumer(k, mut b, now) catch { e => fail api_error_with(10051, js.disk_error("cannot remove a consumer", e)) }
+            out.push_str(",\"success\":true")
+        }
+        "consumer_unpin" => {
+            let _ = js.find_consumer(name, t[5])?
+            fail other_error(10160)
+        }
+        "consumer_pause" => js.pause_consumer(name, t[5], body, mut out, mut b, now, wall)?
+        _ => fail api_error(10003)
+    }
+}
+
+priv fn JetStream.find_stream(js: JetStream, name: str) -> u64 fails { ApiError } {
+    if js.names.index_of_slice_opt(name) is .Some(n) {
+        js.slots[js.names.values_view()[n].to_u64()].at.to_u64()
+    } else {
+        fail api_error(10059)
+    }
+}
+
+priv fn write_limits(mut out: std.bytes.Bytes) {
+    out.push_str("\"limits\":{\"max_memory\":-1,\"max_storage\":-1,\"max_streams\":-1,\"max_consumers\":-1,\"max_ack_pending\":-1,\"memory_max_stream_bytes\":-1,\"storage_max_stream_bytes\":-1,\"max_bytes_required\":false}")
+}
+
+priv fn JetStream.write_account(js: JetStream, mut out: std.bytes.Bytes) {
+    let s = js.summary()
+    out.push_str(",\"memory\":${s.memory},\"storage\":${s.storage},\"reserved_memory\":${s.reserved_memory},\"reserved_storage\":${s.reserved_storage},\"streams\":${s.streams},\"consumers\":${s.consumers},")
+    write_limits(mut out)
+    out.push_str(",\"api\":{\"level\":$JS_API_LEVEL,\"total\":${s.api_total},\"errors\":${s.api_errors}}")
+}
+
+/// `config`, `created` and `state` of stream `i`, without the comma before them.
+/// A server on its own leads all its streams, and Go says so.
+priv fn leader_of(b: Broker) -> str { if b.cfg.name.len() > 0 { b.cfg.name.clone() } else { b.server_id.clone() } }
+
+priv fn write_leader(mut out: std.bytes.Bytes, leader: str) {
+    out.push_str(",\"cluster\":{\"leader\":")
+    write_json_str(mut out, leader)
+    out.push_byte('}')
+}
+
+priv fn JetStream.write_stream(js: JetStream, i: u64, dynamic: bool, leader: str, deleted: Option<Vec<u64>>, subjects: Option<Vec<(str, u64)>>, mut out: std.bytes.Bytes, wall: i64) {
+    out.push_str("\"config\":")
+    write_stream_config(mut out, js.streams[i].cfg, dynamic)
+    out.push_str(",\"created\":\"")
+    write_time(mut out, js.streams[i].created)
+    out.push_str("\",\"state\":")
+    write_stream_state(mut out, js.streams[i].store.state(), js.streams[i].members.len(), deleted, subjects)
+    if leader.len() > 0 { write_leader(mut out, leader) }
+    out.push_str(",\"ts\":\"")
+    write_time(mut out, wall)
+    out.push_str("\"")
+}
+
+/// The largest reservation still allowed for streams of this storage, and what they reserve now.
+priv fn JetStream.reserved(js: JetStream, storage: Storage, without: str) -> u64 {
+    let sum: u64 = 0
+    for i in 0..js.streams.len_linear() {
+        if js.streams[i].cfg.storage == storage && js.streams[i].cfg.max_bytes > 0 && js.streams[i].cfg.name != without { sum = plus(sum, js.streams[i].cfg.max_bytes.to_u64()) }
+    }
+    sum
+}
+
+priv fn JetStream.check_reservation(js: JetStream, cfg: StreamConfig) fails { ApiError } {
+    let limit = if cfg.storage == .Memory { js.settings.max_memory } else { js.settings.max_file }
+    let .Some(most) = limit else { return }
+    let wanted: u64 = if cfg.max_bytes < 0 { 1 } else { cfg.max_bytes.to_u64() }
+    let held = js.reserved(cfg.storage, cfg.name)
+    if held > most || wanted > most - held { fail api_error(if cfg.storage == .Memory { 10028 } else { 10047 }) }
+}
+
+priv fn JetStream.check_overlap(js: JetStream, cfg: StreamConfig) fails { ApiError } {
+    for i in 0..js.streams.len_linear() {
+        if js.streams[i].cfg.name != cfg.name && some_collide(js.streams[i].cfg.subjects, cfg.subjects) { fail api_error(10065) }
+    }
+}
+
+/// The settings file: the time of creation, then the settings as in the API.
+priv fn settings_file(created: i64, cfg: StreamConfig) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    write_time(mut out, created)
+    out.push_byte('\n')
+    write_stream_config(mut out, cfg, false)
+    out
+}
+
+priv fn JetStream.create_stream(mut js: JetStream, name: str, body: [u8], mut out: std.bytes.Bytes, mut b: Broker, now: u64, wall: i64) needs { std.sys.Fs } fails { ApiError } {
+    let request = checked(parse_stream_config(body))?
+    checked(check_stream_create(name, mut request))?
+    if (try js.find_stream(name)) is .Ok(i) {
+        if !same_stream_config(js.streams[i].cfg, request.cfg) { fail api_error(10058) }
+        out.push_byte(',')
+        js.write_stream(i, true, "", .None, .None, mut out, wall)
+        out.push_str(",\"did_create\":true")
+        return
+    }
+    js.check_reservation(request.cfg)?
+    js.check_overlap(request.cfg)?
+    if request.cfg.first_seq > LAST_SEQ { fail api_error_with(10052, "first sequence is too large") }
+
+    // Settings that could not be read at the start: what is stored there is not ours to remove.
+    let place = std.path.join(std.path.join(js.dir, "streams"), safe_name(name))
+    if std.sys.Fs.exists(std.path.join(place, "stream.json")) ?? true {
+        js.warnings.push("cannot create stream $name: $place holds a stream that could not be recovered")
+        fail api_error_with(10049, "error creating store for stream")
+    }
+    // The settings file comes last: a stream exists once it is there.
+    let dir = if request.cfg.storage == .File { place } else { "" }
+    js.waited = dir.len() > 0
+    let opened = try {
+        if dir.len() > 0 {
+            std.sys.Fs.remove_tree(dir)?
+            std.sys.Fs.make_dir_all(std.path.join(dir, "consumers"))?
+            sync_dir(std.path.join(js.dir, "streams"))?
+        }
+        Store.open(if dir.len() > 0 { .Some(std.path.join(dir, "msgs")) } else { .None }, request.cfg, wall)?
+    }
+    let store = match move opened {
+        .Ok(s) => s
+        .Err(_) => fail api_error_with(10049, "error creating store for stream")
+    }
+    if dir.len() > 0 {
+        if (try std.sys.Fs.write_durable(std.path.join(dir, "stream.json"), settings_file(wall, request.cfg).view_of(), .Stable)) is .Err(_) {
+            let _ = try store.delete()
+            let _ = try std.sys.Fs.remove_tree(dir)
+            fail api_error_with(10049, "error creating store for stream")
+        }
+    }
+    let cfg = std.mem.replace(mut request.cfg, StreamConfig {})
+    js.adopt(move cfg, wall, dir, move store, mut b, now, wall)
+    let i = js.streams.len_linear() - 1
+    out.push_byte(',')
+    js.write_stream(i, true, "", .None, .None, mut out, wall)
+    out.push_str(",\"did_create\":true")
+}
+
+priv fn JetStream.update_stream(mut js: JetStream, name: str, body: [u8], mut out: std.bytes.Bytes, mut b: Broker, now: u64, wall: i64) needs { std.sys.Fs } fails { ApiError } {
+    let request = match move parse_stream_config(body) {
+        .Ok(request) => request
+        .Err(e) => {
+            if e.err_code == JS_STREAM_REPLICAS_NOT_SUPPORTED { let _ = js.find_stream(name)? }
+            fail e
+        }
+    }
+    if js.names.index_of_slice_opt(name).is_none() {
+        checked(check_stream(mut request.cfg, request.pedantic))?
+        if request.cfg.name != name { fail api_error(10056) }
+    }
+    let i = js.find_stream(name)?
+    checked(check_stream_update(js.streams[i].cfg, mut request))?
+    js.check_consumer_limits(i, request.cfg)?
+    js.check_overlap(request.cfg)?
+    js.check_reservation(request.cfg)?
+    if js.streams[i].dir.len() > 0 {
+        js.waited = true
+        js.put_settings(std.path.join(js.streams[i].dir, "stream.json"), settings_file(js.streams[i].created, request.cfg), true) catch {
+            e => fail api_error_with(10069, js.disk_error("cannot update a stream", e))
+        }
+    }
+    js.unsubscribe(i, mut b)
+    js.streams[i].cfg = std.mem.replace(mut request.cfg, StreamConfig {})
+    js.streams[i].reconfigure()
+    for n in 0..js.streams[i].members.len() {
+        let k = js.at(js.streams[i].members[n])
+        js.cons[k].c.track_done = js.streams[i].cfg.retention != .Limits
+        js.cons[k].c.burst = std.num.max(js.streams[i].cfg.max_msg_size, 0).to_u64()
+    }
+    js.sweep_all(i)
+    js.subscribe(i, mut b)
+    js.streams[i].promised = true
+    js.touch(i)
+    js.commit(now, wall)
+    out.push_byte(',')
+    js.write_stream(i, true, "", .None, .None, mut out, wall)
+}
+
+priv fn JetStream.check_consumer_limits(js: JetStream, i: u64, cfg: StreamConfig) fails { ApiError } {
+    let idle = if cfg.consumer_inactive_threshold_ns != js.streams[i].cfg.consumer_inactive_threshold_ns { cfg.consumer_inactive_threshold_ns } else { 0 }
+    let acks = if cfg.consumer_max_ack_pending != js.streams[i].cfg.consumer_max_ack_pending { cfg.consumer_max_ack_pending } else { 0 }
+    let over = ""
+    for slot in js.members_by_name(i) {
+        let k = js.at(slot)
+        if (idle > 0 && js.cons[k].c.cfg.inactive_threshold_ns > idle) || (acks > 0 && js.cons[k].c.cfg.max_ack_pending > acks) {
+            if over.len() > 0 { over.push(", ") }
+            over.push(js.cons[k].c.cfg.name)
+        }
+    }
+    if over.len() > 0 { fail api_error_with(10069, "change to limits violates consumers: $over") }
+}
+
+priv fn Stream.reconfigure(mut s: Stream) { s.store.reconfigure(s.cfg) }
+
+priv fn JetStream.delete_stream(mut js: JetStream, i: u64, mut b: Broker, now: u64) needs { std.sys.Fs } fails { ApiError } {
+    // Without its settings file the stream is gone, whatever else is left.
+    if js.streams[i].dir.len() > 0 {
+        js.waited = true
+        js.take_away(js.streams[i].dir, "stream.json") catch { e => fail api_error_with(10050, js.disk_error("cannot remove a stream", e)) }
+    }
+    js.unsubscribe(i, mut b)
+    let members = std.mem.take(mut js.streams[i].members)
+    for slot in members { js.drop_consumer(js.at(slot), mut b, now) }
+    js.free_slot(js.streams[i].slot)
+    let _ = js.names.remove(std.bytes.of_str(js.streams[i].cfg.name))
+    if js.streams[i].cfg.storage == .Memory { js.used_memory -= js.streams[i].counted } else { js.used_file -= js.streams[i].counted }
+    let last = js.streams.len_linear() - 1
+    if i != last {
+        js.streams.swap(i, last)
+        js.slots[js.streams[i].slot.to_u64()].at = i.to_u32()
+    }
+    let gone = js.streams.pop_linear() catch { std.NotFound { .. } => return }
+    let Stream { store, dir, .. } = move gone
+    let _ = try store.delete()
+    if dir.len() > 0 { let _ = try std.sys.Fs.remove_tree(dir) }
+}
+
+/// Removes a settings file, which is what ends a stream or a consumer. It fails only while the file is
+/// still there: once it is gone the end has to go on, even if a power loss could bring the file back.
+priv fn JetStream.take_away(mut js: JetStream, dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, name)
+    if (try std.sys.Fs.remove(path)) is .Err(e) { if std.sys.Fs.exists(path) ?? true { fail e.clone() } }
+    if (try sync_dir(dir)) is .Err(e) { js.warnings.push("$path is removed, but a power loss may bring it back: ${e.kind.message()}") }
+}
+
+/// Replaces a settings file. When that fails although the new one is in its place, it counts.
+priv fn JetStream.put_settings(mut js: JetStream, path: str, content: std.bytes.Bytes, sync: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done = if sync { try std.sys.Fs.write_durable(path, content.view_of(), .Stable) } else { try std.sys.Fs.write_atomic(path, content.view_of()) }
+    let .Err(e) = done else { return }
+    let now = try std.sys.Fs.read(path)
+    let there = if now is .Ok(found) { std.slice.eq(found, content.view_of()) } else { false }
+    if !there { fail e.clone() }
+    js.warnings.push("$path is written, but a power loss may bring the old one back: ${e.kind.message()}")
+}
+
+priv fn sync_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? }
+
+/// Indexes of the streams with a subject that meets `filter`, or all, by name.
+priv fn JetStream.streams_by_name(js: JetStream, filter: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for i in 0..js.streams.len_linear() {
+        if filter.len() == 0 { found.push(i) } else {
+            for s in js.streams[i].cfg.subjects {
+                if subjects_collide(filter, s) {
+                    found.push(i)
+                    break
+                }
+            }
+        }
+    }
+    found.sort_by { x, y => std.text.cmp(js.streams[x].cfg.name, js.streams[y].cfg.name) }
+    found
+}
+
+priv fn JetStream.list_streams(mut js: JetStream, body: [u8], full: bool, mut out: std.bytes.Bytes, wall: i64) fails { ApiError } {
+    let offset: u64 = 0
+    let filter = ""
+    if has_json_body(body) {
+        let request = checked(parse_offset_request(body, if full { "JSApiStreamListRequest" } else { "JSApiStreamNamesRequest" }))?
+        offset = std.num.max(request.offset, 0).to_u64()
+        filter = request.subject.clone()
+    }
+    let found = js.streams_by_name(filter)
+    offset = std.num.min(offset, found.len())
+    let limit = if full { LIST_LIMIT } else { NAMES_LIMIT }
+    let end = std.num.min(found.len(), offset + limit)
+    out.push_str(",\"total\":${found.len()},\"offset\":$offset,\"limit\":$limit,\"streams\":")
+    if offset == end && !full {
+        out.push_str("null")
+        return
+    }
+    out.push_byte('[')
+    for n in offset..end {
+        if n > offset { out.push_byte(',') }
+        if full {
+            out.push_byte('{')
+            js.write_stream(found[n], false, "", .None, .None, mut out, wall)
+            out.push_byte('}')
+        } else {
+            write_json_str(mut out, js.streams[found[n]].cfg.name)
+        }
+    }
+    out.push_byte(']')
+}
+
+priv fn JetStream.stream_info(mut js: JetStream, name: str, leader: str, body: [u8], mut out: std.bytes.Bytes, wall: i64) fails { ApiError } {
+    let offset: u64 = 0
+    let details = false
+    let filter = ""
+    if has_json_body(body) {
+        let request = checked(parse_stream_info_request(body))?
+        offset = std.num.max(request.offset, 0).to_u64()
+        details = request.deleted_details
+        filter = request.subjects_filter.clone()
+    }
+    let i = js.find_stream(name)?
+    let deleted: Option<Vec<u64>> = if details { .Some(js.streams[i].store.deleted()) } else { .None }
+    let total: u64 = 0
+    let limit: u64 = 0
+    let subjects: Option<Vec<(str, u64)>> = .None
+    if filter.len() > 0 {
+        let all = js.streams[i].store.subjects(filter)
+        if all.len() > 0 {
+            total = all.len()
+            limit = SUBJECTS_LIMIT
+            all.sort_by { x, y => std.text.cmp(x.0, y.0) }
+            let from = std.num.min(offset, total)
+            let end = std.num.min(total, from + SUBJECTS_LIMIT)
+            subjects = .Some(if from == 0 && end == total { all } else { all.slice(from, end) })
+        } else {
+            offset = 0
+        }
+    } else {
+        offset = 0
+    }
+    out.push_str(",\"total\":$total,\"offset\":$offset,\"limit\":$limit,")
+    js.write_stream(i, true, leader, deleted, subjects, mut out, wall)
+}
+
+priv fn JetStream.purge_stream(mut js: JetStream, name: str, body: [u8], mut out: std.bytes.Bytes, now: u64, wall: i64) needs { std.sys.Fs } fails { ApiError } {
+    let filter = ""
+    let before: u64 = 0
+    let keep: u64 = 0
+    if has_json_body(body) {
+        let request = checked(parse_purge(body))?
+        if request.seq > 0 && request.keep > 0 { fail api_error(10003) }
+        filter = request.filter.clone()
+        before = request.seq
+        keep = request.keep
+    }
+    let i = js.find_stream(name)?
+    if js.streams[i].cfg.sealed { fail api_error(10109) }
+    if js.streams[i].cfg.deny_purge { fail api_error_with(10110, "stream purge not permitted") }
+    let purged = js.streams[i].store.purge(filter, before, keep) catch { e => fail api_error_with(10051, js.disk_error("cannot purge a stream", e)) }
+    js.streams[i].purged.push(filter.clone())
+    js.commit_now(i, now, wall, 10051)?
+    out.push_str(",\"success\":true,\"purged\":$purged")
+}
+
+/// Writes stream `i` at once, for an answer that says it is done.
+priv fn JetStream.commit_now(mut js: JetStream, i: u64, now: u64, wall: i64, code: u32) needs { std.sys.Fs } fails { ApiError } {
+    js.streams[i].promised = true
+    if js.settings.sync_always && js.streams[i].dir.len() > 0 { js.waited = true }
+    js.touch(i)
+    js.commit(now, wall)
+    if js.streams[i].failed.len() > 0 { fail api_error_with(code, js.streams[i].failed) }
+}
+
+priv fn JetStream.delete_message(mut js: JetStream, name: str, body: [u8], mut out: std.bytes.Bytes, now: u64, wall: i64) needs { std.sys.Fs } fails { ApiError } {
+    if is_empty_request(body) { fail api_error(10003) }
+    let request = checked(parse_msg_delete(body))?
+    let i = js.find_stream(name)?
+    if js.streams[i].cfg.sealed { fail api_error(10109) }
+    if js.streams[i].cfg.deny_delete { fail api_error_with(10057, "message delete not permitted") }
+    // The Go file store answers differently for what lies outside of its blocks.
+    let state = js.streams[i].store.state()
+    if js.streams[i].cfg.storage == .File {
+        if request.seq > state.last_seq { fail api_error_with(10057, "stream store EOF") }
+        if request.seq < std.num.max(state.first_seq, 1) { fail api_error_with(10057, "no message found") }
+    }
+    let removed = js.streams[i].store.remove(request.seq) catch { e => fail api_error_with(10057, js.disk_error("cannot remove a message", e)) }
+    if !removed { fail api_error_with(10043, "${request.seq}") }
+    js.commit_now(i, now, wall, 10057)?
+    out.push_str(",\"success\":true")
+}
+
+priv fn JetStream.get_message(mut js: JetStream, name: str, body: [u8], mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { ApiError } {
+    if is_empty_request(body) { fail api_error(10003) }
+    let r = checked(parse_msg_get(body))?
+    let has_last = r.last_by_subj.len() > 0
+    let has_next = r.next_by_subj.len() > 0
+    let has_time = r.start_time is .Some(_)
+    if r.batch > 0 || r.max_bytes > 0 { fail api_error(10003) }
+    if (r.seq > 0 && (has_last || has_time)) || (r.seq == 0 && !has_last && !has_next && !has_time) || (has_time && has_last) || (has_last && has_next) {
+        fail api_error(10003)
+    }
+    let i = js.find_stream(name)?
+    let seq = if r.start_time is .Some(at) { js.streams[i].store.seq_at(at) } else { r.seq }
+    let found = if has_next {
+        js.streams[i].store.next([r.next_by_subj], seq, mut js.msg) is .Some(_)
+    } else if has_last {
+        js.load_last(i, r.last_by_subj)
+    } else {
+        js.streams[i].store.load(seq, mut js.msg)
+    }
+    js.hear(i)
+    if !found { fail api_error(10037) }
+    out.push_str(",\"message\":{\"subject\":")
+    write_json_str(mut out, std.text.from_utf8_lossy(js.msg.subject.view_of()))
+    out.push_str(",\"seq\":${js.msg.seq}")
+    if js.msg.header.len() > 0 && !r.no_hdr { out.push_str(",\"hdrs\":\"${std.enc.base64_str(js.msg.header.view_of(), .Standard)}\"") }
+    if js.msg.payload.len() > 0 { out.push_str(",\"data\":\"${std.enc.base64_str(js.msg.payload.view_of(), .Standard)}\"") }
+    out.push_str(",\"time\":\"")
+    write_time(mut out, js.msg.time)
+    out.push_str("\"}")
+}
+
+/// Loads the last message that matches `filter`.
+priv fn JetStream.load_last(mut js: JetStream, i: u64, filter: str) -> bool needs { std.sys.Fs } {
+    if js.last_of(i, filter) is .Some(seq) { js.streams[i].store.load(seq, mut js.msg) } else { false }
+}
+
+// Consumers
+
+/// What a stream's `filters` point to: a consumer that wants the subject.
+@derive(Copy)
+priv struct Want {
+    consumer: u32
+    place: Place
+}
+
+/// A consumer with what the engine keeps for it.
+priv linear struct Cons {
+    c: Consumer
+    slot: u32
+    /// Slot of its stream.
+    stream: u32
+    /// Its files without their endings; empty when it lives in memory only.
+    path: str
+    /// One, if it has files.
+    journal: Vec<Journal>
+    subs: Vec<u32>
+    wants: Vec<u32>
+    /// In `ready`, in `touched`, in `unsynced`.
+    queued: bool = false
+    touched: bool = false
+    unsynced: bool = false
+    /// The earliest timer set for `deliver`, and the valid one for inactivity.
+    armed: u64 = NEVER
+    idle_at: u64 = NEVER
+    /// Write the whole state next, for an earlier record was lost.
+    rewrite: bool = false
+    failed: str = ""
+    /// A client waits for the confirmation of an ack.
+    promised: bool = false
+    /// The server chose its name, which Go leaves out of the settings it shows.
+    unnamed: bool = false
+    write_told: Told = Told {}
+    /// Its settings file may not be on the disk yet.
+    unsaved: bool = false
+    /// Its state went back behind a lost end of the stream, or its journal is damaged: the stream takes
+    /// nothing until that is on the disk, or numbers used again would count as done.
+    behind: bool = false
+    /// Arrival times of what waits for it in lanes, and the connections that used it last.
+    signs: std.VecDeque<u64>
+    users: std.SecureMap<u64, u64>
+    users_look: u64 = USERS_LOOK
+    last_user: u64 = 0
+}
+
+/// How long nobody may use it before it is deleted, 0 for ever. Go gives pull consumers up to a
+/// second more, so that a client which renews at the last moment is not late.
+priv fn Cons.patience(one: Cons) -> u64 {
+    let limit = one.c.cfg.inactive_threshold_ns
+    if limit <= 0 { return 0 }
+    let exact = if one.c.cfg.durable.len() == 0 { limit != 5_000_000_000 } else { true }
+    if one.c.cfg.deliver_subject.len() > 0 && exact { return limit.to_u64() }
+    plus(limit.to_u64(), (100 + one.slot.to_u64() * 389 % 900) * 1_000_000)
+}
+
+/// Messages of an interest or work queue stream to look at again: do consumers still need them?
+@derive(Copy)
+priv struct Sweep {
+    /// Tag of the stream.
+    stream: u64
+    from: u64
+    to: u64
+}
+
+/// A confirmation that an ack is recorded.
+priv struct Confirm {
+    consumer: u32
+    to: Vec<u8>
+}
+
+priv const SWEEP_MOST: u64 = 4096
+priv const INTEREST_MOST: u64 = 256
+priv const JOURNAL_MOST: u64 = 262_144
+
+priv fn Stream.want(mut s: Stream, slot: u32, filter: [u8], mut ids: Vec<u32>) {
+    let id = match (try s.free_wants.pop()) {
+        .Ok(n) => n
+        .Err(_) => {
+            s.wants.push(Want { consumer: slot, place: Place { node: 0, pos: 0 } })
+            (s.wants.len() - 1).to_u32()
+        }
+    }
+    if s.filters.insert(filter, b"", id) is .Some(place) {
+        s.wants[id.to_u64()] = Want { consumer: slot, place }
+        ids.push(id)
+    } else {
+        s.free_wants.push(id)
+    }
+}
+
+priv fn Stream.unwant(mut s: Stream, ids: Vec<u32>) {
+    for id in ids {
+        let place = s.wants[id.to_u64()].place
+        if s.filters.remove(place, b"") is .Some(moved) { s.wants[moved.to_u64()].place = place }
+        s.free_wants.push(id)
+    }
+}
+
+priv fn Stream.drop_member(mut s: Stream, slot: u32) { s.members.retain { m => m != slot } }
+
+priv fn JetStream.at(js: JetStream, slot: u32) -> u64 { js.slots[slot.to_u64()].at.to_u64() }
+
+priv fn JetStream.new_slot(mut js: JetStream, at: u64) -> u32 {
+    let slot = match (try js.free_slots.pop()) {
+        .Ok(s) => s
+        .Err(_) => {
+            js.slots.push(Slot { gen: 0, at: 0, live: false })
+            (js.slots.len() - 1).to_u32()
+        }
+    }
+    js.slots[slot.to_u64()] = Slot { gen: (js.slots[slot.to_u64()].gen + 1) & 0xFFFFFF, at: at.to_u32(), live: true }
+    slot
+}
+
+priv fn JetStream.free_slot(mut js: JetStream, slot: u32) {
+    js.slots[slot.to_u64()].live = false
+    js.freed.push(slot)
+}
+
+priv fn JetStream.make_ready(mut js: JetStream, k: u64) {
+    if !js.cons[k].queued {
+        js.cons[k].queued = true
+        js.ready.push(js.cons[k].slot)
+    }
+}
+
+/// Notes that the consumer may have something for its journal, or acks to act upon.
+priv fn JetStream.touch_consumer(mut js: JetStream, k: u64) {
+    if !js.cons[k].touched {
+        js.cons[k].touched = true
+        js.touched.push(js.cons[k].slot)
+    }
+}
+
+/// Tells the consumers that want `subject` of the new message `seq`.
+priv fn JetStream.offer(mut js: JetStream, i: u64, subject: [u8], seq: u64) {
+    if js.streams[i].members.len() == 0 { return }
+    let found = js.streams[i].filters.find(subject)
+    for n in 0..js.streams[i].filters.results[found].plain.len() {
+        let want = js.streams[i].filters.results[found].plain[n].to_u64()
+        let k = js.at(js.streams[i].wants[want].consumer)
+        js.cons[k].c.appended(seq)
+        js.make_ready(k)
+    }
+}
+
+/// Whether some consumer wants messages on `subject`.
+priv fn JetStream.is_wanted(mut js: JetStream, i: u64, subject: [u8]) -> bool {
+    if js.streams[i].members.len() == 0 { return false }
+    let found = js.streams[i].filters.find(subject)
+    js.streams[i].filters.results[found].plain.len() > 0
+}
+
+/// Whether retention lets go of message `seq`: nobody needs it any more. A work queue keeps what no
+/// consumer wants yet.
+priv fn JetStream.is_settled(mut js: JetStream, i: u64, seq: u64) -> bool {
+    js.scratch.clear()
+    js.scratch.push_bytes(js.streams[i].store.subject_of(seq))
+    let found = js.streams[i].filters.find(js.scratch.view_of())
+    let count = js.streams[i].filters.results[found].plain.len()
+    for n in 0..count {
+        let want = js.streams[i].filters.results[found].plain[n].to_u64()
+        if js.cons[js.at(js.streams[i].wants[want].consumer)].c.needs(seq) { return false }
+    }
+    count > 0 || js.streams[i].cfg.retention == .Interest
+}
+
+/// Looks at every message of the stream again.
+priv fn JetStream.sweep_all(mut js: JetStream, i: u64) {
+    if js.streams[i].cfg.retention == .Limits || js.streams[i].hold { return }
+    js.sweeps.push(Sweep { stream: js.tag(js.streams[i].slot, FOR_STREAM), from: 0, to: std.u64.MAX })
+}
+
+/// Turns what consumers are done with into sweeps.
+priv fn JetStream.collect_done(mut js: JetStream) {
+    for n in 0..js.touched.len() {
+        let slot = js.touched[n]
+        if !js.slots[slot.to_u64()].live { continue }
+        let k = js.at(slot)
+        if !js.cons[k].touched || !js.cons[k].c.track_done { continue }
+        js.done.clear()
+        js.cons[k].c.take_done(mut js.done)
+        if js.done.len() == 0 { continue }
+        let stream = js.tag(js.cons[k].stream, FOR_STREAM)
+        for range in js.done { js.sweeps.push(Sweep { stream, from: range.0, to: range.1 }) }
+    }
+}
+
+/// Removes settled messages, a bounded number at a time.
+priv fn JetStream.run_sweeps(mut js: JetStream) needs { std.sys.Fs } {
+    let left = SWEEP_MOST
+    while js.sweeps.len() > 0 && left > 0 {
+        let top = js.sweeps.len() - 1
+        let s = js.sweeps[top]
+        let next: Option<u64> = .None
+        let stream: u64 = 0
+        if js.stream_of(s.stream) is .Some(i) {
+            stream = i
+            if js.streams[i].cfg.retention != .Limits && !js.streams[i].hold {
+                next = if js.streams[i].store.exists(s.from) { .Some(s.from) } else if s.from == s.to { .None } else { js.streams[i].store.next_seq([], s.from) }
+            }
+        }
+        let seq = next ?? std.u64.MAX
+        if seq == std.u64.MAX || seq > s.to {
+            js.sweeps.truncate(top)
+            continue
+        }
+        left -= 1
+        let over = seq == s.to
+        js.sweeps[top].from = seq + 1
+        if js.is_settled(stream, seq) {
+            if (try js.streams[stream].store.remove(seq)) is .Err(_) {
+                js.streams[stream].recheck = true
+                over = true
+            }
+            js.touch(stream)
+        }
+        if over { js.sweeps.truncate(top) }
+    }
+}
+
+/// Tells the consumers of stream `i` what its last commit took away.
+priv fn JetStream.tell_gone(mut js: JetStream, i: u64) needs { std.sys.Fs } {
+    let gone = js.streams[i].store.take_gone()
+    let purged = std.mem.take(mut js.streams[i].purged)
+    if gone.len() == 0 && purged.len() == 0 { return }
+    for n in 0..js.streams[i].members.len() {
+        let k = js.at(js.streams[i].members[n])
+        for range in gone { js.cons[k].c.removed(range.from, range.to) }
+        for subject in purged { js.cons[k].c.purged(mut js.streams[i].store, subject) }
+        js.make_ready(k)
+    }
+}
+
+/// Lets consumers deliver until enough is queued for the clients. The others keep their place.
+priv fn JetStream.deliver(mut js: JetStream, mut b: Broker, now: u64, wall: i64) needs { std.sys.Fs } {
+    let list = std.mem.take(mut js.ready)
+    let full = false
+    for slot in list {
+        if !js.slots[slot.to_u64()].live { continue }
+        let k = js.at(slot)
+        if full {
+            js.ready.push(slot)
+            continue
+        }
+        js.cons[k].queued = false
+        js.touch_consumer(k)
+        let i = js.at(js.cons[k].stream)
+        let committed = js.streams[i].committed
+        js.cons[k].c.heard = js.heard(k, mut b, now)
+        full = js.cons[k].c.deliver(mut js.streams[i].store, mut b, now, wall, committed)
+        js.hear(i)
+        if full { js.again.push(slot) } else { js.arm(k, now) }
+    }
+    // The one that filled the queue goes behind those it kept waiting.
+    let again = std.mem.take(mut js.again)
+    for slot in again { js.make_ready(js.at(slot)) }
+}
+
+priv fn JetStream.set_timer(mut js: JetStream, at: u64, tag: u64) { js.timers.push(std.Reverse.new((at, tag))) }
+
+priv fn JetStream.arm(mut js: JetStream, k: u64, now: u64) {
+    let at = js.cons[k].c.wake_at()
+    if js.cons[k].c.heard != NEVER { at = std.num.min(at, now + HOLD_LOOK) }
+    if at < js.cons[k].armed {
+        js.cons[k].armed = at
+        js.set_timer(at, js.tag(js.cons[k].slot, FOR_DELIVER))
+    }
+}
+
+priv fn JetStream.arm_idle(mut js: JetStream, k: u64, at: u64) {
+    js.cons[k].idle_at = at
+    js.set_timer(at, js.tag(js.cons[k].slot, FOR_IDLE))
+}
+
+priv fn JetStream.run_timers(mut js: JetStream, mut b: Broker, now: u64, wall: i64) needs { std.sys.Fs } {
+    js.waited = false
+    while js.timers.peek_cloned() is .Some(top) {
+        let (at, tag) = top.into_inner()
+        if at > now || js.waited { break }
+        let _ = js.timers.pop()
+        if tag == FOR_SYNC {
+            js.sync_set = false
+            let list = std.mem.take(mut js.unsynced)
+            for t in list { js.syncing.push(t) }
+            continue
+        }
+        let .Some(n) = js.stream_of(tag) else { continue }
+        match tag & 0xFF {
+            FOR_DELIVER => {
+                js.cons[n].armed = NEVER
+                js.make_ready(n)
+            }
+            FOR_IDLE => { if js.cons[n].idle_at == at { js.check_idle(n, mut b, now) } }
+            _ => {
+                js.streams[n].armed = NEVER
+                if js.streams[n].recheck {
+                    js.streams[n].recheck = false
+                    js.sweep_all(n)
+                }
+                js.touch(n)
+            }
+        }
+    }
+}
+
+/// Deletes a consumer nobody used for its `inactive_threshold`.
+priv fn JetStream.check_idle(mut js: JetStream, k: u64, mut b: Broker, now: u64) needs { std.sys.Fs } {
+    let limit = js.cons[k].patience()
+    js.cons[k].idle_at = NEVER
+    if limit == 0 { return }
+    let due = plus(js.cons[k].c.idle_since(mut b, now) ?? now, limit)
+    if due > now {
+        js.arm_idle(k, due)
+        return
+    }
+    if due > js.heard(k, mut b, now) {
+        js.arm_idle(k, now + HOLD_LOOK)
+        return
+    }
+    if (try js.remove_consumer(k, mut b, now)) is .Err(e) {
+        js.warnings.push("cannot remove an inactive consumer: ${e.path}: ${e.kind.message()}")
+        js.arm_idle(k, plus(now, limit))
+    }
+}
+
+/// Looks again who listens to push consumers, some of them in each turn.
+priv fn JetStream.watch_interest(mut js: JetStream, mut b: Broker, now: u64) {
+    if js.interest_seen != b.interest_version {
+        js.interest_seen = b.interest_version
+        js.push_left = js.pushes.len()
+    }
+    let count = std.num.min(std.num.min(js.push_left, js.pushes.len()), INTEREST_MOST)
+    js.push_left = if js.pushes.len() == 0 { 0 } else { js.push_left - count }
+    for _ in 0..count {
+        js.push_at = (js.push_at + 1) % js.pushes.len()
+        let k = js.at(js.pushes[js.push_at])
+        js.cons[k].c.interest(mut b, now)
+        js.make_ready(k)
+    }
+}
+
+/// Writes the journals of the consumers that changed, then confirms the acks that asked for it.
+priv fn JetStream.commit_consumers(mut js: JetStream, mut b: Broker, now: u64) needs { std.sys.Fs } {
+    let list = std.mem.take(mut js.touched)
+    for slot in list {
+        if !js.slots[slot.to_u64()].live { continue }
+        let k = js.at(slot)
+        if !js.cons[k].touched { continue }
+        js.cons[k].touched = false
+        let sync = js.settings.sync_always && js.cons[k].promised
+        js.cons[k].promised = false
+        js.commit_consumer(k, sync)
+        if js.cons[k].journal.len_linear() > 0 && !sync && !js.cons[k].unsynced {
+            js.cons[k].unsynced = true
+            js.sync_later(js.tag(slot, FOR_DELIVER), now)
+        }
+    }
+    let confirms = std.mem.take(mut js.confirms)
+    for a in confirms {
+        if js.slots[a.consumer.to_u64()].live && js.cons[js.at(a.consumer)].failed.len() > 0 { continue }
+        let _ = b.send(a.to.view_of(), a.to.view_of(), b"", b"", b"", now)
+    }
+}
+
+/// With `sync` its stream goes to the disk first: a journal must not know more messages than are there.
+priv fn JetStream.commit_consumer(mut js: JetStream, k: u64, sync: bool) needs { std.sys.Fs } {
+    js.events.clear()
+    js.cons[k].c.take_events(mut js.events)
+    if js.cons[k].journal.len_linear() == 0 { return }
+    if js.events.len() == 0 && !js.cons[k].rewrite && !sync { return }
+    if sync {
+        let i = js.at(js.cons[k].stream)
+        if (try js.streams[i].store.commit(true)) is .Err(e) {
+            js.fail_batch(i, e)
+            js.cons[k].rewrite = true
+            js.cons[k].failed = js.streams[i].failed.clone()
+            return
+        }
+    }
+    let done = try {
+        if js.cons[k].rewrite || js.cons[k].journal[0].size() > JOURNAL_MOST {
+            let all = js.cons[k].c.snapshot()
+            js.cons[k].journal[0].rewrite(all.view_of(), sync)?
+        } else {
+            for record in js.events { js.cons[k].journal[0].append(record.view_of()) }
+            js.cons[k].journal[0].commit(sync)?
+        }
+    }
+    match done {
+        .Ok(_) => {
+            js.cons[k].rewrite = false
+            js.cons[k].failed = ""
+            if sync { js.cons[k].behind = false }
+        }
+        .Err(e) => {
+            if js.cons[k].write_told.is_due(js.turned_at) { js.warnings.push("cannot write the state of consumer ${js.cons[k].c.stream} > ${js.cons[k].c.cfg.name}: ${cause(e)}") }
+            js.cons[k].rewrite = true
+            js.cons[k].failed = e.kind.message()
+        }
+    }
+}
+
+/// Has the data behind `tag` brought to the disk at the next interval.
+priv fn JetStream.sync_later(mut js: JetStream, tag: u64, now: u64) {
+    js.unsynced.push(tag)
+    if !js.sync_set {
+        js.sync_set = true
+        js.set_timer(plus(now, if js.settings.sync_always { SECOND } else { js.settings.sync_interval_ns }), FOR_SYNC)
+    }
+}
+
+/// Brings one stream or consumer to the disk: each may take a while, and clients wait.
+priv fn JetStream.sync_one(mut js: JetStream) needs { std.sys.Fs } {
+    let tag = js.syncing.pop() catch { _ => return }
+    let .Some(n) = js.stream_of(tag) else { return }
+    if tag & 0xFF == FOR_DELIVER {
+        js.cons[n].unsynced = false
+        js.commit_consumer(n, true)
+        if js.cons[n].unsaved {
+            match (try js.save_consumer(js.cons[n].path, js.cons[n].c.created, js.cons[n].c.cfg, true)) {
+                .Ok(_) => { js.cons[n].unsaved = false }
+                .Err(e) => js.warnings.push("cannot write the settings of consumer ${js.cons[n].c.stream} > ${js.cons[n].c.cfg.name}: ${e.description}")
+            }
+        }
+        return
+    }
+    js.streams[n].unsynced = false
+    if (try js.streams[n].store.commit(true)) is .Err(e) { js.fail_batch(n, e) }
+    js.hear(n)
+}
+
+/// The filters of a consumer; none means every subject.
+priv fn filter_list(cfg: ConsumerConfig) -> Vec<str> {
+    if cfg.filter_subject.len() > 0 { [cfg.filter_subject.clone()] } else { cfg.filter_subjects.clone() }
+}
+
+priv fn JetStream.add_wants(mut js: JetStream, k: u64) {
+    let i = js.at(js.cons[k].stream)
+    let slot = js.cons[k].slot
+    let filters = filter_list(js.cons[k].c.cfg)
+    let ids: Vec<u32> = []
+    if filters.len() == 0 { js.streams[i].want(slot, b">", mut ids) }
+    for f in filters { js.streams[i].want(slot, f, mut ids) }
+    js.cons[k].wants = move ids
+}
+
+priv fn JetStream.drop_wants(mut js: JetStream, k: u64) {
+    let ids = std.mem.take(mut js.cons[k].wants)
+    js.streams[js.at(js.cons[k].stream)].unwant(ids)
+}
+
+/// Adds a finished consumer to stream `i` and subscribes to what clients send it.
+priv fn JetStream.adopt_consumer(mut js: JetStream, i: u64, move c: Consumer, path: str, move journal: Vec<Journal>, mut b: Broker, now: u64) -> u64 {
+    let k = js.cons.len_linear()
+    let slot = js.new_slot(k)
+    let stream = c.stream.clone()
+    let name = c.cfg.name.clone()
+    let push = c.cfg.deliver_subject.len() > 0
+    let acks = c.cfg.ack_policy != .None
+    let flow = c.cfg.flow_control
+    js.consumer_names.insert(std.bytes.of_str("$stream.$name"), slot)
+    js.cons.push_linear(Cons { c, slot, stream: js.streams[i].slot, path: path.clone(), journal, subs: [], wants: [], signs: std.VecDeque.new(), users: std.SecureMap.with_key(js.key) })
+    js.cons[k].c.track_done = js.streams[i].cfg.retention != .Limits
+    js.cons[k].c.burst = std.num.max(js.streams[i].cfg.max_msg_size, 0).to_u64()
+    js.streams[i].members.push(slot)
+    js.add_wants(k)
+
+    let lines: Vec<(str, u64)> = []
+    // A push consumer turns requests away with a reason of its own.
+    lines.push(("$$JS.API.CONSUMER.MSG.NEXT.$stream.$name", FOR_NEXT))
+    if push { js.pushes.push(slot) }
+    if acks {
+        lines.push(("$$JS.ACK.$stream.$name.*.*.*.*.*", FOR_ACK))
+        lines.push(("$$JS.ACK._.$ACCOUNT_TOKEN.$stream.$name.*.*.*.*.>", FOR_ACK_NEW))
+    }
+    if flow {
+        lines.push(("$$JS.FC.$stream.$name.*", FOR_FLOW))
+        lines.push(("$$JS.FC._.$ACCOUNT_TOKEN.$stream.$name.*", FOR_FLOW))
+    }
+    for line in lines { if b.listen(line.0, js.tag(slot, line.1)) is .Some(id) { js.cons[k].subs.push(id) } }
+    js.cons[k].c.interest(mut b, now)
+    let limit = js.cons[k].patience()
+    if limit > 0 { js.arm_idle(k, plus(now, limit)) }
+    js.make_ready(k)
+    js.touch_consumer(k)
+    k
+}
+
+/// Deletes a consumer. Without its settings file it is gone, whatever else is left.
+priv fn JetStream.remove_consumer(mut js: JetStream, k: u64, mut b: Broker, now: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let i = js.at(js.cons[k].stream)
+    if js.cons[k].path.len() > 0 {
+        js.waited = true
+        js.take_away(std.path.join(js.streams[i].dir, "consumers"), "${safe_name(js.cons[k].c.cfg.name)}.json")?
+    }
+    let slot = js.cons[k].slot
+    js.streams[i].drop_member(slot)
+    js.drop_consumer(k, mut b, now)
+    if js.streams[i].cfg.retention == .Interest { js.sweep_all(i) }
+}
+
+/// Forgets consumer `k` and removes its journal.
+priv fn JetStream.drop_consumer(mut js: JetStream, k: u64, mut b: Broker, now: u64) needs { std.sys.Fs } {
+    js.cons[k].c.end(mut b, .Deleted, now)
+    for id in js.cons[k].subs { b.unlisten(id) }
+    js.drop_wants(k)
+    let slot = js.cons[k].slot
+    js.pushes.retain { p => p != slot }
+    js.push_left = std.num.min(js.push_left, js.pushes.len())
+    let _ = js.consumer_names.remove(std.bytes.of_str("${js.cons[k].c.stream}.${js.cons[k].c.cfg.name}"))
+    js.free_slot(slot)
+    let last = js.cons.len_linear() - 1
+    if k != last {
+        js.cons.swap(k, last)
+        js.slots[js.cons[k].slot.to_u64()].at = k.to_u32()
+    }
+    let gone = js.cons.pop_linear() catch { std.NotFound { .. } => return }
+    let Cons { path, journal, .. } = move gone
+    for j in move journal { j.close_quiet() }
+    if path.len() > 0 { let _ = try std.sys.Fs.remove("$path.log") }
+}
+
+priv fn JetStream.find_consumer(js: JetStream, stream: str, name: str) -> u64 fails { ApiError } {
+    let _ = js.find_stream(stream)?
+    if js.consumer_names.index_of_slice_opt("$stream.$name") is .Some(n) {
+        js.at(js.consumer_names.values_view()[n])
+    } else {
+        fail api_error(JS_CONSUMER_NOT_FOUND)
+    }
+}
+
+priv fn consumer_file(created: i64, cfg: ConsumerConfig) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    write_time(mut out, created)
+    out.push_byte('\n')
+    write_consumer_config(mut out, cfg, false)
+    out
+}
+
+priv fn JetStream.save_consumer(mut js: JetStream, path: str, created: i64, cfg: ConsumerConfig, sync: bool) needs { std.sys.Fs } fails { ApiError } {
+    js.put_settings("$path.json", consumer_file(created, cfg), sync) catch { e => fail api_error_with(JS_CONSUMER_STORE_FAILED, js.disk_error("cannot write a consumer", e)) }
+}
+
+/// Whether no other consumer of the work queue `i` has a filter that meets one of `filters`.
+priv fn JetStream.is_partition(js: JetStream, i: u64, name: str, filters: Vec<str>) -> bool {
+    for slot in js.streams[i].members {
+        let k = js.at(slot)
+        if js.cons[k].c.cfg.name == name { continue }
+        let others = filter_list(js.cons[k].c.cfg)
+        if others.len() == 0 || some_collide(filters, others) { return false }
+    }
+    true
+}
+
+priv fn JetStream.new_name(mut js: JetStream, stream: str) -> str {
+    loop {
+        let name = ""
+        let n = js.random.next()
+        for _ in 0..8 {
+            name.push(DIGITS62[n % 62..n % 62 + 1])
+            n = n / 62
+        }
+        if js.consumer_names.index_of_slice_opt("$stream.$name").is_none() { return name }
+    }
+}
+
+/// `CONSUMER.CREATE.<stream>`, `CONSUMER.CREATE.<stream>.<name>[.<filter>]` and the older
+/// `CONSUMER.DURABLE.CREATE.<stream>.<name>`; `t` is the subject cut at its dots.
+priv fn JetStream.create_consumer(mut js: JetStream, t: Vec<str>, body: [u8], mut out: std.bytes.Bytes, mut b: Broker, now: u64, wall: i64) needs { std.sys.Fs } fails { ApiError } {
+    let request = checked(parse_consumer_request(body))?
+    let old_durable = t[3] == "DURABLE"
+    let stream = if old_durable { t[5].clone() } else { t[4].clone() }
+    let name = if old_durable { t[6].clone() } else if t.len() > 5 { t[5].clone() } else { request.cfg.name.clone() }
+    if stream != request.stream { fail api_error(JS_STREAM_MISMATCH) }
+    if name.contains("\\") || name.contains("/") { fail api_error(JS_CONSUMER_NAME_CONTAINS_PATH_SEPARATORS) }
+    if old_durable && request.cfg.durable.len() == 0 { fail api_error(JS_CONSUMER_DURABLE_NAME_NOT_SET) }
+    if t.len() > 5 {
+        if request.cfg.durable.len() > 0 && request.cfg.durable != name { fail api_error(JS_CONSUMER_DURABLE_NAME_NOT_MATCH_SUBJECT) }
+        request.cfg.name = name.clone()
+    } else if request.cfg.durable.len() > 0 {
+        fail api_error(JS_CONSUMER_EPHEMERAL_WITH_DURABLE_NAME)
+    }
+    if !old_durable && t.len() > 6 {
+        let filter = t[6].clone()
+        for n in 7..t.len() { filter.push(".${t[n]}") }
+        if request.cfg.filter_subjects.len() > 0 { fail api_error(JS_CONSUMER_MULTIPLE_FILTERS_NOT_ALLOWED) }
+        if request.cfg.filter_subject != filter { fail api_error(JS_CONSUMER_CREATE_FILTER_SUBJECT_MISMATCH) }
+    }
+
+    let i = js.find_stream(stream)?
+    let known = (try js.find_consumer(stream, name)).ok()
+    // Only a pause request changes the pause of a consumer that exists.
+    if known is .Some(k) { request.cfg.pause_until = js.cons[k].c.cfg.pause_until }
+    checked(check_consumer(mut request.cfg, js.streams[i].cfg, request.pedantic))?
+    let cfg = std.mem.replace(mut request.cfg, ConsumerConfig {})
+    let filters = filter_list(cfg)
+    let queue = js.streams[i].cfg.retention == .WorkQueue
+
+    let k: u64 = 0
+    if known is .Some(old) {
+        k = old
+        let same = same_consumer_config(js.cons[k].c.cfg, cfg)
+        if request.action == .Create && !same { fail api_error(JS_CONSUMER_ALREADY_EXISTS) }
+        if queue {
+            if filters.len() == 0 && js.streams[i].members.len() > 1 { fail api_error(JS_CONSUMER_WQ_MULTIPLE_UNFILTERED) }
+            if !js.is_partition(i, name, filters) { fail api_error(JS_CONSUMER_WQ_CONSUMER_NOT_UNIQUE) }
+        }
+        if !same { js.change_consumer(k, move cfg, mut b, now, wall)? }
+    } else {
+        if request.action == .Update { fail api_error(JS_CONSUMER_DOES_NOT_EXIST) }
+        let most = js.streams[i].cfg.max_consumers
+        if js.streams[i].members.len() >= if most > 0 { most.to_u64() } else { DEFAULT_MAX_CONSUMERS } { fail api_error(JS_MAXIMUM_CONSUMERS_LIMIT) }
+        if queue {
+            if cfg.ack_policy != .Explicit { fail api_error(JS_CONSUMER_WQ_REQUIRES_EXPLICIT_ACK) }
+            if cfg.deliver_policy != .All { fail api_error(JS_CONSUMER_WQ_CONSUMER_NOT_DELIVER_ALL) }
+            if js.streams[i].members.len() > 0 {
+                if filters.len() == 0 { fail api_error(JS_CONSUMER_WQ_MULTIPLE_UNFILTERED) }
+                if !js.is_partition(i, name, filters) { fail api_error(JS_CONSUMER_WQ_CONSUMER_NOT_UNIQUE) }
+            }
+        }
+        let unnamed = cfg.name.len() == 0
+        if unnamed { cfg.name = js.new_name(stream) }
+        k = js.start_consumer(i, move cfg, mut b, now, wall)?
+        js.cons[k].unnamed = unnamed
+    }
+    js.write_consumer(k, true, true, mut out, mut b, now, wall)
+}
+
+priv fn JetStream.start_consumer(mut js: JetStream, i: u64, move cfg: ConsumerConfig, mut b: Broker, now: u64, wall: i64) -> u64 needs { std.sys.Fs } fails { ApiError } {
+    let durable = cfg.durable.len() > 0
+    let path = if js.streams[i].dir.len() > 0 && !cfg.mem_storage {
+        std.path.join(std.path.join(js.streams[i].dir, "consumers"), safe_name(cfg.name))
+    } else { "" }
+    let seed = js.random.next()
+    let stream = js.streams[i].cfg.name.clone()
+    let c = Consumer.new(move cfg, stream, mut js.streams[i].store, now, wall, seed)
+    let journal: Vec<Journal> = Vec.new_linear()
+    if path.len() > 0 {
+        js.waited = true
+        if std.sys.Fs.exists("$path.json") ?? true {
+            for j in move journal { j.close_quiet() }
+            js.warnings.push("cannot create a consumer: $path.json holds one that could not be recovered")
+            fail api_error_with(10012, "error creating store for consumer")
+        }
+        // The settings file comes last: a consumer exists once it is there.
+        js.events.clear()
+        c.take_events(mut js.events)
+        let opened = try {
+            if std.sys.Fs.exists("$path.log")? { std.sys.Fs.remove("$path.log")? }
+            let none: Vec<Vec<u8>> = []
+            Journal.open("$path.log", mut none)?
+        }
+        match move opened {
+            .Ok(j) => journal.push_linear(move j)
+            .Err(e) => {
+                for j in move journal { j.close_quiet() }
+                fail api_error_with(10012, "error creating store for consumer")
+            }
+        }
+        for record in js.events { journal[0].append(record.view_of()) }
+        let sync = durable || js.settings.sync_always
+        let why = ""
+        if (try journal[0].commit(sync)) is .Err(e) {
+            why = "${e.path}: ${e.kind.message()}"
+        } else if (try js.save_consumer(path, c.created, c.cfg, sync)) is .Err(e) {
+            why = e.description.clone()
+        }
+        if why.len() > 0 {
+            for j in move journal { j.close_quiet() }
+            let _ = try std.sys.Fs.remove("$path.json")
+            if !(std.sys.Fs.exists("$path.json") ?? true) { let _ = try std.sys.Fs.remove("$path.log") }
+            js.warnings.push("cannot create a consumer: $why")
+            fail api_error_with(10012, "error creating store for consumer")
+        }
+    }
+    let k = js.adopt_consumer(i, move c, path, move journal, mut b, now)
+    js.cons[k].unsaved = path.len() > 0 && !durable && !js.settings.sync_always
+    k
+}
+
+priv fn JetStream.change_consumer(mut js: JetStream, k: u64, move cfg: ConsumerConfig, mut b: Broker, now: u64, wall: i64) needs { std.sys.Fs } fails { ApiError } {
+    let bound = js.cons[k].c.cfg.deliver_subject.len() > 0 && b.is_subscribed(js.cons[k].c.cfg.deliver_subject, js.cons[k].c.cfg.deliver_group)
+    checked(check_consumer_update(js.cons[k].c.cfg, cfg, bound))?
+    js.apply_consumer(k, move cfg, mut b, now, wall)?
+}
+
+/// Stores new settings and puts them to work.
+priv fn JetStream.apply_consumer(mut js: JetStream, k: u64, move cfg: ConsumerConfig, mut b: Broker, now: u64, wall: i64) needs { std.sys.Fs } fails { ApiError } {
+    js.waited = js.cons[k].path.len() > 0
+    if js.waited {
+        let sync = cfg.durable.len() > 0 || js.settings.sync_always
+        js.save_consumer(js.cons[k].path, js.cons[k].c.created, cfg, sync)?
+        js.cons[k].unsaved = !sync
+    }
+    let i = js.at(js.cons[k].stream)
+    let filters_change = filter_list(cfg) != filter_list(js.cons[k].c.cfg)
+    if filters_change { js.drop_wants(k) }
+    js.cons[k].c.update(move cfg, mut js.streams[i].store, now, wall)
+    if filters_change {
+        js.add_wants(k)
+        if js.streams[i].cfg.retention == .Interest { js.sweep_all(i) }
+    }
+    js.cons[k].c.interest(mut b, now)
+    let limit = js.cons[k].patience()
+    if limit > 0 { js.arm_idle(k, plus(now, limit)) } else { js.cons[k].idle_at = NEVER }
+    js.touch_consumer(k)
+    js.make_ready(k)
+}
+
+priv fn write_place(mut out: std.bytes.Bytes, name: str, at: Position, last: Option<i64>) {
+    out.push_str(",\"$name\":{\"consumer_seq\":${at.consumer},\"stream_seq\":${at.stream}")
+    if last is .Some(time) {
+        out.push_str(",\"last_active\":\"")
+        write_time(mut out, time)
+        out.push_byte('"')
+    }
+    out.push_byte('}')
+}
+
+/// Go's `ConsumerInfo`, with a comma in front of every field.
+priv fn JetStream.write_consumer(mut js: JetStream, k: u64, config: bool, dynamic: bool, mut out: std.bytes.Bytes, mut b: Broker, now: u64, wall: i64) needs { std.sys.Fs } {
+    let i = js.at(js.cons[k].stream)
+    let s = js.cons[k].c.info(mut js.streams[i].store, mut b, now, wall)
+    out.push_str(",\"stream_name\":")
+    write_json_str(mut out, js.cons[k].c.stream)
+    out.push_str(",\"name\":")
+    write_json_str(mut out, js.cons[k].c.cfg.name)
+    out.push_str(",\"created\":\"")
+    write_time(mut out, js.cons[k].c.created)
+    out.push_byte('"')
+    if config {
+        out.push_str(",\"config\":")
+        if js.cons[k].unnamed {
+            let shown = js.cons[k].c.cfg.clone()
+            shown.name = ""
+            write_consumer_config(mut out, shown, dynamic)
+        } else {
+            write_consumer_config(mut out, js.cons[k].c.cfg, dynamic)
+        }
+    }
+    write_place(mut out, "delivered", s.delivered, s.last_delivery)
+    write_place(mut out, "ack_floor", s.ack_floor, s.last_ack)
+    out.push_str(",\"num_ack_pending\":${s.num_ack_pending},\"num_redelivered\":${s.num_redelivered},\"num_waiting\":${s.num_waiting},\"num_pending\":${s.num_pending}")
+    if s.push_bound { out.push_str(",\"push_bound\":true") }
+    if s.paused { out.push_str(",\"paused\":true,\"pause_remaining\":${s.pause_remaining_ns}") }
+    out.push_str(",\"ts\":\"")
+    write_time(mut out, wall)
+    out.push_byte('"')
+}
+
+/// Slots of the consumers of stream `i`, by name.
+priv fn JetStream.members_by_name(js: JetStream, i: u64) -> Vec<u32> {
+    let found = js.streams[i].members.clone()
+    found.sort_by { x, y => std.text.cmp(js.cons[js.at(x)].c.cfg.name, js.cons[js.at(y)].c.cfg.name) }
+    found
+}
+
+priv fn JetStream.list_consumers(mut js: JetStream, name: str, body: [u8], full: bool, mut out: std.bytes.Bytes, mut b: Broker, now: u64, wall: i64) needs { std.sys.Fs } fails { ApiError } {
+    let offset: u64 = 0
+    if has_json_body(body) { offset = std.num.max(checked(parse_offset_request(body, "JSApiConsumersRequest", false))?.offset, 0).to_u64() }
+    let found = js.members_by_name(js.find_stream(name)?)
+    offset = std.num.min(offset, found.len())
+    let limit = if full { LIST_LIMIT } else { NAMES_LIMIT }
+    out.push_str(",\"total\":${found.len()},\"offset\":$offset,\"limit\":$limit,\"consumers\":[")
+    for n in offset..std.num.min(found.len(), offset + limit) {
+        if n > offset { out.push_byte(',') }
+        let k = js.at(found[n])
+        if full {
+            js.write_consumer_object(k, true, mut out, mut b, now, wall)
+        } else {
+            write_json_str(mut out, js.cons[k].c.cfg.name)
+        }
+    }
+    out.push_byte(']')
+}
+
+priv fn JetStream.write_consumer_object(mut js: JetStream, k: u64, config: bool, mut out: std.bytes.Bytes, mut b: Broker, now: u64, wall: i64) needs { std.sys.Fs } {
+    let one = std.bytes.Bytes.new()
+    js.write_consumer(k, config, false, mut one, mut b, now, wall)
+    out.push_byte('{')
+    out.push_bytes(one.view_of()[1..one.len()])
+    out.push_byte('}')
+}
+
+priv fn JetStream.pause_consumer(mut js: JetStream, stream: str, name: str, body: [u8], mut out: std.bytes.Bytes, mut b: Broker, now: u64, wall: i64) needs { std.sys.Fs } fails { ApiError } {
+    let until: Option<i64> = .None
+    if has_json_body(body) { until = checked(parse_pause(body))?.pause_until }
+    let k = js.find_consumer(stream, name)?
+    let cfg = js.cons[k].c.cfg.clone()
+    cfg.pause_until = until
+    set_static_metadata(mut cfg.metadata, if until is .Some(_) { 1 } else { 0 })
+    js.apply_consumer(k, move cfg, mut b, now, wall)?
+    if until is .Some(at) {
+        out.push_str(",\"paused\":${at > wall},\"pause_until\":\"")
+        write_time(mut out, at)
+        out.push_byte('"')
+        if at > wall { out.push_str(",\"pause_remaining\":${span(at, wall)}") }
+    } else {
+        out.push_str(",\"paused\":false,\"pause_until\":\"0001-01-01T00:00:00Z\"")
+    }
+}
+
+/// A message for a consumer: a pull request, an ack or an answer about flow control.
+priv fn JetStream.for_consumer(mut js: JetStream, m: Inbound, mut b: Broker, now: u64, wall: i64) {
+    let .Some(k) = js.stream_of(m.tag) else { return }
+    js.cons[k].note_user(m, b)
+    js.touch_consumer(k)
+    js.make_ready(k)
+    match m.tag & 0xFF {
+        FOR_NEXT => js.cons[k].c.request(m.reply.view_of(), m.header.view_of(), m.payload.view_of(), mut b, now, wall)
+        FOR_FLOW => js.cons[k].c.flow(m.subject.view_of(), now)
+        what => {
+            // `$JS.ACK.`, and in the new form two more tokens, stand before the names.
+            let names = js.cons[k].c.stream.len() + js.cons[k].c.cfg.name.len() + 2
+            let from = names + if what == FOR_ACK { 8 } else { 11 + ACCOUNT_TOKEN.len() }
+            let outcome = js.cons[k].c.ack(m.subject.view_of()[from..m.subject.len()], m.payload.view_of(), m.reply.view_of(), mut b, now, wall)
+            if outcome.confirm {
+                js.cons[k].promised = true
+                js.confirms.push(Confirm { consumer: js.cons[k].slot, to: m.reply.clone() })
+            }
+        }
+    }
+}
+
+/// Opens the consumers of stream `i`. When one cannot be read, retention lets go of nothing: that
+/// consumer may still need it.
+priv fn JetStream.recover_consumers(mut js: JetStream, i: u64, mut b: Broker, now: u64, wall: i64, mut warnings: Vec<str>) needs { std.sys.Fs } {
+    let dir = std.path.join(js.streams[i].dir, "consumers")
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind, .. } => {
+            // The folder may be missing after a crash while the stream was created.
+            if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) || !(kind is .NotFound) {
+                js.streams[i].hold = true
+                js.problems.push((js.streams[i].cfg.name.clone(), "consumers could not be recovered"))
+                warnings.push("cannot read $dir: ${kind.message()}")
+            }
+            return
+        }
+    }
+    for entry in entries {
+        if !entry.name.ends_with(".json") {
+            if entry.name.ends_with(".log") && (std.sys.Fs.exists(std.path.join(dir, "${entry.name[..entry.name.len() - 4]}.json")) ?? true) { continue }
+            let _ = try std.sys.Fs.remove(std.path.join(dir, entry.name))
+            continue
+        }
+        let path = std.path.join(dir, "${entry.name[..entry.name.len() - 5]}")
+        js.recover_consumer(i, path, mut b, now, wall, mut warnings) catch {
+            BadFormat { why } => {
+                js.streams[i].hold = true
+                js.problems.push((js.streams[i].cfg.name.clone(), "a consumer could not be recovered"))
+                warnings.push("the consumer in $path.json could not be recovered: $why")
+            }
+        }
+    }
+    js.streams[i].unready = true
+    js.sweep_all(i)
+}
+
+priv fn JetStream.recover_consumer(mut js: JetStream, i: u64, path: str, mut b: Broker, now: u64, wall: i64, mut warnings: Vec<str>) needs { std.sys.Fs } fails { BadFormat } {
+    let json = std.sys.Fs.read("$path.json") catch { std.sys.IoError { kind, .. } => fail BadFormat { why: kind.message() } }
+    let line = std.bytes.find_byte(json.view_of(), 0, json.len(), '\n')
+    let .Some(created) = parse_time(json.view_of()[0..line]) else { fail BadFormat { why: "the file is damaged" } }
+    let from = std.num.min(line + 1, json.len())
+    let cfg = match move parse_consumer_config(json.view_of()[from..json.len()]) {
+        .Ok(cfg) => cfg
+        .Err(e) => fail BadFormat { why: "the file is damaged: ${e.description}" }
+    }
+    // It was there before the settings: a new one would let the consumer begin again unnoticed.
+    if !(std.sys.Fs.exists("$path.log") ?? true) { fail BadFormat { why: "$path.log is missing" } }
+    let records: Vec<Vec<u8>> = []
+    let j = Journal.open("$path.log", mut records) catch { std.sys.IoError { kind, path: at } => fail BadFormat { why: "$at: ${kind.message()}" } }
+    let label = "${js.streams[i].cfg.name} > ${cfg.name}"
+    for w in j.take_warnings() { warnings.push("consumer $label: $w") }
+    if records.len() == 0 && j.damaged() {
+        // Not a new one: that could skip messages, and then retention would remove them.
+        j.close_quiet()
+        fail BadFormat { why: "$path.log is damaged from its start on" }
+    }
+    let seed = js.random.next()
+    let stream = js.streams[i].cfg.name.clone()
+    let c = Consumer.restore(move cfg, stream, created, records, mut js.streams[i].store, now, wall, seed)
+    if c.bad_records > 0 && c.bad_records == records.len() {
+        j.close_quiet()
+        fail BadFormat { why: "$path.log is damaged from its start on" }
+    }
+    let damaged = c.bad_records > 0 || j.damaged()
+    if damaged { warnings.push("consumer $label: its state is damaged; it goes on from an earlier one, and its stream removes nothing that consumers are done with until the next start") }
+    let journal: Vec<Journal> = Vec.new_linear()
+    journal.push_linear(move j)
+    let k = js.adopt_consumer(i, move c, path, move journal, mut b, now)
+    js.cons[k].rewrite = damaged || js.cons[k].c.stepped_back
+    js.cons[k].behind = js.cons[k].rewrite
+    if damaged {
+        js.streams[i].hold = true
+        js.problems.push((js.streams[i].cfg.name.clone(), "the state of a consumer was damaged"))
+    }
+    if js.cons[k].behind { js.commit_consumer(k, true) }
+}
+
+/// Whether stream `i` may give out sequences: see `Cons.behind`.
+priv fn JetStream.is_ready(mut js: JetStream, i: u64) -> bool needs { std.sys.Fs } {
+    if !js.streams[i].unready { return true }
+    for n in 0..js.streams[i].members.len() {
+        let k = js.at(js.streams[i].members[n])
+        if js.cons[k].behind { js.commit_consumer(k, true) }
+        if js.cons[k].behind { return false }
+    }
+    js.streams[i].unready = false
+    true
+}
+
+// Direct gets
+
+priv fn JetStream.answer_gets(mut js: JetStream, mut b: Broker, now: u64) needs { std.sys.Fs } {
+    let gets = std.mem.take(mut js.gets)
+    for m in gets {
+        if m.reply.len() == 0 { continue }
+        let .Some(i) = js.stream_of(m.tag) else { continue }
+        if (try js.answer_get(i, m, mut b, now)) is .Err(Status { text }) {
+            let header = "NATS/1.0 $text\r\n\r\n"
+            let _ = b.send(m.reply.view_of(), m.reply.view_of(), b"", header, b"", now)
+        }
+        js.hear(i)
+    }
+}
+
+priv struct Status { text: str }
+
+priv fn JetStream.answer_get(mut js: JetStream, i: u64, m: Inbound, mut b: Broker, now: u64) needs { std.sys.Fs } fails { Status } {
+    if too_new(m.header.view_of()) { fail Status { text: "412 Required Api Level" } }
+    let by_subject = m.tag & 0xFF == FOR_GET_LAST
+    if m.payload.len() == 0 && !by_subject { fail Status { text: "408 Empty Request" } }
+    let r = if m.payload.len() == 0 { MsgGetRequest {} } else {
+        match move parse_direct_get(m.payload.view_of()) {
+            .Ok(request) => request
+            .Err(_) => fail Status { text: "408 Malformed Request" }
+        }
+    }
+    let has_time = r.start_time is .Some(_)
+    let anything = r.seq > 0 || r.last_by_subj.len() > 0 || r.next_by_subj.len() > 0 || r.multi_last.len() > 0 || has_time
+    if by_subject {
+        if anything || r.batch != 0 || r.up_to_seq > 0 || r.up_to_time is .Some(_) { fail Status { text: "408 Bad Request" } }
+        // `$JS.API.DIRECT.GET.`, the stream and a dot come before the subject.
+        r.last_by_subj = std.text.from_utf8_lossy(m.subject.view_of()[20 + js.streams[i].cfg.name.len()..])
+    } else if !anything {
+        fail Status { text: "408 Empty Request" }
+    }
+    let has_last = r.last_by_subj.len() > 0
+    let has_next = r.next_by_subj.len() > 0
+    let has_multi = r.multi_last.len() > 0
+    if (r.seq > 0 && (has_last || has_time)) || (has_time && has_last) || (has_last && (has_next || r.batch > 0 || has_multi)) || (has_next && has_multi)
+        || (r.up_to_seq > 0 && r.up_to_time is .Some(_)) {
+        fail Status { text: "408 Bad Request" }
+    }
+    let reply = m.reply.view_of()
+    if has_multi {
+        js.answer_multi(i, r, m, b.cfg.max_pending)?
+        return
+    }
+
+    let seq = if r.start_time is .Some(at) { js.streams[i].store.seq_at(at) } else { r.seq }
+    if r.batch == 0 {
+        let found = if has_next {
+            js.streams[i].store.next([r.next_by_subj], seq, mut js.msg) is .Some(_)
+        } else if has_last {
+            js.load_last(i, r.last_by_subj)
+        } else {
+            js.streams[i].store.load(seq, mut js.msg)
+        }
+        if !found { fail Status { text: "404 Message Not Found" } }
+        let _ = js.send_direct(i, reply, r.no_hdr, .None, mut b, now)
+        return
+    }
+
+    let filters: Vec<str> = if has_next { [r.next_by_subj.clone()] } else { [] }
+    // As in Go, a batch below 0 gets no message, only the end.
+    if r.batch > 0 && js.streams[i].store.next_seq(filters, seq).is_none() { fail Status { text: "404 Message Not Found" } }
+    let pending = js.streams[i].store.pending(filters, seq, false)
+    js.jobs.push(GetJob {
+        stream: m.tag
+        to: m.reply.clone()
+        bare: r.no_hdr
+        filters
+        at: seq
+        left: if r.batch > 0 { r.batch.to_u64() } else { 0 }
+        pending
+        most: most_bytes(r.max_bytes, b.cfg.max_pending)
+    })
+}
+
+/// Bytes after which a batch ends. Below 0 the first message is too much already, and is the last.
+priv fn most_bytes(asked: i64, usual: u64) -> u64 { if asked == 0 { usual } else if asked < 0 { 1 } else { asked.to_u64() } }
+
+/// The last message of each subject that matches one of `multi_last`.
+priv fn JetStream.answer_multi(mut js: JetStream, i: u64, r: MsgGetRequest, m: Inbound, max_pending: u64) fails { Status } {
+    let up_to = r.up_to_seq
+    if r.up_to_time is .Some(at) {
+        up_to = js.streams[i].store.seq_at(at)
+        if up_to <= js.streams[i].store.state().first_seq { fail Status { text: "404 No Results" } }
+        up_to -= 1
+    }
+    if up_to == 0 { up_to = js.streams[i].store.state().last_seq }
+    let seqs = js.streams[i].store.last_seqs(r.multi_last, up_to)
+    seqs.retain { s => s >= r.seq }
+    if seqs.len() == 0 { fail Status { text: "404 No Results" } }
+    if seqs.len() > 1024 { fail Status { text: "413 Too Many Results" } }
+    js.jobs.push(GetJob {
+        stream: m.tag
+        to: m.reply.clone()
+        bare: false
+        filters: []
+        at: 0
+        left: if r.batch > 0 { r.batch.to_u64() } else { seqs.len() }
+        pending: seqs.len()
+        most: most_bytes(r.max_bytes, max_pending)
+        seqs
+        up_to: .Some(up_to)
+    })
+}
+
+/// Goes on with the batches, one after the other, until enough is queued for the clients.
+priv fn JetStream.run_jobs(mut js: JetStream, mut b: Broker, now: u64) needs { std.sys.Fs } {
+    let jobs = std.mem.take(mut js.jobs)
+    for job in move jobs {
+        let over = b.queued < FLUSH_AT && js.run_job(mut job, mut b, now)
+        if js.stream_of(job.stream) is .Some(i) { js.hear(i) }
+        if over { continue }
+        js.jobs.push(move job)
+    }
+}
+
+/// True when the batch is complete, or nobody waits for it any more.
+priv fn JetStream.run_job(mut js: JetStream, mut job: GetJob, mut b: Broker, now: u64) -> bool needs { std.sys.Fs } {
+    let .Some(i) = js.stream_of(job.stream) else { return true }
+    while job.left > 0 && job.sent < job.most {
+        if b.queued >= FLUSH_AT { return false }
+        let found: Option<u64> = .None
+        if job.up_to is .Some(_) {
+            if job.at >= job.seqs.len() { break }
+            if js.streams[i].store.load(job.seqs[job.at], mut js.msg) { found = .Some(job.seqs[job.at]) }
+            job.at += 1
+        } else {
+            found = js.streams[i].store.next(job.filters, job.at, mut js.msg)
+            let .Some(seq) = found else { break }
+            // Behind the last number there is nothing.
+            if seq == std.u64.MAX { job.left = 1 } else { job.at = seq + 1 }
+        }
+        if job.pending > 0 { job.pending -= 1 }
+        let .Some(seq) = found else { continue }
+        if !js.send_direct(i, job.to.view_of(), job.bare, .Some((job.pending, job.last)), mut b, now) { return true }
+        job.last = seq
+        job.left -= 1
+        job.sent += js.msg.subject.len() + js.msg.header.len() + js.msg.payload.len()
+    }
+    let end = "NATS/1.0 204 EOB\r\nNats-Num-Pending: ${job.pending}\r\nNats-Last-Sequence: ${job.last}\r\n"
+    if job.up_to is .Some(up_to) { end.push("Nats-UpTo-Sequence: $up_to\r\n") }
+    end.push("\r\n")
+    let _ = b.send(job.to.view_of(), job.to.view_of(), b"", end, b"", now)
+    true
+}
+
+/// Sends `js.msg` with where it comes from in its header. A batch also tells how many messages are
+/// left and the sequence sent before.
+priv fn JetStream.send_direct(mut js: JetStream, i: u64, reply: [u8], bare: bool, batch: Option<(u64, u64)>, mut b: Broker, now: u64) -> bool {
+    let h = std.bytes.Bytes.new()
+    if !bare {
+        if js.msg.header.len() > 2 {
+            h.push_bytes(js.msg.header.view_of()[0..js.msg.header.len() - 2])
+        } else {
+            h.push_str("NATS/1.0\r\n")
+        }
+        h.push_str("Nats-Stream: ${js.streams[i].cfg.name}\r\nNats-Subject: ")
+        h.push_bytes(js.msg.subject.view_of())
+        h.push_str("\r\nNats-Sequence: ${js.msg.seq}\r\nNats-Time-Stamp: ")
+        write_time(mut h, js.msg.time)
+        if batch is .Some(at) { h.push_str("\r\nNats-Num-Pending: ${at.0}\r\nNats-Last-Sequence: ${at.1}") }
+        h.push_str("\r\n\r\n")
+    }
+    b.send(reply, reply, b"", h.view_of(), js.msg.payload.view_of(), now)
+}
+
+// Monitoring
+
+pub fn JetStream.summary(js: JetStream) -> JetStreamSummary {
+    let s = JetStreamSummary {
+        memory: js.used_memory
+        storage: js.used_file
+        reserved_memory: js.reserved(.Memory, "")
+        reserved_storage: js.reserved(.File, "")
+        api_total: js.api_total
+        api_errors: js.api_errors
+        streams: js.streams.len_linear()
+    }
+    for i in 0..js.streams.len_linear() {
+        let state = js.streams[i].store.state()
+        s.messages += state.messages
+        s.bytes += state.bytes
+        s.consumers += js.streams[i].members.len()
+    }
+    s
+}
+
+pub fn JetStream.stream_names(js: JetStream) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in js.streams_by_name("") { names.push(js.streams[i].cfg.name.clone()) }
+    names
+}
+
+/// One stream as compact JSON, in the shape of Go's `StreamDetail`; empty when there is none.
+pub fn JetStream.stream_detail(mut js: JetStream, name: str, consumers: bool, config: bool, mut b: Broker, now: u64, wall: i64) -> str needs { std.sys.Fs } {
+    let i = js.find_stream(name) catch { ApiError { .. } => return "" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"name\":")
+    write_json_str(mut out, name)
+    out.push_str(",\"created\":\"")
+    write_time(mut out, js.streams[i].created)
+    out.push_str("\"")
+    write_leader(mut out, leader_of(b))
+    if config {
+        out.push_str(",\"config\":")
+        write_stream_config(mut out, js.streams[i].cfg, false)
+    }
+    out.push_str(",\"state\":")
+    write_stream_state(mut out, js.streams[i].store.state(), js.streams[i].members.len(), .None, .None)
+    if consumers && js.streams[i].members.len() > 0 {
+        out.push_str(",\"consumer_detail\":[")
+        let found = js.members_by_name(i)
+        for n in 0..found.len() {
+            if n > 0 { out.push_byte(',') }
+            js.write_consumer_object(js.at(found[n]), config, mut out, mut b, now, wall)
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn JetStream.has_consumer(js: JetStream, stream: str, consumer: str) -> bool { (try js.find_consumer(stream, consumer)) is .Ok(_) }
+
+/// Streams that are not well, and why.
+pub fn JetStream.problems(js: JetStream) -> Vec<(str, str)> {
+    let found = js.problems.clone()
+    for i in 0..js.streams.len_linear() {
+        if js.streams[i].failed.len() > 0 {
+            let until = if js.streams[i].store.broken() { ", no more writes until a restart" } else { "" }
+            found.push((js.streams[i].cfg.name.clone(), "write error: ${js.streams[i].failed}$until"))
+        }
+    }
+    found
+}

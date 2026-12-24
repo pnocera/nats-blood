@@ -1,0 +1,2112 @@
+/// JSON of the JetStream API: settings of streams and consumers, small requests, errors. Read and
+/// written as Go's `encoding/json` does with the server's types, with the same checks and defaults.
+/// Settings of features that this server lacks are refused by name.
+namespace nats
+
+/// What a request to create or update a stream holds.
+pub struct StreamRequest {
+    pub cfg: StreamConfig
+    /// Refuse a value that would otherwise be corrected.
+    pub pedantic: bool = false
+    /// Asked for, although the stream is no mirror.
+    pub mirror_direct: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum ConsumerAction {
+    Any
+    Create
+    Update
+}
+
+pub struct ConsumerRequest {
+    pub stream: str = ""
+    pub cfg: ConsumerConfig
+    pub action: ConsumerAction = .Any
+    pub pedantic: bool = false
+}
+
+/// For the lists of streams and consumers.
+pub struct OffsetRequest {
+    pub offset: i64 = 0
+    pub subject: str = ""
+}
+
+pub struct StreamInfoRequest {
+    pub offset: i64 = 0
+    pub deleted_details: bool = false
+    pub subjects_filter: str = ""
+}
+
+pub struct PurgeRequest {
+    /// Purge up to this sequence, which stays.
+    pub seq: u64 = 0
+    pub filter: str = ""
+    pub keep: u64 = 0
+}
+
+pub struct MsgDeleteRequest {
+    pub seq: u64 = 0
+    pub no_erase: bool = false
+}
+
+pub struct MsgGetRequest {
+    pub seq: u64 = 0
+    pub last_by_subj: str = ""
+    pub next_by_subj: str = ""
+    pub batch: i64 = 0
+    pub max_bytes: i64 = 0
+    /// Unix time in ns, like `up_to_time`.
+    pub start_time: Option<i64> = .None
+    pub multi_last: Vec<str> = []
+    pub up_to_seq: u64 = 0
+    pub up_to_time: Option<i64> = .None
+    pub no_hdr: bool = false
+}
+
+pub struct PauseRequest {
+    /// Unix time in ns; `None` resumes.
+    pub pause_until: Option<i64> = .None
+}
+
+/// What a client asks of a pull consumer.
+pub struct NextRequest {
+    pub expires: i64 = 0
+    pub batch: i64 = 0
+    pub max_bytes: i64 = 0
+    pub no_wait: bool = false
+    pub idle_heartbeat: i64 = 0
+    pub group: str = ""
+    pub min_pending: i64 = 0
+    pub min_ack_pending: i64 = 0
+    pub id: str = ""
+    pub priority: i64 = 0
+}
+
+/// The highest API level of the Go version this server follows.
+pub const JS_API_LEVEL: u64 = 5
+priv const LEVEL_KEY: str = "_nats.level"
+priv const VERSION_KEY: str = "_nats.ver"
+priv const REQUIRED_KEY: str = "_nats.req.level"
+
+priv const MAX_NAME: u64 = 255
+priv const MAX_DESCRIPTION: u64 = 4096
+priv const MAX_METADATA: u64 = 131_072
+/// Comparisons between the wildcard subjects of one request, which take a time that grows with
+/// their square and hold up every client.
+priv const MAX_COMPARISONS: u64 = 4_000_000
+priv const MS: i64 = 1_000_000
+priv const SEC: i64 = 1_000_000_000
+
+// ---- errors
+
+/// The error `id` of Go's table; the constants `JS_*` name them.
+pub fn api_error(id: u32) -> ApiError { api_error_with(id, "") }
+
+/// The same with `detail` in place of `{err}`, `{seq}`, `{id}` and the like.
+pub fn api_error_with(id: u32, detail: str) -> ApiError {
+    let (code, text) = api_error_row(id)
+    let description = text.clone()
+    let from = std.bytes.find_byte(text, 0, text.len(), '{')
+    if from < text.len() {
+        let to = std.bytes.find_byte(text, from, text.len(), '}')
+        description = "${text[..from]}$detail${text[to + 1..]}"
+    }
+    ApiError { code, err_code: id, description }
+}
+
+pub fn write_error(mut out: std.bytes.Bytes, e: ApiError) {
+    out.push_str("{\"code\":${e.code},\"err_code\":${e.err_code},\"description\":")
+    write_json_str(mut out, e.description)
+    out.push_byte('}')
+}
+
+priv fn bad_stream(why: str) -> ApiError { api_error_with(JS_STREAM_INVALID_CONFIG, why) }
+
+pub const JS_ACCOUNT_RESOURCES_EXCEEDED: u32 = 10002
+pub const JS_BAD_REQUEST: u32 = 10003
+pub const JS_CONSUMER_CREATE: u32 = 10012
+pub const JS_CONSUMER_NAME_EXIST: u32 = 10013
+pub const JS_CONSUMER_NOT_FOUND: u32 = 10014
+pub const JS_CONSUMER_DURABLE_NAME_NOT_IN_SUBJECT: u32 = 10016
+pub const JS_CONSUMER_DURABLE_NAME_NOT_MATCH_SUBJECT: u32 = 10017
+pub const JS_CONSUMER_DURABLE_NAME_NOT_SET: u32 = 10018
+pub const JS_CONSUMER_EPHEMERAL_WITH_DURABLE_IN_SUBJECT: u32 = 10019
+pub const JS_CONSUMER_EPHEMERAL_WITH_DURABLE_NAME: u32 = 10020
+pub const JS_INSUFFICIENT_RESOURCES: u32 = 10023
+pub const JS_INVALID_JSON: u32 = 10025
+pub const JS_MAXIMUM_CONSUMERS_LIMIT: u32 = 10026
+pub const JS_MAXIMUM_STREAMS_LIMIT: u32 = 10027
+pub const JS_MEMORY_RESOURCES_EXCEEDED: u32 = 10028
+pub const JS_NO_ACCOUNT: u32 = 10035
+pub const JS_NO_MESSAGE_FOUND: u32 = 10037
+pub const JS_NOT_EMPTY_REQUEST: u32 = 10038
+pub const JS_NOT_ENABLED_FOR_ACCOUNT: u32 = 10039
+pub const JS_SEQUENCE_NOT_FOUND: u32 = 10043
+pub const JS_STORAGE_RESOURCES_EXCEEDED: u32 = 10047
+pub const JS_STREAM_CREATE: u32 = 10049
+pub const JS_STREAM_DELETE: u32 = 10050
+pub const JS_STREAM_GENERAL_ERROR: u32 = 10051
+pub const JS_STREAM_INVALID_CONFIG: u32 = 10052
+pub const JS_STREAM_LIMITS: u32 = 10053
+pub const JS_STREAM_MESSAGE_EXCEEDS_MAXIMUM: u32 = 10054
+pub const JS_STREAM_MISMATCH: u32 = 10056
+pub const JS_STREAM_MSG_DELETE_FAILED: u32 = 10057
+pub const JS_STREAM_NAME_EXIST: u32 = 10058
+pub const JS_STREAM_NOT_FOUND: u32 = 10059
+pub const JS_STREAM_NOT_MATCH: u32 = 10060
+pub const JS_STREAM_REPLICAS_NOT_UPDATABLE: u32 = 10061
+pub const JS_STREAM_SEQUENCE_NOT_MATCH: u32 = 10063
+pub const JS_STREAM_SUBJECT_OVERLAP: u32 = 10065
+pub const JS_STREAM_UPDATE: u32 = 10069
+pub const JS_STREAM_WRONG_LAST_MSG_ID: u32 = 10070
+pub const JS_STREAM_WRONG_LAST_SEQUENCE: u32 = 10071
+pub const JS_STREAM_REPLICAS_NOT_SUPPORTED: u32 = 10074
+pub const JS_NOT_ENABLED: u32 = 10076
+pub const JS_STREAM_STORE_FAILED: u32 = 10077
+pub const JS_CONSUMER_CONFIG_REQUIRED: u32 = 10078
+pub const JS_CONSUMER_DELIVER_TO_WILDCARDS: u32 = 10079
+pub const JS_CONSUMER_PUSH_MAX_WAITING: u32 = 10080
+pub const JS_CONSUMER_DELIVER_CYCLE: u32 = 10081
+pub const JS_CONSUMER_MAX_PENDING_ACK_POLICY_REQUIRED: u32 = 10082
+pub const JS_CONSUMER_SMALL_HEARTBEAT: u32 = 10083
+pub const JS_CONSUMER_PULL_REQUIRES_ACK: u32 = 10084
+pub const JS_CONSUMER_PULL_WITH_RATE_LIMIT: u32 = 10086
+pub const JS_CONSUMER_MAX_WAITING_NEGATIVE: u32 = 10087
+pub const JS_CONSUMER_HB_REQUIRES_PUSH: u32 = 10088
+pub const JS_CONSUMER_FC_REQUIRES_PUSH: u32 = 10089
+pub const JS_CONSUMER_FILTER_NOT_SUBSET: u32 = 10093
+pub const JS_CONSUMER_INVALID_POLICY: u32 = 10094
+pub const JS_CONSUMER_INVALID_SAMPLING: u32 = 10095
+pub const JS_STREAM_INVALID: u32 = 10096
+pub const JS_STREAM_HEADER_EXCEEDS_MAXIMUM: u32 = 10097
+pub const JS_CONSUMER_WQ_REQUIRES_EXPLICIT_ACK: u32 = 10098
+pub const JS_CONSUMER_WQ_MULTIPLE_UNFILTERED: u32 = 10099
+pub const JS_CONSUMER_WQ_CONSUMER_NOT_UNIQUE: u32 = 10100
+pub const JS_CONSUMER_WQ_CONSUMER_NOT_DELIVER_ALL: u32 = 10101
+pub const JS_CONSUMER_NAME_TOO_LONG: u32 = 10102
+pub const JS_CONSUMER_BAD_DURABLE_NAME: u32 = 10103
+pub const JS_CONSUMER_STORE_FAILED: u32 = 10104
+pub const JS_CONSUMER_EXISTING_ACTIVE: u32 = 10105
+pub const JS_CONSUMER_REPLACEMENT_WITH_DIFFERENT_NAME: u32 = 10106
+pub const JS_CONSUMER_DESCRIPTION_TOO_LONG: u32 = 10107
+pub const JS_CONSUMER_WITH_FLOW_CONTROL_NEEDS_HEARTBEATS: u32 = 10108
+pub const JS_STREAM_SEALED: u32 = 10109
+pub const JS_STREAM_PURGE_FAILED: u32 = 10110
+pub const JS_STREAM_ROLLUP_FAILED: u32 = 10111
+pub const JS_CONSUMER_INVALID_DELIVER_SUBJECT: u32 = 10112
+pub const JS_STREAM_MAX_BYTES_REQUIRED: u32 = 10113
+pub const JS_CONSUMER_MAX_REQUEST_BATCH_NEGATIVE: u32 = 10114
+pub const JS_CONSUMER_MAX_REQUEST_EXPIRES_TOO_SMALL: u32 = 10115
+pub const JS_CONSUMER_MAX_DELIVER_BACKOFF: u32 = 10116
+pub const JS_STREAM_INFO_MAX_SUBJECTS: u32 = 10117
+pub const JS_NO_LIMITS: u32 = 10120
+pub const JS_CONSUMER_MAX_PENDING_ACK_EXCESS: u32 = 10121
+pub const JS_STREAM_MAX_STREAM_BYTES_EXCEEDED: u32 = 10122
+pub const JS_CONSUMER_REPLICAS_EXCEEDS_STREAM: u32 = 10126
+pub const JS_CONSUMER_NAME_CONTAINS_PATH_SEPARATORS: u32 = 10127
+pub const JS_STREAM_NAME_CONTAINS_PATH_SEPARATORS: u32 = 10128
+pub const JS_CONSUMER_CREATE_FILTER_SUBJECT_MISMATCH: u32 = 10131
+pub const JS_CONSUMER_CREATE_DURABLE_AND_NAME_MISMATCH: u32 = 10132
+pub const JS_REPLICAS_COUNT_CANNOT_BE_NEGATIVE: u32 = 10133
+pub const JS_CONSUMER_REPLICAS_SHOULD_MATCH_STREAM: u32 = 10134
+pub const JS_CONSUMER_METADATA_LENGTH: u32 = 10135
+pub const JS_CONSUMER_DUPLICATE_FILTER_SUBJECTS: u32 = 10136
+pub const JS_CONSUMER_MULTIPLE_FILTERS_NOT_ALLOWED: u32 = 10137
+pub const JS_CONSUMER_OVERLAPPING_SUBJECT_FILTERS: u32 = 10138
+pub const JS_CONSUMER_EMPTY_FILTER: u32 = 10139
+pub const JS_CONSUMER_ALREADY_EXISTS: u32 = 10148
+pub const JS_CONSUMER_DOES_NOT_EXIST: u32 = 10149
+pub const JS_CONSUMER_INACTIVE_THRESHOLD_EXCESS: u32 = 10153
+pub const JS_PEDANTIC: u32 = 10157
+pub const JS_STREAM_DUPLICATE_MESSAGE_CONFLICT: u32 = 10158
+pub const JS_STREAM_EXPECTED_LAST_SEQ_PER_SUBJECT_NOT_READY: u32 = 10163
+pub const JS_STREAM_WRONG_LAST_SEQUENCE_CONSTANT: u32 = 10164
+pub const JS_MESSAGE_TTLINVALID: u32 = 10165
+pub const JS_MESSAGE_TTLDISABLED: u32 = 10166
+pub const JS_STREAM_TOO_MANY_REQUESTS: u32 = 10167
+pub const JS_MESSAGE_INCR_DISABLED: u32 = 10168
+pub const JS_MESSAGE_INCR_MISSING: u32 = 10169
+pub const JS_MESSAGE_INCR_PAYLOAD: u32 = 10170
+pub const JS_MESSAGE_INCR_INVALID: u32 = 10171
+pub const JS_ATOMIC_PUBLISH_DISABLED: u32 = 10174
+pub const JS_STREAM_MIN_LAST_SEQ: u32 = 10180
+pub const JS_CONSUMER_ACK_POLICY_INVALID: u32 = 10181
+pub const JS_CONSUMER_REPLAY_POLICY_INVALID: u32 = 10182
+pub const JS_CONSUMER_ACK_WAIT_NEGATIVE: u32 = 10183
+pub const JS_CONSUMER_BACK_OFF_NEGATIVE: u32 = 10184
+pub const JS_REQUIRED_API_LEVEL: u32 = 10185
+pub const JS_MESSAGE_SCHEDULES_DISABLED: u32 = 10188
+pub const JS_STREAM_EXPECTED_LAST_SEQ_PER_SUBJECT_INVALID: u32 = 10193
+pub const JS_BATCH_PUBLISH_DISABLED: u32 = 10205
+
+/// The HTTP-like code and the text of an error, where `{x}` stands for a detail.
+priv fn api_error_row(id: u32) -> (u32, str) {
+    match id {
+        JS_ACCOUNT_RESOURCES_EXCEEDED => (400, "resource limits exceeded for account")
+        JS_BAD_REQUEST => (400, "bad request")
+        JS_CONSUMER_CREATE => (500, "{err}")
+        JS_CONSUMER_NAME_EXIST => (400, "consumer name already in use")
+        JS_CONSUMER_NOT_FOUND => (404, "consumer not found")
+        JS_CONSUMER_DURABLE_NAME_NOT_IN_SUBJECT => (400, "consumer expected to be durable but no durable name set in subject")
+        JS_CONSUMER_DURABLE_NAME_NOT_MATCH_SUBJECT => (400, "consumer name in subject does not match durable name in request")
+        JS_CONSUMER_DURABLE_NAME_NOT_SET => (400, "consumer expected to be durable but a durable name was not set")
+        JS_CONSUMER_EPHEMERAL_WITH_DURABLE_IN_SUBJECT => (400, "consumer expected to be ephemeral but detected a durable name set in subject")
+        JS_CONSUMER_EPHEMERAL_WITH_DURABLE_NAME => (400, "consumer expected to be ephemeral but a durable name was set in request")
+        JS_INSUFFICIENT_RESOURCES => (503, "insufficient resources")
+        JS_INVALID_JSON => (400, "invalid JSON: {err}")
+        JS_MAXIMUM_CONSUMERS_LIMIT => (400, "maximum consumers limit reached")
+        JS_MAXIMUM_STREAMS_LIMIT => (400, "maximum number of streams reached")
+        JS_MEMORY_RESOURCES_EXCEEDED => (500, "insufficient memory resources available")
+        JS_NO_ACCOUNT => (503, "account not found")
+        JS_NO_MESSAGE_FOUND => (404, "no message found")
+        JS_NOT_EMPTY_REQUEST => (400, "expected an empty request payload")
+        JS_NOT_ENABLED_FOR_ACCOUNT => (503, "JetStream not enabled for account")
+        JS_SEQUENCE_NOT_FOUND => (400, "sequence {seq} not found")
+        JS_STORAGE_RESOURCES_EXCEEDED => (500, "insufficient storage resources available")
+        JS_STREAM_CREATE => (500, "{err}")
+        JS_STREAM_DELETE => (500, "{err}")
+        JS_STREAM_GENERAL_ERROR => (500, "{err}")
+        JS_STREAM_INVALID_CONFIG => (500, "{err}")
+        JS_STREAM_LIMITS => (500, "{err}")
+        JS_STREAM_MESSAGE_EXCEEDS_MAXIMUM => (400, "message size exceeds maximum allowed")
+        JS_STREAM_MISMATCH => (400, "stream name in subject does not match request")
+        JS_STREAM_MSG_DELETE_FAILED => (500, "{err}")
+        JS_STREAM_NAME_EXIST => (400, "stream name already in use with a different configuration")
+        JS_STREAM_NOT_FOUND => (404, "stream not found")
+        JS_STREAM_NOT_MATCH => (400, "expected stream does not match")
+        JS_STREAM_REPLICAS_NOT_UPDATABLE => (400, "Replicas configuration can not be updated")
+        JS_STREAM_SEQUENCE_NOT_MATCH => (503, "expected stream sequence does not match")
+        JS_STREAM_SUBJECT_OVERLAP => (400, "subjects overlap with an existing stream")
+        JS_STREAM_UPDATE => (500, "{err}")
+        JS_STREAM_WRONG_LAST_MSG_ID => (400, "wrong last msg ID: {id}")
+        JS_STREAM_WRONG_LAST_SEQUENCE => (400, "wrong last sequence: {seq}")
+        JS_STREAM_REPLICAS_NOT_SUPPORTED => (500, "replicas > 1 not supported in non-clustered mode")
+        JS_NOT_ENABLED => (503, "JetStream not enabled")
+        JS_STREAM_STORE_FAILED => (503, "{err}")
+        JS_CONSUMER_CONFIG_REQUIRED => (400, "consumer config required")
+        JS_CONSUMER_DELIVER_TO_WILDCARDS => (400, "consumer deliver subject has wildcards")
+        JS_CONSUMER_PUSH_MAX_WAITING => (400, "consumer in push mode can not set max waiting")
+        JS_CONSUMER_DELIVER_CYCLE => (400, "consumer deliver subject forms a cycle")
+        JS_CONSUMER_MAX_PENDING_ACK_POLICY_REQUIRED => (400, "consumer requires ack policy for max ack pending")
+        JS_CONSUMER_SMALL_HEARTBEAT => (400, "consumer idle heartbeat needs to be >= 100ms")
+        JS_CONSUMER_PULL_REQUIRES_ACK => (400, "consumer in pull mode requires explicit ack policy on workqueue stream")
+        JS_CONSUMER_PULL_WITH_RATE_LIMIT => (400, "consumer in pull mode can not have rate limit set")
+        JS_CONSUMER_MAX_WAITING_NEGATIVE => (400, "consumer max waiting needs to be positive")
+        JS_CONSUMER_HB_REQUIRES_PUSH => (400, "consumer idle heartbeat requires a push based consumer")
+        JS_CONSUMER_FC_REQUIRES_PUSH => (400, "consumer flow control requires a push based consumer")
+        JS_CONSUMER_FILTER_NOT_SUBSET => (400, "consumer filter subject is not a valid subset of the interest subjects")
+        JS_CONSUMER_INVALID_POLICY => (400, "{err}")
+        JS_CONSUMER_INVALID_SAMPLING => (400, "failed to parse consumer sampling configuration: {err}")
+        JS_STREAM_INVALID => (500, "stream not valid")
+        JS_STREAM_HEADER_EXCEEDS_MAXIMUM => (400, "header size exceeds maximum allowed of 64k")
+        JS_CONSUMER_WQ_REQUIRES_EXPLICIT_ACK => (400, "workqueue stream requires explicit ack")
+        JS_CONSUMER_WQ_MULTIPLE_UNFILTERED => (400, "multiple non-filtered consumers not allowed on workqueue stream")
+        JS_CONSUMER_WQ_CONSUMER_NOT_UNIQUE => (400, "filtered consumer not unique on workqueue stream")
+        JS_CONSUMER_WQ_CONSUMER_NOT_DELIVER_ALL => (400, "consumer must be deliver all on workqueue stream")
+        JS_CONSUMER_NAME_TOO_LONG => (400, "consumer name is too long, maximum allowed is {max}")
+        JS_CONSUMER_BAD_DURABLE_NAME => (400, "durable name can not contain '.', '*', '>'")
+        JS_CONSUMER_STORE_FAILED => (500, "error creating store for consumer: {err}")
+        JS_CONSUMER_EXISTING_ACTIVE => (400, "consumer already exists and is still active")
+        JS_CONSUMER_REPLACEMENT_WITH_DIFFERENT_NAME => (400, "consumer replacement durable config not the same")
+        JS_CONSUMER_DESCRIPTION_TOO_LONG => (400, "consumer description is too long, maximum allowed is {max}")
+        JS_CONSUMER_WITH_FLOW_CONTROL_NEEDS_HEARTBEATS => (400, "consumer with flow control also needs heartbeats")
+        JS_STREAM_SEALED => (400, "invalid operation on sealed stream")
+        JS_STREAM_PURGE_FAILED => (500, "{err}")
+        JS_STREAM_ROLLUP_FAILED => (500, "{err}")
+        JS_CONSUMER_INVALID_DELIVER_SUBJECT => (400, "invalid push consumer deliver subject")
+        JS_STREAM_MAX_BYTES_REQUIRED => (400, "account requires a stream config to have max bytes set")
+        JS_CONSUMER_MAX_REQUEST_BATCH_NEGATIVE => (400, "consumer max request batch needs to be > 0")
+        JS_CONSUMER_MAX_REQUEST_EXPIRES_TOO_SMALL => (400, "consumer max request expires needs to be >= 1ms")
+        JS_CONSUMER_MAX_DELIVER_BACKOFF => (400, "max deliver is required to be > length of backoff values")
+        JS_STREAM_INFO_MAX_SUBJECTS => (500, "subject details would exceed maximum allowed")
+        JS_NO_LIMITS => (400, "no JetStream default or applicable tiered limit present")
+        JS_CONSUMER_MAX_PENDING_ACK_EXCESS => (400, "consumer max ack pending exceeds system limit of {limit}")
+        JS_STREAM_MAX_STREAM_BYTES_EXCEEDED => (400, "stream max bytes exceeds account limit max stream bytes")
+        JS_CONSUMER_REPLICAS_EXCEEDS_STREAM => (400, "consumer config replica count exceeds parent stream")
+        JS_CONSUMER_NAME_CONTAINS_PATH_SEPARATORS => (400, "Consumer name can not contain path separators")
+        JS_STREAM_NAME_CONTAINS_PATH_SEPARATORS => (400, "Stream name can not contain path separators")
+        JS_CONSUMER_CREATE_FILTER_SUBJECT_MISMATCH => (400, "Consumer create request did not match filtered subject from create subject")
+        JS_CONSUMER_CREATE_DURABLE_AND_NAME_MISMATCH => (400, "Consumer Durable and Name have to be equal if both are provided")
+        JS_REPLICAS_COUNT_CANNOT_BE_NEGATIVE => (400, "replicas count cannot be negative")
+        JS_CONSUMER_REPLICAS_SHOULD_MATCH_STREAM => (400, "consumer config replicas must match interest retention stream's replicas")
+        JS_CONSUMER_METADATA_LENGTH => (400, "consumer metadata exceeds maximum size of {limit}")
+        JS_CONSUMER_DUPLICATE_FILTER_SUBJECTS => (400, "consumer cannot have both FilterSubject and FilterSubjects specified")
+        JS_CONSUMER_MULTIPLE_FILTERS_NOT_ALLOWED => (400, "consumer with multiple subject filters cannot use subject based API")
+        JS_CONSUMER_OVERLAPPING_SUBJECT_FILTERS => (400, "consumer subject filters cannot overlap")
+        JS_CONSUMER_EMPTY_FILTER => (400, "consumer filter in FilterSubjects cannot be empty")
+        JS_CONSUMER_ALREADY_EXISTS => (400, "consumer already exists")
+        JS_CONSUMER_DOES_NOT_EXIST => (400, "consumer does not exist")
+        JS_CONSUMER_INACTIVE_THRESHOLD_EXCESS => (400, "consumer inactive threshold exceeds system limit of {limit}")
+        JS_PEDANTIC => (400, "pedantic mode: {err}")
+        JS_STREAM_DUPLICATE_MESSAGE_CONFLICT => (409, "duplicate message id is in process")
+        JS_STREAM_EXPECTED_LAST_SEQ_PER_SUBJECT_NOT_READY => (503, "expected last sequence per subject temporarily unavailable")
+        JS_STREAM_WRONG_LAST_SEQUENCE_CONSTANT => (400, "wrong last sequence")
+        JS_MESSAGE_TTLINVALID => (400, "invalid per-message TTL")
+        JS_MESSAGE_TTLDISABLED => (400, "per-message TTL is disabled")
+        JS_STREAM_TOO_MANY_REQUESTS => (429, "too many requests")
+        JS_MESSAGE_INCR_DISABLED => (400, "message counters is disabled")
+        JS_MESSAGE_INCR_MISSING => (400, "message counter increment is missing")
+        JS_MESSAGE_INCR_PAYLOAD => (400, "message counter has payload")
+        JS_MESSAGE_INCR_INVALID => (400, "message counter increment is invalid")
+        JS_ATOMIC_PUBLISH_DISABLED => (400, "atomic publish is disabled")
+        JS_STREAM_MIN_LAST_SEQ => (412, "min last sequence")
+        JS_CONSUMER_ACK_POLICY_INVALID => (400, "consumer ack policy invalid")
+        JS_CONSUMER_REPLAY_POLICY_INVALID => (400, "consumer replay policy invalid")
+        JS_CONSUMER_ACK_WAIT_NEGATIVE => (400, "consumer ack wait needs to be positive")
+        JS_CONSUMER_BACK_OFF_NEGATIVE => (400, "consumer backoff needs to be positive")
+        JS_REQUIRED_API_LEVEL => (412, "JetStream minimum api level required")
+        JS_MESSAGE_SCHEDULES_DISABLED => (400, "message schedules is disabled")
+        JS_STREAM_EXPECTED_LAST_SEQ_PER_SUBJECT_INVALID => (400, "missing sequence for expected last sequence per subject")
+        JS_BATCH_PUBLISH_DISABLED => (400, "batch publish is disabled")
+        _ => (500, "unknown error")
+    }
+}
+
+// ---- reading JSON
+
+@derive(Copy, Eq)
+priv enum JsKind {
+    Null
+    Bool
+    Number
+    Text
+    List
+    Object
+}
+
+/// A value, with its place in the source. Node 0 is unused, so 0 stands for "none".
+@derive(Copy)
+priv struct JsNode {
+    kind: JsKind
+    from: u32
+    to: u32
+    /// The member's name with its quotes, in an object.
+    key_from: u32 = 0
+    key_to: u32 = 0
+    first: u32 = 0
+    next: u32 = 0
+}
+
+/// Reads one request. As Go decodes it, the values that follow each other in a request all fill the
+/// same settings, and the first error counts.
+priv struct JsReader {
+    nodes: Vec<JsNode> = []
+    at: u64 = 0
+    /// The type Go decodes into, which its messages name.
+    root: str
+    /// Go's `json.Unmarshal`, which takes one value and tells no offsets, instead of its decoder.
+    single: bool = false
+    error: Option<str> = .None
+    /// A field of a feature this server lacks, when it asks for something.
+    refused: Option<str> = .None
+}
+
+priv const JS_MAX_DEPTH: u64 = 10_000
+
+priv fn is_json_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+priv fn JsReader.fail(mut r: JsReader, why: str) { if r.error is .None { r.error = .Some(why.clone()) } }
+
+/// The character at `at` as Go shows it in a message.
+priv fn shown_char(src: [u8], at: u64) -> (str, u64) {
+    let c = src[at]
+    if c == '\'' { return ("'\\''", 1) }
+    if c == '"' { return ("'\"'", 1) }
+    if c < 0x80 {
+        let quoted = go_quote(src[at..at + 1])
+        return ("'${quoted[1..quoted.len() - 1]}'", 1)
+    }
+    let n = std.bytes.utf8_step(src, at) catch { std.Malformed { .. } => 0 }
+    if n == 0 {
+        let quoted = go_quote(src[at..at + 1])
+        return ("'${quoted[1..quoted.len() - 1]}'", 1)
+    }
+    let quoted = go_quote(src[at..at + n])
+    ("'${quoted[1..quoted.len() - 1]}'", n)
+}
+
+priv fn JsReader.syntax(mut r: JsReader, src: [u8], at: u64, where_: str) {
+    if at >= src.len() { r.cut_short() } else {
+        let (shown, n) = shown_char(src, at)
+        r.fail_at("invalid character $shown $where_", at + n)
+    }
+}
+
+priv fn JsReader.fail_at(mut r: JsReader, why: str, offset: u64) { r.fail(if r.single { why.clone() } else { "$why at offset $offset" }) }
+
+priv fn JsReader.cut_short(mut r: JsReader) { r.fail(if r.single { "unexpected end of JSON input" } else { "unexpected EOF" }) }
+
+/// Go shows an escape between back quotes when it can.
+priv fn JsReader.bad_escape(mut r: JsReader, src: [u8], from: u64, to: u64) {
+    let quoted = go_quote(src[from..to])
+    let text = std.text.from_utf8_lossy(src[from..to])
+    let plain = !text.contains("`") && !text.contains(" ") && quoted == "\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+    r.fail_at("invalid escape sequence ${if plain { "`$text`" } else { quoted }} in string", to)
+}
+
+priv fn JsReader.skip(mut r: JsReader, src: [u8]) { while r.at < src.len() && is_json_space(src[r.at]) { r.at += 1 } }
+
+/// Scans one value, checking its syntax. Answers its node, or 0 after an error.
+priv fn JsReader.scan(mut r: JsReader, src: [u8]) -> u32 {
+    // Containers still open, each with its last entry.
+    let open: Vec<(u32, u32)> = []
+    let root = r.nodes.len().to_u32()
+    let key_from: u64 = 0
+    let key_to: u64 = 0
+    loop {
+        r.skip(src)
+        let from = r.at
+        let kind = r.scan_start(src)
+        if r.error is .Some(_) { return 0 }
+        let id = r.nodes.len().to_u32()
+        r.nodes.push(JsNode { kind, from: from.to_u32(), to: r.at.to_u32(), key_from: key_from.to_u32(), key_to: key_to.to_u32() })
+        if open.len() > 0 {
+            let (parent, last) = open[open.len() - 1]
+            if last == 0 { r.nodes[parent.to_u64()].first = id } else { r.nodes[last.to_u64()].next = id }
+            open[open.len() - 1] = (parent, id)
+        }
+        let nested = kind == .List || kind == .Object
+        if nested {
+            if open.len() >= JS_MAX_DEPTH {
+                r.fail("exceeded max depth")
+                return 0
+            }
+            open.push((id, 0))
+        }
+        // A comma or the start of a container leads to the next value; closing brackets end one.
+        let fresh = nested
+        loop {
+            if open.len() == 0 { return root }
+            let (parent, _) = open[open.len() - 1]
+            let object = r.nodes[parent.to_u64()].kind == .Object
+            r.skip(src)
+            let c = if r.at < src.len() { src[r.at] } else { 0u8 }
+            if c == (if object { '}' } else { ']' }) {
+                r.at += 1
+                r.nodes[parent.to_u64()].to = r.at.to_u32()
+                open.truncate(open.len() - 1)
+                fresh = false
+                continue
+            }
+            if !fresh {
+                if c != ',' {
+                    r.syntax(src, r.at, if object { "after object key:value pair" } else { "after array element" })
+                    return 0
+                }
+                r.at += 1
+                r.skip(src)
+            }
+            if object {
+                if r.at >= src.len() || src[r.at] != '"' {
+                    r.syntax(src, r.at, "looking for beginning of object key string")
+                    return 0
+                }
+                key_from = r.at
+                r.scan_text(src)
+                key_to = r.at
+                if r.error is .Some(_) { return 0 }
+                r.skip(src)
+                if r.at >= src.len() || src[r.at] != ':' {
+                    r.syntax(src, r.at, "after object key")
+                    return 0
+                }
+                r.at += 1
+            }
+            break
+        }
+    }
+}
+
+/// Scans a scalar, or the opening bracket of a container.
+priv fn JsReader.scan_start(mut r: JsReader, src: [u8]) -> JsKind {
+    if r.at >= src.len() {
+        r.cut_short()
+        return .Null
+    }
+    match src[r.at] {
+        '{' => {
+            r.at += 1
+            .Object
+        }
+        '[' => {
+            r.at += 1
+            .List
+        }
+        '"' => {
+            r.scan_text(src)
+            .Text
+        }
+        't' => {
+            r.scan_word(src, "true")
+            .Bool
+        }
+        'f' => {
+            r.scan_word(src, "false")
+            .Bool
+        }
+        'n' => {
+            r.scan_word(src, "null")
+            .Null
+        }
+        _ => {
+            if src[r.at] == '-' || is_digit(src[r.at]) { r.scan_number(src) } else { r.syntax(src, r.at, "looking for beginning of value") }
+            .Number
+        }
+    }
+}
+
+priv fn JsReader.scan_word(mut r: JsReader, src: [u8], word: str) {
+    for i in 0..word.len() {
+        if r.at >= src.len() || src[r.at] != word.byte(i) {
+            r.syntax(src, r.at, "in literal $word (expecting '${word[i..i + 1]}')")
+            return
+        }
+        r.at += 1
+    }
+}
+
+priv fn JsReader.scan_digits(mut r: JsReader, src: [u8]) {
+    if r.at >= src.len() || !is_digit(src[r.at]) { r.syntax(src, r.at, "in numeric literal") }
+    while r.at < src.len() && is_digit(src[r.at]) { r.at += 1 }
+}
+
+priv fn JsReader.scan_number(mut r: JsReader, src: [u8]) {
+    if src[r.at] == '-' { r.at += 1 }
+    if r.at < src.len() && src[r.at] == '0' { r.at += 1 } else { r.scan_digits(src) }
+    if r.at < src.len() && src[r.at] == '.' {
+        r.at += 1
+        r.scan_digits(src)
+    }
+    if r.at < src.len() && (src[r.at] | 32) == 'e' {
+        r.at += 1
+        if r.at < src.len() && (src[r.at] == '+' || src[r.at] == '-') { r.at += 1 }
+        r.scan_digits(src)
+    }
+}
+
+priv fn JsReader.scan_text(mut r: JsReader, src: [u8]) {
+    let i = r.at + 1
+    while i < src.len() {
+        let c = src[i]
+        if c == '"' {
+            r.at = i + 1
+            return
+        }
+        if c < ' ' {
+            r.syntax(src, i, "in string")
+            return
+        }
+        if c == '\\' {
+            i += 1
+            if i >= src.len() { break }
+            match src[i] {
+                '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => {}
+                'u' => {
+                    for k in 1..5u64 {
+                        if i + k >= src.len() { return r.cut_short() }
+                        if hex_digit(src[i + k]) is .None { return r.bad_escape(src, i - 1, std.num.min(i + 5, src.len())) }
+                    }
+                    i += 4
+                }
+                _ => { return r.bad_escape(src, i - 1, i + 1) }
+            }
+        }
+        i += 1
+    }
+    r.cut_short()
+}
+
+/// The text of a scanned string. What is not UTF-8 becomes U+FFFD, as in Go.
+priv fn unquoted(raw: [u8]) -> str {
+    let body = raw[1..raw.len() - 1]
+    if std.bytes.find_byte(body, 0, body.len(), '\\') == body.len() { return std.text.from_utf8_lossy(body) }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < body.len() {
+        let c = body[i]
+        i += 1
+        if c != '\\' {
+            out.push_byte(c)
+            continue
+        }
+        let e = body[i]
+        i += 1
+        match e {
+            'b' => out.push_byte(8)
+            'f' => out.push_byte(12)
+            'n' => out.push_byte('\n')
+            'r' => out.push_byte('\r')
+            't' => out.push_byte('\t')
+            'u' => {
+                let unit = hex_unit(body, i)
+                i += 4
+                if unit >= 0xD800 && unit < 0xDC00 && i + 6 <= body.len() && body[i] == '\\' && body[i + 1] == 'u' {
+                    let low = hex_unit(body, i + 2)
+                    if low >= 0xDC00 && low < 0xE000 {
+                        unit = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)
+                        i += 6
+                    }
+                }
+                let _ = out.push_scalar(if unit >= 0xD800 && unit < 0xE000 { 0xFFFD } else { unit })
+            }
+            _ => out.push_byte(e)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn hex_unit(body: [u8], at: u64) -> u32 {
+    let n: u32 = 0
+    for k in 0..4u64 { n = n * 16 + (hex_digit(body[at + k]) ?? 0).to_u32() }
+    n
+}
+
+/// A name as Go compares it: letter case does not count.
+priv fn folded(name: str) -> str { lower(name).replace("\u{17f}", "s").replace("\u{212a}", "k") }
+
+priv fn JsReader.node(r: JsReader, id: u32) -> JsNode { r.nodes[id.to_u64()] }
+
+priv fn JsReader.raw(r: JsReader, src: [u8], id: u32) -> str {
+    let n = r.node(id)
+    std.text.from_utf8_lossy(src[n.from.to_u64()..n.to.to_u64()])
+}
+
+/// A member's name as the request has it.
+priv fn JsReader.name(r: JsReader, src: [u8], id: u32) -> str {
+    let n = r.node(id)
+    unquoted(src[n.key_from.to_u64()..n.key_to.to_u64()])
+}
+
+/// The members of an object; none, with an error unless it is null, for another value.
+priv fn JsReader.members(mut r: JsReader, src: [u8], id: u32, path: str, go_type: str) -> Vec<u32> {
+    if r.node(id).kind != .Object {
+        r.mismatch(src, id, path, go_type)
+        return []
+    }
+    r.children(id)
+}
+
+priv fn JsReader.children(r: JsReader, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at = r.node(id).first
+    while at != 0 {
+        out.push(at)
+        at = r.node(at).next
+    }
+    out
+}
+
+/// Go words an error differently for the elements of a list, which it tells by the number.
+priv fn ends_in_number(path: str) -> bool {
+    let i = path.len()
+    while i > 0 && is_digit(path.byte(i - 1)) { i -= 1 }
+    i > 0 && i < path.len() && path.byte(i - 1) == '.'
+}
+
+/// Notes a value of the wrong type; null is none, and leaves what it stands for as it is.
+priv fn JsReader.mismatch(mut r: JsReader, src: [u8], id: u32, path: str, go_type: str) {
+    let what = match r.node(id).kind {
+        .Null => { return }
+        .Bool => "bool"
+        .Number => "number"
+        .Text => "string"
+        .List => "array"
+        .Object => "object"
+    }
+    let number = if r.node(id).kind == .Number && (go_type.contains("int") || go_type == "time.Duration") { " ${r.raw(src, id)}" } else { "" }
+    let place = if path.len() == 0 { "Go value" } else if ends_in_number(path) { "${r.root}$path" } else { "Go struct field ${r.root}$path" }
+    r.fail("json: cannot unmarshal $what$number into $place of type $go_type")
+}
+
+priv fn JsReader.unknown(mut r: JsReader, src: [u8], id: u32) {
+    r.fail("json: unknown field ${go_quote(r.name(src, id))}")
+}
+
+priv fn JsReader.text(mut r: JsReader, src: [u8], id: u32, path: str, mut into: str) {
+    let n = r.node(id)
+    if n.kind == .Text { into = unquoted(src[n.from.to_u64()..n.to.to_u64()]) } else { r.mismatch(src, id, path, "string") }
+}
+
+priv fn JsReader.flag(mut r: JsReader, src: [u8], id: u32, path: str, mut into: bool) {
+    let n = r.node(id)
+    if n.kind == .Bool { into = src[n.from.to_u64()] == 't' } else { r.mismatch(src, id, path, "bool") }
+}
+
+priv fn JsReader.int(mut r: JsReader, src: [u8], id: u32, path: str, go_type: str, mut into: i64) {
+    if r.node(id).kind == .Number {
+        let got = std.num.parse_i64(r.raw(src, id)) catch { std.Malformed { .. } | std.Overflow { .. } => {
+            r.mismatch(src, id, path, go_type)
+            return
+        } }
+        if go_type != "int32" || (got >= -2_147_483_648 && got <= 2_147_483_647) {
+            into = got
+            return
+        }
+    }
+    r.mismatch(src, id, path, go_type)
+}
+
+priv fn JsReader.uint(mut r: JsReader, src: [u8], id: u32, path: str, mut into: u64) {
+    if r.node(id).kind == .Number {
+        let got = std.num.parse_u64(r.raw(src, id)) catch { std.Malformed { .. } | std.Overflow { .. } => {
+            r.mismatch(src, id, path, "uint64")
+            return
+        } }
+        into = got
+        return
+    }
+    r.mismatch(src, id, path, "uint64")
+}
+
+priv fn JsReader.time(mut r: JsReader, src: [u8], id: u32, path: str, mut into: Option<i64>) {
+    match r.node(id).kind {
+        .Null => { into = .None }
+        .Text => match read_time(r.text_at(src, id)) {
+            .Ok(ns) => { into = .Some(ns) }
+            .Err(why) => r.fail(why)
+        }
+        _ => r.mismatch(src, id, path, "time.Time")
+    }
+}
+
+priv fn JsReader.text_at(r: JsReader, src: [u8], id: u32) -> str {
+    let n = r.node(id)
+    unquoted(src[n.from.to_u64()..n.to.to_u64()])
+}
+
+priv fn JsReader.texts(mut r: JsReader, src: [u8], id: u32, path: str, mut into: Vec<str>) {
+    let kind = r.node(id).kind
+    if kind != .List {
+        r.mismatch(src, id, path, "[]string")
+        if kind == .Null { into = [] }
+        return
+    }
+    let entries = r.children(id)
+    let out: Vec<str> = []
+    for i in 0..entries.len() {
+        let text = ""
+        r.text(src, entries[i], "$path.$i", mut text)
+        out.push(text)
+    }
+    into = out
+}
+
+priv fn JsReader.ints(mut r: JsReader, src: [u8], id: u32, path: str, mut into: Vec<i64>) {
+    let kind = r.node(id).kind
+    if kind != .List {
+        r.mismatch(src, id, path, "[]time.Duration")
+        if kind == .Null { into = [] }
+        return
+    }
+    let entries = r.children(id)
+    let out: Vec<i64> = []
+    for i in 0..entries.len() {
+        let n: i64 = 0
+        r.int(src, entries[i], "$path.$i", "time.Duration", mut n)
+        out.push(n)
+    }
+    into = out
+}
+
+priv fn JsReader.pairs(mut r: JsReader, src: [u8], id: u32, path: str, mut into: Vec<(str, str)>) {
+    let kind = r.node(id).kind
+    if kind == .Null { into = [] }
+    for m in r.members(src, id, path, "map[string]string") {
+        let key = r.name(src, m)
+        let text = ""
+        r.text(src, m, "$path.$key", mut text)
+        into.push((key, text))
+    }
+    into = sorted_pairs(into)
+}
+
+priv fn JsReader.bad_word(mut r: JsReader, src: [u8], id: u32) {
+    let n = r.node(id)
+    r.fail("can not unmarshal ${go_quote(src[n.from.to_u64()..n.to.to_u64()])}")
+}
+
+/// One of a few words, which Go compares as they stand in the source. Answers its index.
+priv fn JsReader.word(mut r: JsReader, src: [u8], id: u32, words: Vec<str>) -> Option<u64> {
+    let raw = r.raw(src, id)
+    for i in 0..words.len() { if raw == "\"${words[i]}\"" { return .Some(i) } }
+    r.bad_word(src, id)
+    .None
+}
+
+/// A field of a feature this server lacks: fine as long as it asks for nothing.
+priv fn JsReader.lacking(mut r: JsReader, src: [u8], id: u32, go_type: str, path: str) {
+    let n = r.node(id)
+    let raw = r.raw(src, id)
+    let off = match go_type {
+        "bool" => n.kind == .Null || raw == "false"
+        "int" | "int64" | "time.Duration" => n.kind == .Null || raw == "0"
+        "[]string" | "list" => n.kind == .Null || (n.kind == .List && n.first == 0)
+        _ => n.kind == .Null || (n.kind == .Object && n.first == 0 && path == ".placement")
+    }
+    let right = match n.kind {
+        .Bool => go_type == "bool"
+        .Number => go_type == "int" || go_type == "int64" || go_type == "time.Duration"
+        .List => go_type == "[]string" || go_type == "list"
+        _ => true
+    }
+    if !right { r.mismatch(src, id, path, go_type) }
+    if !off { r.refuse(path[1..].clone()) }
+}
+
+priv fn JsReader.refuse(mut r: JsReader, field: str) { if r.refused is .None { r.refused = .Some(field.clone()) } }
+
+/// The same for a word: `off` asks for nothing, `known` for what this server lacks, and any other
+/// one is `wrong`.
+priv fn JsReader.lacking_word(mut r: JsReader, src: [u8], id: u32, field: str, off: Vec<str>, known: Vec<str>, wrong: str) {
+    let raw = r.raw(src, id)
+    for word in off { if raw == "\"$word\"" { return } }
+    for word in known { if raw == "\"$word\"" { return r.refuse(field) } }
+    r.fail(wrong)
+}
+
+/// The pairs of a map in the order of their keys, in which Go writes them. The last of equal keys stays.
+priv fn sorted_pairs(pairs: Vec<(str, str)>) -> Vec<(str, str)> {
+    let order = pairs.clone()
+    order.sort_by(|a, b| a.0.cmp(b.0))
+    let out: Vec<(str, str)> = []
+    for i in 0..order.len() { if i + 1 == order.len() || order[i].0 != order[i + 1].0 { out.push(order[i].clone()) } }
+    out
+}
+
+// ---- times and quoting
+
+/// Days from 1970-01-01 to a date of the Gregorian calendar.
+priv fn days_of(year: i64, month: i64, day: i64) -> i64 {
+    // Years that start in March put the leap day last. 400 is added to stay above zero.
+    let y = (if month <= 2 { year - 1 } else { year }) + 400
+    let m = (month + 9) % 12
+    y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + day - 1 - 719_468 - 146_097
+}
+
+/// `ns` as RFC 3339 in UTC, without the zeros that end the fraction.
+/// i64.MIN, to which `parse_time` brings what is too early, stands for Go's zero time.
+pub fn write_time(mut out: std.bytes.Bytes, ns: i64) {
+    if ns == i64.MIN { return out.push_str("0001-01-01T00:00:00Z") }
+    let rest = ((ns % 86_400_000_000_000) + 86_400_000_000_000) % 86_400_000_000_000
+    // From 0000-03-01, in eras of 400 years. Day numbers are positive: i64 starts in 1677.
+    let days = ns / 86_400_000_000_000 - (if ns < 0 && rest != 0 { 1i64 } else { 0 }) + 719_468
+    let era = days / 146_097
+    let of_era = days % 146_097
+    let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365
+    let day_of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let m = (5 * day_of_year + 2) / 153
+    let month = if m < 10 { m + 3 } else { m - 9 }
+    push_padded(mut out, era * 400 + year_of_era + (if month <= 2 { 1i64 } else { 0 }), 4)
+    out.push_byte('-')
+    push_padded(mut out, month, 2)
+    out.push_byte('-')
+    push_padded(mut out, day_of_year - (153 * m + 2) / 5 + 1, 2)
+    out.push_byte('T')
+    let secs = rest / SEC
+    push_padded(mut out, secs / 3600, 2)
+    out.push_byte(':')
+    push_padded(mut out, secs / 60 % 60, 2)
+    out.push_byte(':')
+    push_padded(mut out, secs % 60, 2)
+    let fraction = rest % SEC
+    if fraction > 0 {
+        out.push_byte('.')
+        let width: u64 = 9
+        while fraction % 10 == 0 {
+            fraction /= 10
+            width -= 1
+        }
+        push_padded(mut out, fraction, width)
+    }
+    out.push_byte('Z')
+}
+
+priv fn push_padded(mut out: std.bytes.Bytes, n: i64, width: u64) {
+    let text = "$n"
+    for _ in text.len()..width { out.push_byte('0') }
+    out.push_str(text)
+}
+
+/// Reads an RFC 3339 time as unix ns. One outside the years 1678 to 2261 becomes the nearest
+/// time that fits.
+pub fn parse_time(text: [u8]) -> Option<i64> { read_time(std.text.from_utf8_lossy(text)).ok() }
+
+priv fn time_wrong(text: str, rest: u64, want: str) -> str {
+    "parsing time ${time_quote(text)} as \"2006-01-02T15:04:05Z07:00\": cannot parse ${time_quote(text[rest..])} as \"$want\""
+}
+priv fn time_outside(text: str, what: str) -> str { "parsing time ${time_quote(text)}: $what out of range" }
+
+/// Go's `time.Parse`, with its messages.
+priv fn read_time(text: str) -> Result<i64, str> {
+    let at: u64 = 0
+    let fields: [i64; 6] = [0; 6]
+    let wants: [str; 6] = ["2006", "01", "02", "15", "04", "05"]
+    let marks: [str; 6] = ["", "-", "-", "T", ":", ":"]
+    for i in 0..6u64 {
+        if i > 0 {
+            if !text[at..].starts_with(marks[i]) { return .Err(time_wrong(text, at, marks[i])) }
+            at += 1
+        }
+        let digits: u64 = 0
+        let most: u64 = if i == 0 { 4 } else { 2 }
+        while digits < most && at + digits < text.len() && is_digit(text.byte(at + digits)) { digits += 1 }
+        // Only the hour may have one digit.
+        if digits < most && !(i == 3 && digits == 1) { return .Err(time_wrong(text, at, wants[i])) }
+        for k in 0..digits { fields[i] = fields[i] * 10 + (text.byte(at + k) - '0').to_i64() }
+        at += digits
+        if i == 1 && (fields[1] < 1 || fields[1] > 12) { return .Err(time_outside(text, "month")) }
+        if i == 3 && fields[3] > 23 { return .Err(time_outside(text, "hour")) }
+        if i == 4 && fields[4] > 59 { return .Err(time_outside(text, "minute")) }
+        if i == 5 && fields[5] > 59 { return .Err(time_outside(text, "second")) }
+    }
+    let nanos: i64 = 0
+    if at + 1 < text.len() && (text.byte(at) == '.' || text.byte(at) == ',') && is_digit(text.byte(at + 1)) {
+        at += 1
+        let scale: i64 = 100_000_000
+        while at < text.len() && is_digit(text.byte(at)) {
+            nanos += (text.byte(at) - '0').to_i64() * scale
+            scale /= 10
+            at += 1
+        }
+    }
+    let offset: i64 = 0
+    if at < text.len() && text.byte(at) == 'Z' {
+        at += 1
+    } else {
+        if text.len() < at + 6 || text.byte(at + 3) != ':' || (text.byte(at) != '+' && text.byte(at) != '-') { return .Err(time_wrong(text, at, "Z07:00")) }
+        for k in [1u64, 2, 4, 5] { if !is_digit(text.byte(at + k)) { return .Err(time_wrong(text, at, "Z07:00")) } }
+        let hours = (text.byte(at + 1) - '0').to_i64() * 10 + (text.byte(at + 2) - '0').to_i64()
+        let minutes = (text.byte(at + 4) - '0').to_i64() * 10 + (text.byte(at + 5) - '0').to_i64()
+        if hours > 24 { return .Err(time_outside(text, "time zone offset hour")) }
+        if minutes > 60 { return .Err(time_outside(text, "time zone offset minute")) }
+        offset = (hours * 60 + minutes) * 60
+        if text.byte(at) == '-' { offset = -offset }
+        at += 6
+    }
+    if at < text.len() { return .Err("parsing time ${time_quote(text)}: extra text: ${time_quote(text[at..])}") }
+    let (year, month, day) = (fields[0], fields[1], fields[2])
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let longest: i64 = if month == 2 { if leap { 29 } else { 28 } } else if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+    if day < 1 || day > longest { return .Err(time_outside(text, "day")) }
+    let secs = days_of(year, month, day) * 86_400 + fields[3] * 3600 + fields[4] * 60 + fields[5] - offset
+    // The part below a second takes the sign of the rest, so that only the sum can be out of range.
+    let (whole, part) = if secs < 0 && nanos > 0 { (secs + 1, nanos - SEC) } else { (secs, nanos) }
+    let ns = try { whole.checked_mul(SEC)?.checked_add(part)? } catch { std.Overflow { .. } => if secs < 0 { i64.MIN } else { i64.MAX } }
+    .Ok(ns)
+}
+
+/// As the package `time` of Go quotes a text in its errors.
+priv fn time_quote(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < ' ' || c >= 0x80 {
+            out.push_str("\\x")
+            out.push_hex(c.to_u64(), 2, .Lower)
+        } else {
+            if c == '"' || c == '\\' { out.push_byte('\\') }
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// As Go's `%q`.
+priv fn go_quote(text: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        let width = std.bytes.utf8_step(text, i) catch { std.Malformed { .. } => 0 }
+        match c {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            7 => out.push_str("\\a")
+            8 => out.push_str("\\b")
+            12 => out.push_str("\\f")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            11 => out.push_str("\\v")
+            _ => if c < ' ' || c == 0x7F || width == 0 {
+                out.push_str("\\x")
+                out.push_hex(c.to_u64(), 2, .Lower)
+            } else {
+                let point = if width == 1 { c.to_u64() } else { c.to_u64() & (0x7Fu64 >> width) }
+                for k in 1..width { point = (point << 6) | (text[i + k].to_u64() & 0x3F) }
+                if !is_invisible(point) { out.push_bytes(text[i..i + width]) } else {
+                    out.push_str("\\u")
+                    out.push_hex(point, 4, .Lower)
+                }
+            }
+        }
+        i += std.num.max(width, 1)
+    }
+    out.push_byte('"')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Blanks, controls and private characters, which `%q` escapes; unassigned ones are left out.
+priv fn is_invisible(c: u64) -> bool {
+    (c >= 0x80 && c <= 0xA0) || c == 0xAD || c == 0x61C || c == 0x1680 || c == 0x180E || (c >= 0x2000 && c <= 0x200F)
+        || (c >= 0x2028 && c <= 0x202F) || (c >= 0x205F && c <= 0x206F) || c == 0x3000 || (c >= 0xE000 && c <= 0xF8FF) || c == 0xFEFF
+        || (c >= 0xFFF0 && c <= 0xFFFB)
+}
+
+/// A length of time as Go prints it: "1m30s", "1.5s", "20ms".
+priv fn go_duration(ns: i64) -> str {
+    if ns < 0 { return if ns == i64.MIN { "-2562047h47m16.854775808s" } else { "-${go_duration(-ns)}" } }
+    if ns < SEC {
+        let (unit, name) = if ns < 1000 { (1i64, "ns") } else if ns < MS { (1000i64, "\u{b5}s") } else { (MS, "ms") }
+        return if ns == 0 { "0s" } else { "${decimal(ns, unit)}$name" }
+    }
+    let secs = "${decimal(ns % (60 * SEC), SEC)}s"
+    let minutes = ns / (60 * SEC)
+    if minutes == 0 { return secs }
+    if minutes < 60 { return "${minutes}m$secs" }
+    "${minutes / 60}h${minutes % 60}m$secs"
+}
+
+priv fn decimal(n: i64, unit: i64) -> str {
+    let out = "${n / unit}"
+    let rest = n % unit
+    if rest > 0 { out.push(".") }
+    let scale = unit / 10
+    while rest > 0 {
+        out.push("${rest / scale}")
+        rest %= scale
+        scale /= 10
+    }
+    out
+}
+
+// ---- subjects
+
+/// Go's rule for the subjects of streams and consumers: wildcards are fine, blanks are not.
+pub fn valid_js_subject(subject: [u8]) -> bool {
+    for c in subject { if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12 { return false } }
+    valid_filter(subject)
+}
+
+/// A name of a stream or a consumer.
+pub fn valid_js_name(name: str) -> bool {
+    for i in 0..name.len() {
+        match name.byte(i) {
+            ' ' | '\t' | '\r' | '\n' | 12 | '.' | '*' | '>' | '\\' | '/' => { return false }
+            _ => {}
+        }
+    }
+    name.len() > 0
+}
+
+/// Whether every subject that `inner` matches is matched by `outer` too. Both are valid.
+pub fn subject_within(inner: [u8], outer: [u8]) -> bool { compare_subjects(inner, outer, false) }
+
+/// Whether some subject is matched by both. Both are valid.
+pub fn subjects_collide(a: [u8], b: [u8]) -> bool { compare_subjects(a, b, true) }
+
+priv fn compare_subjects(a: [u8], b: [u8], collide: bool) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    loop {
+        let a_end = std.bytes.find_byte(a, i, a.len(), '.')
+        let b_end = std.bytes.find_byte(b, j, b.len(), '.')
+        let a_one = if a_end - i == 1 { a[i] } else { 0u8 }
+        let b_one = if b_end - j == 1 { b[j] } else { 0u8 }
+        if b_one == '>' { return true }
+        if a_one == '>' { return collide }
+        if b_one != '*' && !(collide && a_one == '*') && a[i..a_end] != b[j..b_end] { return false }
+        if a_end == a.len() || b_end == b.len() { return a_end == a.len() && b_end == b.len() }
+        i = a_end + 1
+        j = b_end + 1
+    }
+}
+
+priv fn meet(a: str, b: str, within: bool) -> bool {
+    if within { subject_within(a, b) || subject_within(b, a) } else { subjects_collide(a, b) }
+}
+
+/// The first pair, in Go's order, of subjects that meet; `within` asks that one holds the other.
+/// Only pairs with a wildcard are compared one by one.
+priv fn first_overlap(subjects: Vec<str>, within: bool) -> Result<Option<(u64, u64)>, str> {
+    let wild: Vec<u64> = []
+    for i in 0..subjects.len() { if has_wildcard(subjects[i]) { wild.push(i) } }
+    if wild.len() * subjects.len() > MAX_COMPARISONS { return .Err("too many subjects with wildcards") }
+    // The next entry equal to each one.
+    let twin: Vec<u64> = Vec.filled(subjects.len(), 0)
+    let seen: Map<str, u64> = Map.new()
+    let i = subjects.len()
+    while i > 0 {
+        i -= 1
+        twin[i] = seen.get(subjects[i]) ?? 0
+        seen.insert(subjects[i].clone(), i)
+    }
+    let from: u64 = 0
+    for i in 0..subjects.len() {
+        while from < wild.len() && wild[from] <= i { from += 1 }
+        let other = twin[i]
+        if has_wildcard(subjects[i]) {
+            for j in i + 1..subjects.len() { if meet(subjects[i], subjects[j], within) { return .Ok(.Some((i, j))) } }
+        } else {
+            for k in from..wild.len() {
+                if other != 0 && wild[k] > other { break }
+                if meet(subjects[i], subjects[wild[k]], within) { return .Ok(.Some((i, wild[k]))) }
+            }
+            if other != 0 { return .Ok(.Some((i, other))) }
+        }
+    }
+    .Ok(.None)
+}
+
+// ---- requests
+
+/// Reads all values of a request with `each`, or gives Go's error for the whole of it.
+priv fn read_request(json: [u8], root: str, each: |mut JsReader, u32| -> ()) -> Result<Option<str>, ApiError> {
+    let r = JsReader { root: root.clone() }
+    if json.len() >= 0xFFFF_FFFF { return .Err(api_error_with(JS_INVALID_JSON, "too long")) }
+    loop {
+        r.skip(json)
+        if r.at >= json.len() { break }
+        r.nodes.clear()
+        r.nodes.push(JsNode { kind: .Null, from: 0, to: 0 })
+        let id = r.scan(json)
+        if id != 0 { each(mut r, id) }
+        if r.error is .Some(why) { return .Err(api_error_with(JS_INVALID_JSON, why)) }
+    }
+    .Ok(r.refused.clone())
+}
+
+/// Reads the body of a request that creates or updates a stream.
+pub fn parse_stream_config(json: [u8]) -> Result<StreamRequest, ApiError> {
+    // Go's zero values; `check_stream` puts the defaults.
+    let out = StreamRequest { cfg: StreamConfig { max_consumers: 0, max_msgs: 0, max_bytes: 0, max_msgs_per_subject: 0, max_msg_size: 0 } }
+    let replicas: i64 = 0
+    let refused = match read_request(json, "StreamConfigRequest", |mut r, id| {
+        for m in r.members(json, id, "", "server.StreamConfigRequest") { read_stream_member(mut r, json, m, mut out, mut replicas) }
+    }) {
+        .Ok(refused) => refused
+        .Err(e) => { return .Err(e) }
+    }
+    if replicas < 0 { return .Err(api_error(JS_REPLICAS_COUNT_CANNOT_BE_NEGATIVE)) }
+    if replicas > 5 { return .Err(bad_stream("maximum replicas is 5")) }
+    if replicas > 1 { return .Err(api_error(JS_STREAM_REPLICAS_NOT_SUPPORTED)) }
+    if refused is .Some(field) { return .Err(bad_stream("field \"$field\" is not supported by this server")) }
+    .Ok(out)
+}
+
+priv fn read_stream_member(mut r: JsReader, json: [u8], m: u32, mut out: StreamRequest, mut replicas: i64) {
+    let name = r.name(json, m)
+    let path = ".$name"
+    match folded(name) {
+        "name" => r.text(json, m, path, mut out.cfg.name)
+        "description" => r.text(json, m, path, mut out.cfg.description)
+        "subjects" => r.texts(json, m, path, mut out.cfg.subjects)
+        "retention" => if r.word(json, m, ["limits", "interest", "workqueue"]) is .Some(i) { out.cfg.retention = if i == 0 { .Limits } else if i == 1 { .Interest } else { .WorkQueue } }
+        "max_consumers" => r.int(json, m, path, "int", mut out.cfg.max_consumers)
+        "max_msgs" => r.int(json, m, path, "int64", mut out.cfg.max_msgs)
+        "max_bytes" => r.int(json, m, path, "int64", mut out.cfg.max_bytes)
+        "max_age" => r.int(json, m, path, "time.Duration", mut out.cfg.max_age_ns)
+        "max_msgs_per_subject" => r.int(json, m, path, "int64", mut out.cfg.max_msgs_per_subject)
+        "max_msg_size" => r.int(json, m, path, "int32", mut out.cfg.max_msg_size)
+        "discard" => {
+            // The one word whose letter case does not count.
+            let raw = lower(r.raw(json, m))
+            if raw == "\"old\"" { out.cfg.discard = .Old } else if raw == "\"new\"" { out.cfg.discard = .New } else { r.bad_word(json, m) }
+        }
+        "storage" => if r.word(json, m, ["file", "memory"]) is .Some(i) { out.cfg.storage = if i == 0 { .File } else { .Memory } }
+        "num_replicas" => r.int(json, m, path, "int", mut replicas)
+        "no_ack" => r.flag(json, m, path, mut out.cfg.no_ack)
+        "duplicate_window" => r.int(json, m, path, "time.Duration", mut out.cfg.duplicate_window_ns)
+        "first_seq" => r.uint(json, m, path, mut out.cfg.first_seq)
+        "allow_direct" => r.flag(json, m, path, mut out.cfg.allow_direct)
+        "mirror_direct" => r.flag(json, m, path, mut out.mirror_direct)
+        "discard_new_per_subject" => r.flag(json, m, path, mut out.cfg.discard_new_per_subject)
+        "sealed" => r.flag(json, m, path, mut out.cfg.sealed)
+        "deny_delete" => r.flag(json, m, path, mut out.cfg.deny_delete)
+        "deny_purge" => r.flag(json, m, path, mut out.cfg.deny_purge)
+        "allow_rollup_hdrs" => r.flag(json, m, path, mut out.cfg.allow_rollup)
+        "consumer_limits" => {
+            for n in r.members(json, m, path, "server.StreamConsumerLimits") {
+                let name = r.name(json, n)
+                match folded(name) {
+                    "inactive_threshold" => r.int(json, n, "$path.$name", "time.Duration", mut out.cfg.consumer_inactive_threshold_ns)
+                    "max_ack_pending" => r.int(json, n, "$path.$name", "int", mut out.cfg.consumer_max_ack_pending)
+                    _ => r.unknown(json, n)
+                }
+            }
+        }
+        "metadata" => r.pairs(json, m, path, mut out.cfg.metadata)
+        "pedantic" => r.flag(json, m, path, mut out.pedantic)
+        "allow_msg_ttl" | "allow_msg_counter" | "allow_atomic" | "allow_msg_schedules" | "allow_batched" => r.lacking(json, m, "bool", path)
+        "subject_delete_marker_ttl" => r.lacking(json, m, "time.Duration", path)
+        "sources" => r.lacking(json, m, "list", path)
+        "compression" => {
+            if r.node(m).kind != .Text { r.mismatch(json, m, "", "string") }
+            r.lacking_word(json, m, "compression", ["none"], ["s2"], "unknown compression algorithm")
+        }
+        "persist_mode" => {
+            if r.raw(json, m) == "\"async\"" { r.refuse("persist_mode") } else { let _ = r.word(json, m, ["default", ""]) }
+        }
+        "placement" => r.lacking(json, m, "server.Placement", path)
+        "mirror" => r.lacking(json, m, "server.StreamSource", path)
+        "subject_transform" => r.lacking(json, m, "server.SubjectTransformConfig", path)
+        "republish" => r.lacking(json, m, "server.RePublish", path)
+        _ => r.unknown(json, m)
+    }
+}
+
+/// Reads the body of a request that creates or updates a consumer.
+pub fn parse_consumer_request(json: [u8]) -> Result<ConsumerRequest, ApiError> {
+    let out = ConsumerRequest { cfg: ConsumerConfig {} }
+    let refused = match read_request(json, "CreateConsumerRequest", |mut r, id| {
+        for m in r.members(json, id, "", "server.CreateConsumerRequest") {
+            let name = r.name(json, m)
+            match folded(name) {
+                "stream_name" => r.text(json, m, ".$name", mut out.stream)
+                "action" => match r.raw(json, m) {
+                    "\"\"" => { out.action = .Any }
+                    "\"create\"" => { out.action = .Create }
+                    "\"update\"" => { out.action = .Update }
+                    raw => r.fail("unknown consumer action: $raw")
+                }
+                "pedantic" => r.flag(json, m, ".$name", mut out.pedantic)
+                "config" => {
+                    for n in r.members(json, m, ".$name", "server.ConsumerConfig") { read_consumer_member(mut r, json, n, ".$name", mut out.cfg) }
+                }
+                _ => r.unknown(json, m)
+            }
+        }
+    }) {
+        .Ok(refused) => refused
+        .Err(e) => { return .Err(e) }
+    }
+    if out.cfg.num_replicas > 1 { return .Err(api_error(JS_STREAM_REPLICAS_NOT_SUPPORTED)) }
+    if refused is .Some(field) { return .Err(api_error_with(JS_CONSUMER_CREATE, "field \"$field\" is not supported by this server")) }
+    .Ok(out)
+}
+
+/// Reads settings written by `write_consumer_config`.
+pub fn parse_consumer_config(json: [u8]) -> Result<ConsumerConfig, ApiError> {
+    let out = ConsumerConfig {}
+    match read_request(json, "ConsumerConfig", |mut r, id| {
+        for m in r.members(json, id, "", "server.ConsumerConfig") { read_consumer_member(mut r, json, m, "", mut out) }
+    }) {
+        .Ok(_) => .Ok(out)
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn read_consumer_member(mut r: JsReader, json: [u8], m: u32, parent: str, mut out: ConsumerConfig) {
+    let name = r.name(json, m)
+    let path = "$parent.$name"
+    match folded(name) {
+        "durable_name" => r.text(json, m, path, mut out.durable)
+        "name" => r.text(json, m, path, mut out.name)
+        "description" => r.text(json, m, path, mut out.description)
+        "deliver_policy" => if r.word(json, m, ["all", "last", "new", "by_start_sequence", "by_start_time", "last_per_subject", "undefined"]) is .Some(i) {
+            out.deliver_policy = match i {
+                1 => .Last
+                2 => .New
+                3 => .ByStartSequence
+                4 => .ByStartTime
+                5 => .LastPerSubject
+                _ => .All
+            }
+        }
+        "opt_start_seq" => r.uint(json, m, path, mut out.opt_start_seq)
+        "opt_start_time" => r.time(json, m, path, mut out.opt_start_time)
+        "ack_policy" => {
+            if r.raw(json, m) == "\"flow_control\"" { r.refuse("ack_policy: flow_control") }
+            else if r.word(json, m, ["none", "all", "explicit"]) is .Some(i) { out.ack_policy = if i == 0 { .None } else if i == 1 { .All } else { .Explicit } }
+        }
+        "ack_wait" => r.int(json, m, path, "time.Duration", mut out.ack_wait_ns)
+        "max_deliver" => r.int(json, m, path, "int", mut out.max_deliver)
+        "backoff" => r.ints(json, m, path, mut out.backoff_ns)
+        "filter_subject" => r.text(json, m, path, mut out.filter_subject)
+        "filter_subjects" => r.texts(json, m, path, mut out.filter_subjects)
+        "replay_policy" => if r.word(json, m, ["instant", "original"]) is .Some(i) { out.replay_policy = if i == 0 { .Instant } else { .Original } }
+        "rate_limit_bps" => r.uint(json, m, path, mut out.rate_limit_bps)
+        "sample_freq" => r.text(json, m, path, mut out.sample_freq)
+        "max_waiting" => r.int(json, m, path, "int", mut out.max_waiting)
+        "max_ack_pending" => r.int(json, m, path, "int", mut out.max_ack_pending)
+        "flow_control" => r.flag(json, m, path, mut out.flow_control)
+        "headers_only" => r.flag(json, m, path, mut out.headers_only)
+        "max_batch" => r.int(json, m, path, "int", mut out.max_batch)
+        "max_expires" => r.int(json, m, path, "time.Duration", mut out.max_expires_ns)
+        "max_bytes" => r.int(json, m, path, "int", mut out.max_bytes)
+        "deliver_subject" => r.text(json, m, path, mut out.deliver_subject)
+        "deliver_group" => r.text(json, m, path, mut out.deliver_group)
+        "idle_heartbeat" => r.int(json, m, path, "time.Duration", mut out.idle_heartbeat_ns)
+        "inactive_threshold" => r.int(json, m, path, "time.Duration", mut out.inactive_threshold_ns)
+        "num_replicas" => r.int(json, m, path, "int", mut out.num_replicas)
+        "mem_storage" => r.flag(json, m, path, mut out.mem_storage)
+        "metadata" => r.pairs(json, m, path, mut out.metadata)
+        "pause_until" => r.time(json, m, path, mut out.pause_until)
+        "direct" | "sourcing" => r.lacking(json, m, "bool", path)
+        "priority_groups" => r.lacking(json, m, "[]string", path)
+        "priority_policy" => r.lacking_word(json, m, "priority_policy", ["none"], ["overflow", "pinned_client", "prioritized"], "unknown priority policy: ${r.raw(json, m)}")
+        "priority_timeout" => r.lacking(json, m, "time.Duration", path)
+        _ => r.unknown(json, m)
+    }
+}
+
+/// Reads a small request: `each` takes a member, its name and its path, and answers whether it knows it.
+priv fn read_small(json: [u8], go_type: str, each: |mut JsReader, u32, str, str| -> bool) -> Option<ApiError> {
+    match read_request(json, go_type, |mut r, id| {
+        for m in r.members(json, id, "", "server.$go_type") {
+            let name = r.name(json, m)
+            if !each(mut r, m, folded(name), ".$name") { r.unknown(json, m) }
+        }
+    }) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+}
+
+/// Whether a request that takes no body has none, `{}` included.
+pub fn is_empty_request(json: [u8]) -> bool {
+    if json.len() == 0 { return true }
+    let empty = false
+    let count: u64 = 0
+    let read = read_request(json, "", |mut r, id| {
+        count += 1
+        empty = r.node(id).kind == .Object && r.node(id).first == 0
+    })
+    read is .Ok(_) && empty && count == 1
+}
+
+/// Go reads the body of some requests only if it starts as an object or a list.
+pub fn has_json_body(json: [u8]) -> bool {
+    for c in json { if !is_json_space(c) { return c == '{' || c == '[' } }
+    false
+}
+
+/// For the lists of names and details of streams (`with_subject`) and consumers.
+pub fn parse_offset_request(json: [u8], go_type: str = "JSApiStreamNamesRequest", with_subject: bool = true) -> Result<OffsetRequest, ApiError> {
+    let out = OffsetRequest {}
+    let bad = read_small(json, go_type, |mut r, m, key, path| {
+        match key {
+            "offset" => r.int(json, m, path, "int", mut out.offset)
+            "subject" => if with_subject { r.text(json, m, path, mut out.subject) } else { return false }
+            _ => { return false }
+        }
+        true
+    })
+    if bad is .Some(e) { .Err(e) } else { .Ok(out) }
+}
+
+pub fn parse_stream_info_request(json: [u8]) -> Result<StreamInfoRequest, ApiError> {
+    let out = StreamInfoRequest {}
+    let bad = read_small(json, "JSApiStreamInfoRequest", |mut r, m, key, path| {
+        match key {
+            "offset" => r.int(json, m, path, "int", mut out.offset)
+            "deleted_details" => r.flag(json, m, path, mut out.deleted_details)
+            "subjects_filter" => r.text(json, m, path, mut out.subjects_filter)
+            _ => { return false }
+        }
+        true
+    })
+    if bad is .Some(e) { .Err(e) } else { .Ok(out) }
+}
+
+pub fn parse_purge(json: [u8]) -> Result<PurgeRequest, ApiError> {
+    let out = PurgeRequest {}
+    let bad = read_small(json, "JSApiStreamPurgeRequest", |mut r, m, key, path| {
+        match key {
+            "seq" => r.uint(json, m, path, mut out.seq)
+            "filter" => r.text(json, m, path, mut out.filter)
+            "keep" => r.uint(json, m, path, mut out.keep)
+            _ => { return false }
+        }
+        true
+    })
+    if bad is .Some(e) { .Err(e) } else { .Ok(out) }
+}
+
+pub fn parse_msg_delete(json: [u8]) -> Result<MsgDeleteRequest, ApiError> {
+    let out = MsgDeleteRequest {}
+    let bad = read_small(json, "JSApiMsgDeleteRequest", |mut r, m, key, path| {
+        match key {
+            "seq" => r.uint(json, m, path, mut out.seq)
+            "no_erase" => r.flag(json, m, path, mut out.no_erase)
+            _ => { return false }
+        }
+        true
+    })
+    if bad is .Some(e) { .Err(e) } else { .Ok(out) }
+}
+
+pub fn parse_msg_get(json: [u8]) -> Result<MsgGetRequest, ApiError> {
+    let out = MsgGetRequest {}
+    let bad = read_small(json, "JSApiMsgGetRequest", |mut r, m, key, path| read_get_member(mut r, json, m, key, path, mut out))
+    if bad is .Some(e) { .Err(e) } else { .Ok(out) }
+}
+
+/// The same for a direct get, where Go takes unknown members.
+pub fn parse_direct_get(json: [u8]) -> Result<MsgGetRequest, ApiError> {
+    let out = MsgGetRequest {}
+    let bad = read_single(json, "JSApiMsgGetRequest", "JSApiMsgGetRequest", |mut r, m, key, path| { let _ = read_get_member(mut r, json, m, key, path, mut out) })
+    if bad is .Some(why) { .Err(api_error_with(JS_INVALID_JSON, why)) } else { .Ok(out) }
+}
+
+priv fn read_get_member(mut r: JsReader, json: [u8], m: u32, key: str, path: str, mut out: MsgGetRequest) -> bool {
+    match key {
+        "seq" => r.uint(json, m, path, mut out.seq)
+        "last_by_subj" => r.text(json, m, path, mut out.last_by_subj)
+        "next_by_subj" => r.text(json, m, path, mut out.next_by_subj)
+        "batch" => r.int(json, m, path, "int", mut out.batch)
+        "max_bytes" => r.int(json, m, path, "int", mut out.max_bytes)
+        "start_time" => r.time(json, m, path, mut out.start_time)
+        "multi_last" => r.texts(json, m, path, mut out.multi_last)
+        "up_to_seq" => r.uint(json, m, path, mut out.up_to_seq)
+        "up_to_time" => r.time(json, m, path, mut out.up_to_time)
+        "no_hdr" => r.flag(json, m, path, mut out.no_hdr)
+        _ => { return false }
+    }
+    true
+}
+
+pub fn parse_pause(json: [u8]) -> Result<PauseRequest, ApiError> {
+    let out = PauseRequest {}
+    let bad = read_small(json, "JSApiConsumerPauseRequest", |mut r, m, key, path| {
+        if key == "pause_until" && r.node(m).kind != .Null { r.time(json, m, path, mut out.pause_until) }
+        key == "pause_until"
+    })
+    if bad is .Some(e) { return .Err(e) }
+    // Go's zero time means none.
+    if out.pause_until == .Some(i64.MIN) { out.pause_until = .None }
+    .Ok(out)
+}
+
+/// Reads one value as Go's `json.Unmarshal` does: unknown members are fine. Answers its bare text on errors.
+priv fn read_single(json: [u8], root: str, go_type: str, each: |mut JsReader, u32, str, str| -> ()) -> Option<str> {
+    if json.len() >= 0xFFFF_FFFF { return .Some("too long") }
+    let r = JsReader { root: root.clone(), single: true }
+    r.nodes.push(JsNode { kind: .Null, from: 0, to: 0 })
+    let id = r.scan(json)
+    if id != 0 {
+        r.skip(json)
+        if r.at < json.len() { r.syntax(json, r.at, "after top-level value") }
+    }
+    if r.error is .None {
+        for m in r.members(json, id, "", "server.$go_type") {
+            let name = r.name(json, m)
+            each(mut r, m, folded(name), ".$name")
+        }
+    }
+    r.error.clone()
+}
+
+/// Reads the request of a pull consumer's client. The error is Go's bare text.
+pub fn parse_next_request(json: [u8]) -> Result<NextRequest, str> {
+    if plain_next_request(json) is .Some(q) { return .Ok(q) }
+    let out = NextRequest {}
+    // Go decodes into a pointer here, and names no type.
+    let bad = read_single(json, "", "JSApiConsumerGetNextRequest", |mut r, m, key, path| {
+        match key {
+            "expires" => r.int(json, m, path, "time.Duration", mut out.expires)
+            "batch" => r.int(json, m, path, "int", mut out.batch)
+            "max_bytes" => r.int(json, m, path, "int", mut out.max_bytes)
+            "no_wait" => r.flag(json, m, path, mut out.no_wait)
+            "idle_heartbeat" => r.int(json, m, path, "time.Duration", mut out.idle_heartbeat)
+            "group" => r.text(json, m, path, mut out.group)
+            "min_pending" => r.int(json, m, path, "int64", mut out.min_pending)
+            "min_ack_pending" => r.int(json, m, path, "int64", mut out.min_ack_pending)
+            "id" => r.text(json, m, path, mut out.id)
+            "priority" => r.int(json, m, path, "int", mut out.priority)
+            _ => {}
+        }
+    })
+    if bad is .Some(why) { .Err(why) } else { .Ok(out) }
+}
+
+/// The usual requests, read in one go: known names, short whole numbers and flags. None for the
+/// others, errors included.
+priv fn plain_next_request(json: [u8]) -> Option<NextRequest> {
+    let out = NextRequest {}
+    let n = json.len()
+    let i = after_space(json, 0)
+    if i >= n || json[i] != '{' { return .None }
+    i = after_space(json, i + 1)
+    if i < n && json[i] == '}' { return if after_space(json, i + 1) == n { .Some(out) } else { .None } }
+    loop {
+        if i >= n || json[i] != '"' { return .None }
+        let from = i + 1
+        let to = std.bytes.find_byte(json, from, n, '"')
+        i = after_space(json, to + 1)
+        if i >= n || json[i] != ':' { return .None }
+        i = after_space(json, i + 1)
+        let start = i
+        while i < n && json[i] != ',' && json[i] != '}' && !is_json_space(json[i]) { i += 1 }
+        let end = i
+        i = after_space(json, i)
+        if i >= n { return .None }
+        let name = json[from..to]
+        if same(name, "no_wait") {
+            if same(json[start..end], "true") { out.no_wait = true } else if same(json[start..end], "false") { out.no_wait = false } else { return .None }
+        } else {
+            let .Some(value) = short_number(json[start..end]) else { return .None }
+            if same(name, "expires") { out.expires = value }
+            else if same(name, "batch") { out.batch = value }
+            else if same(name, "idle_heartbeat") { out.idle_heartbeat = value }
+            else if same(name, "max_bytes") { out.max_bytes = value }
+            else { return .None }
+        }
+        if json[i] == '}' { return if after_space(json, i + 1) == n { .Some(out) } else { .None } }
+        if json[i] != ',' { return .None }
+        i = after_space(json, i + 1)
+    }
+}
+priv fn same(a: [u8], b: [u8]) -> bool { a == b }
+
+priv fn after_space(json: [u8], from: u64) -> u64 {
+    let i = from
+    while i < json.len() && is_json_space(json[i]) { i += 1 }
+    i
+}
+
+/// A whole number of at most 18 digits, as JSON writes it.
+priv fn short_number(text: [u8]) -> Option<i64> {
+    let minus = text.len() > 0 && text[0] == '-'
+    let from: u64 = if minus { 1 } else { 0 }
+    let digits = text.len() - from
+    if digits == 0 || digits > 18 || (digits > 1 && text[from] == '0') { return .None }
+    let n: i64 = 0
+    for i in from..text.len() {
+        if !is_digit(text[i]) { return .None }
+        n = n * 10 + (text[i] - '0').to_i64()
+    }
+    .Some(if minus { -n } else { n })
+}
+
+// ---- writing
+
+/// `text` as a JSON string with Go's escapes.
+pub fn write_json_str(mut out: std.bytes.Bytes, text: str) { push_json_text(mut out, text) }
+
+/// Writes the members of an object, with a comma between two.
+priv fn put_key(mut out: std.bytes.Bytes, key: str) {
+    let n = out.len()
+    if n > 0 && out.byte(n - 1) != '{' { out.push_byte(',') }
+    out.push_byte('"')
+    out.push_str(key)
+    out.push_str("\":")
+}
+
+priv fn put_text(mut out: std.bytes.Bytes, key: str, text: str, always: bool = false) {
+    if text.len() == 0 && !always { return }
+    put_key(mut out, key)
+    write_json_str(mut out, text)
+}
+
+priv fn put_int(mut out: std.bytes.Bytes, key: str, n: i64, always: bool = false) {
+    if n == 0 && !always { return }
+    put_key(mut out, key)
+    out.push_i64(n)
+}
+
+priv fn put_uint(mut out: std.bytes.Bytes, key: str, n: u64, always: bool = false) {
+    if n == 0 && !always { return }
+    put_key(mut out, key)
+    out.push_u64(n)
+}
+
+priv fn put_flag(mut out: std.bytes.Bytes, key: str, on: bool, always: bool = false) {
+    if !on && !always { return }
+    put_key(mut out, key)
+    out.push_str(if on { "true" } else { "false" })
+}
+
+priv fn put_time(mut out: std.bytes.Bytes, key: str, ns: Option<i64>) {
+    let .Some(t) = ns else { return }
+    put_key(mut out, key)
+    out.push_byte('"')
+    write_time(mut out, t)
+    out.push_byte('"')
+}
+
+priv fn put_texts(mut out: std.bytes.Bytes, key: str, texts: Vec<str>) {
+    if texts.len() == 0 { return }
+    put_key(mut out, key)
+    for i in 0..texts.len() {
+        out.push_byte(if i == 0 { '[' } else { ',' })
+        write_json_str(mut out, texts[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn put_metadata(mut out: std.bytes.Bytes, metadata: Vec<(str, str)>, dynamic: bool) {
+    let pairs = metadata.clone()
+    if dynamic {
+        pairs.push((LEVEL_KEY, "$JS_API_LEVEL"))
+        pairs.push((VERSION_KEY, PROTOCOL_VERSION))
+    }
+    pairs = sorted_pairs(pairs)
+    if pairs.len() == 0 { return }
+    put_key(mut out, "metadata")
+    out.push_byte('{')
+    for i in 0..pairs.len() {
+        if i > 0 { out.push_byte(',') }
+        write_json_str(mut out, pairs[i].0)
+        out.push_byte(':')
+        write_json_str(mut out, pairs[i].1)
+    }
+    out.push_byte('}')
+}
+
+/// The settings of a stream as Go sends them. `dynamic` adds the metadata about this server that an
+/// answer shows and a stored copy leaves out.
+pub fn write_stream_config(mut out: std.bytes.Bytes, cfg: StreamConfig, dynamic: bool) {
+    out.push_byte('{')
+    put_text(mut out, "name", cfg.name, true)
+    put_text(mut out, "description", cfg.description)
+    put_texts(mut out, "subjects", cfg.subjects)
+    put_text(mut out, "retention", match cfg.retention { .Limits => "limits", .Interest => "interest", .WorkQueue => "workqueue" })
+    put_int(mut out, "max_consumers", cfg.max_consumers, true)
+    put_int(mut out, "max_msgs", cfg.max_msgs, true)
+    put_int(mut out, "max_bytes", cfg.max_bytes, true)
+    put_int(mut out, "max_age", cfg.max_age_ns, true)
+    put_int(mut out, "max_msgs_per_subject", cfg.max_msgs_per_subject, true)
+    put_int(mut out, "max_msg_size", cfg.max_msg_size)
+    put_text(mut out, "discard", if cfg.discard == .Old { "old" } else { "new" })
+    put_text(mut out, "storage", if cfg.storage == .File { "file" } else { "memory" })
+    put_int(mut out, "num_replicas", 1)
+    put_flag(mut out, "no_ack", cfg.no_ack)
+    put_int(mut out, "duplicate_window", cfg.duplicate_window_ns)
+    put_text(mut out, "compression", "none")
+    put_uint(mut out, "first_seq", cfg.first_seq)
+    put_flag(mut out, "allow_direct", cfg.allow_direct, true)
+    put_flag(mut out, "mirror_direct", false, true)
+    put_flag(mut out, "discard_new_per_subject", cfg.discard_new_per_subject)
+    put_flag(mut out, "sealed", cfg.sealed, true)
+    put_flag(mut out, "deny_delete", cfg.deny_delete, true)
+    put_flag(mut out, "deny_purge", cfg.deny_purge, true)
+    put_flag(mut out, "allow_rollup_hdrs", cfg.allow_rollup, true)
+    put_key(mut out, "consumer_limits")
+    out.push_byte('{')
+    put_int(mut out, "inactive_threshold", cfg.consumer_inactive_threshold_ns)
+    put_int(mut out, "max_ack_pending", cfg.consumer_max_ack_pending)
+    out.push_byte('}')
+    put_flag(mut out, "allow_msg_ttl", false, true)
+    put_metadata(mut out, cfg.metadata, dynamic)
+    out.push_byte('}')
+}
+
+/// The settings of a consumer as Go sends them; `dynamic` as for a stream.
+pub fn write_consumer_config(mut out: std.bytes.Bytes, cfg: ConsumerConfig, dynamic: bool) {
+    out.push_byte('{')
+    put_text(mut out, "durable_name", cfg.durable)
+    put_text(mut out, "name", cfg.name)
+    put_text(mut out, "description", cfg.description)
+    put_text(mut out, "deliver_policy", match cfg.deliver_policy {
+        .All => "all"
+        .Last => "last"
+        .New => "new"
+        .ByStartSequence => "by_start_sequence"
+        .ByStartTime => "by_start_time"
+        .LastPerSubject => "last_per_subject"
+    })
+    put_uint(mut out, "opt_start_seq", cfg.opt_start_seq)
+    put_time(mut out, "opt_start_time", cfg.opt_start_time)
+    put_text(mut out, "ack_policy", match cfg.ack_policy { .None => "none", .All => "all", .Explicit => "explicit" })
+    put_int(mut out, "ack_wait", cfg.ack_wait_ns)
+    put_int(mut out, "max_deliver", cfg.max_deliver)
+    if cfg.backoff_ns.len() > 0 {
+        put_key(mut out, "backoff")
+        for i in 0..cfg.backoff_ns.len() {
+            out.push_byte(if i == 0 { '[' } else { ',' })
+            out.push_i64(cfg.backoff_ns[i])
+        }
+        out.push_byte(']')
+    }
+    put_text(mut out, "filter_subject", cfg.filter_subject)
+    put_texts(mut out, "filter_subjects", cfg.filter_subjects)
+    put_text(mut out, "replay_policy", if cfg.replay_policy == .Instant { "instant" } else { "original" })
+    put_uint(mut out, "rate_limit_bps", cfg.rate_limit_bps)
+    put_text(mut out, "sample_freq", cfg.sample_freq)
+    put_int(mut out, "max_waiting", cfg.max_waiting)
+    put_int(mut out, "max_ack_pending", cfg.max_ack_pending)
+    put_flag(mut out, "flow_control", cfg.flow_control)
+    put_flag(mut out, "headers_only", cfg.headers_only)
+    put_int(mut out, "max_batch", cfg.max_batch)
+    put_int(mut out, "max_expires", cfg.max_expires_ns)
+    put_int(mut out, "max_bytes", cfg.max_bytes)
+    put_text(mut out, "deliver_subject", cfg.deliver_subject)
+    put_text(mut out, "deliver_group", cfg.deliver_group)
+    put_int(mut out, "idle_heartbeat", cfg.idle_heartbeat_ns)
+    put_int(mut out, "inactive_threshold", cfg.inactive_threshold_ns)
+    put_int(mut out, "num_replicas", cfg.num_replicas, true)
+    put_flag(mut out, "mem_storage", cfg.mem_storage)
+    put_metadata(mut out, cfg.metadata, dynamic)
+    put_time(mut out, "pause_until", cfg.pause_until)
+    out.push_byte('}')
+}
+
+/// The state of a stream as Go sends it, with details when they were asked for.
+pub fn write_stream_state(mut out: std.bytes.Bytes, state: StreamState, consumers: u64, deleted: Option<Vec<u64>>, subjects: Option<Vec<(str, u64)>>) {
+    out.push_byte('{')
+    put_uint(mut out, "messages", state.messages, true)
+    put_uint(mut out, "bytes", state.bytes, true)
+    put_uint(mut out, "first_seq", state.first_seq, true)
+    put_state_time(mut out, "first_ts", state.first_time)
+    put_uint(mut out, "last_seq", state.last_seq, true)
+    put_state_time(mut out, "last_ts", state.last_time)
+    put_uint(mut out, "num_subjects", state.num_subjects)
+    if subjects is .Some(counts) && counts.len() > 0 {
+        put_key(mut out, "subjects")
+        out.push_byte('{')
+        // Go writes a map in the order of its keys.
+        let order: Vec<(str, u64)> = counts.clone()
+        order.sort_by(|a, b| a.0.cmp(b.0))
+        for i in 0..order.len() {
+            if i > 0 { out.push_byte(',') }
+            write_json_str(mut out, order[i].0)
+            out.push_byte(':')
+            out.push_u64(order[i].1)
+        }
+        out.push_byte('}')
+    }
+    put_uint(mut out, "num_deleted", state.num_deleted)
+    if deleted is .Some(seqs) && seqs.len() > 0 {
+        put_key(mut out, "deleted")
+        for i in 0..seqs.len() {
+            out.push_byte(if i == 0 { '[' } else { ',' })
+            out.push_u64(seqs[i])
+        }
+        out.push_byte(']')
+    }
+    put_uint(mut out, "consumer_count", consumers, true)
+    out.push_byte('}')
+}
+
+/// 0 is Go's zero time.
+priv fn put_state_time(mut out: std.bytes.Bytes, key: str, ns: i64) {
+    if ns != 0 { return put_time(mut out, key, .Some(ns)) }
+    put_text(mut out, key, "0001-01-01T00:00:00Z")
+}
+
+// ---- checks of a stream
+
+/// Sets the metadata that a stored stream or consumer keeps.
+priv fn set_static_metadata(mut metadata: Vec<(str, str)>, level: u64) {
+    let kept: Vec<(str, str)> = []
+    for (key, value) in metadata { if key != VERSION_KEY && key != LEVEL_KEY { kept.push((key.clone(), value.clone())) } }
+    kept.push((REQUIRED_KEY, "$level"))
+    metadata = sorted_pairs(kept)
+}
+
+priv fn metadata_size(metadata: Vec<(str, str)>) -> u64 {
+    let n: u64 = 0
+    for (key, value) in metadata { n += key.len() + value.len() }
+    n
+}
+
+/// All of Go's checks on a request to create the stream `name`. Limits of the server and overlaps
+/// with other streams are left to the caller.
+pub fn check_stream_create(name: str, mut req: StreamRequest) -> Result<(), ApiError> {
+    set_static_metadata(mut req.cfg.metadata, 0)
+    if req.cfg.name != name { return .Err(api_error(JS_STREAM_MISMATCH)) }
+    if name.contains("/") || name.contains("\\") { return .Err(api_error(JS_STREAM_NAME_CONTAINS_PATH_SEPARATORS)) }
+    if req.cfg.sealed { return .Err(bad_stream("stream configuration for create can not be sealed")) }
+    if req.mirror_direct { return .Err(bad_stream("stream has no mirror but does have mirror direct")) }
+    check_stream(mut req.cfg, req.pedantic)
+}
+
+/// All of Go's checks on a request to update the stream `old`. A request for a stream that does not
+/// exist goes through `check_stream` first, then the name.
+pub fn check_stream_update(old: StreamConfig, mut req: StreamRequest) -> Result<(), ApiError> {
+    if check_stream(mut req.cfg, req.pedantic) is .Err(e) { return .Err(e) }
+    if req.cfg.name != old.name { return .Err(api_error(JS_STREAM_MISMATCH)) }
+    set_static_metadata(mut req.cfg.metadata, 0)
+    if check_update(old, mut req.cfg, req.pedantic) is .Err(e) { return .Err(e) }
+    // Go takes it here, without any effect.
+    if req.mirror_direct { return .Err(bad_stream("stream has no mirror but does have mirror direct")) }
+    .Ok(())
+}
+
+/// Puts the defaults of a stream, and checks it.
+pub fn check_stream(mut cfg: StreamConfig, pedantic: bool) -> Result<(), ApiError> {
+    if !valid_js_name(cfg.name) { return .Err(bad_stream("stream name is required and can not contain '.', '*', '>', '\\', '/'")) }
+    if cfg.name.len() > MAX_NAME { return .Err(bad_stream("stream name is too long, maximum allowed is $MAX_NAME")) }
+    if cfg.description.len() > MAX_DESCRIPTION { return .Err(bad_stream("stream description is too long, maximum allowed is $MAX_DESCRIPTION")) }
+    if metadata_size(cfg.metadata) > MAX_METADATA { return .Err(bad_stream("stream metadata exceeds maximum size of $MAX_METADATA bytes")) }
+
+    if no_limit(mut cfg.max_msgs, "max_msgs", pedantic) is .Some(e) { return .Err(e) }
+    if no_limit(mut cfg.max_msgs_per_subject, "max_msgs_per_subject", pedantic) is .Some(e) { return .Err(e) }
+    if no_limit(mut cfg.max_bytes, "max_bytes", pedantic) is .Some(e) { return .Err(e) }
+    if no_limit(mut cfg.max_msg_size, "max_msg_size", pedantic) is .Some(e) { return .Err(e) }
+    if no_limit(mut cfg.max_consumers, "max_consumers", pedantic) is .Some(e) { return .Err(e) }
+
+    if cfg.max_age_ns < 0 { return .Err(bad_stream("max age can not be negative")) }
+    if cfg.max_age_ns != 0 && cfg.max_age_ns < 100 * MS { return .Err(bad_stream("max age needs to be >= 100ms")) }
+    if cfg.duplicate_window_ns == 0 {
+        cfg.duplicate_window_ns = 120 * SEC
+        if cfg.max_age_ns != 0 && cfg.max_age_ns < 120 * SEC {
+            if pedantic { return .Err(api_error_with(JS_PEDANTIC, "duplicate window cannot be bigger than max age")) }
+            cfg.duplicate_window_ns = cfg.max_age_ns
+        }
+    }
+    if cfg.duplicate_window_ns < 0 { return .Err(bad_stream("duplicates window can not be negative")) }
+    if cfg.max_age_ns != 0 && cfg.duplicate_window_ns > cfg.max_age_ns { return .Err(bad_stream("duplicates window can not be larger then max age")) }
+    if cfg.duplicate_window_ns < 100 * MS { return .Err(bad_stream("duplicates window needs to be >= 100ms")) }
+
+    if cfg.deny_purge && cfg.allow_rollup { return .Err(bad_stream("roll-ups require the purge permission")) }
+    if cfg.discard_new_per_subject {
+        if cfg.discard != .New { return .Err(bad_stream("discard new per subject requires discard new policy to be set")) }
+        if cfg.max_msgs_per_subject <= 0 { return .Err(bad_stream("discard new per subject requires max msgs per subject > 0")) }
+    }
+    if cfg.subjects.len() == 0 {
+        cfg.subjects = [cfg.name.clone()]
+        return .Ok(())
+    }
+    check_subjects(cfg)
+}
+
+priv fn no_limit(mut n: i64, name: str, pedantic: bool) -> Option<ApiError> {
+    if pedantic && n < -1 { return .Some(api_error_with(JS_PEDANTIC, "$name must be set to -1")) }
+    if n < 1 { n = -1 }
+    .None
+}
+
+priv fn check_subjects(cfg: StreamConfig) -> Result<(), ApiError> {
+    // Go goes through the list once; the first subject at fault, by position, gives the error.
+    let valid: u64 = 0
+    while valid < cfg.subjects.len() && valid_js_subject(cfg.subjects[valid]) { valid += 1 }
+    let sound: Vec<str> = []
+    for i in 0..valid { sound.push(cfg.subjects[i].clone()) }
+    let overlap = match first_overlap(sound, false) {
+        .Ok(pair) => pair
+        .Err(why) => { return .Err(bad_stream(why)) }
+    }
+    let first_pair: u64 = if overlap is .Some((i, _)) { i } else { valid }
+    for i in 0..valid {
+        if i > first_pair { break }
+        let subject = cfg.subjects[i]
+        if !cfg.no_ack {
+            if subject == ">" { return .Err(bad_stream("capturing all subjects requires no-ack to be true")) }
+            for space in ["$$JS.>", "$$JSC.>", "$$NRG.>"] {
+                if subjects_collide(subject, space) && !subject_within(subject, "$$JS.EVENT.>") { return .Err(bad_stream("subjects that overlap with jetstream api require no-ack to be true")) }
+            }
+            if subjects_collide(subject, "$$SYS.>") && !subject_within(subject, "$$SYS.ACCOUNT.>") { return .Err(bad_stream("subjects that overlap with system api require no-ack to be true")) }
+        }
+        if overlap is .Some((a, b)) && a == i {
+            // An invalid subject later in the list may meet this one before `b` in Go; it is refused all the same.
+            return .Err(bad_stream("subject ${go_quote(subject)} overlaps with ${go_quote(cfg.subjects[b])}"))
+        }
+    }
+    if valid < cfg.subjects.len() { return .Err(bad_stream("invalid subject")) }
+    .Ok(())
+}
+
+/// Checks what an update may change; both sides went through `check_stream`. A sealed stream is
+/// adjusted.
+pub fn check_update(old: StreamConfig, mut new: StreamConfig, pedantic: bool) -> Result<(), ApiError> {
+    if check_stream(mut new, pedantic) is .Err(e) { return .Err(e) }
+    if new.name != old.name { return .Err(bad_stream("stream configuration name must match original")) }
+    if new.storage != old.storage { return .Err(bad_stream("stream configuration update can not change storage type")) }
+    if new.retention != old.retention && (old.retention == .WorkQueue || new.retention == .WorkQueue) { return .Err(bad_stream("stream configuration update can not change retention policy to/from workqueue")) }
+    if !new.sealed && old.sealed { return .Err(bad_stream("stream configuration update can not unseal a sealed stream")) }
+    if !new.deny_delete && old.deny_delete { return .Err(bad_stream("stream configuration update can not cancel deny message deletes")) }
+    if !new.deny_purge && old.deny_purge { return .Err(bad_stream("stream configuration update can not cancel deny purge")) }
+    if new.sealed {
+        new.max_age_ns = 0
+        new.discard = .New
+        new.deny_delete = true
+        new.deny_purge = true
+        new.allow_rollup = false
+    }
+    .Ok(())
+}
+
+/// Whether two checked configurations are the same, so that creating the second changes nothing.
+pub fn same_stream_config(a: StreamConfig, b: StreamConfig) -> bool {
+    let x = std.bytes.Bytes.new()
+    let y = std.bytes.Bytes.new()
+    write_stream_config(mut x, a, false)
+    write_stream_config(mut y, b, false)
+    x.view_of() == y.view_of()
+}
+
+// ---- checks of a consumer
+
+/// Puts the defaults of a consumer of `stream`, and checks it. Limits of the server, the filters of
+/// other consumers and the names in the subject of the request are left to the caller.
+pub fn check_consumer(mut cfg: ConsumerConfig, stream: StreamConfig, pedantic: bool) -> Result<(), ApiError> {
+    if consumer_defaults(mut cfg, stream, pedantic) is .Some(e) { return .Err(e) }
+    if consumer_fault(cfg, stream) is .Some(e) { return .Err(e) }
+    // Go's zero time is no pause.
+    set_static_metadata(mut cfg.metadata, if (cfg.pause_until ?? i64.MIN) != i64.MIN { 1 } else { 0 })
+    .Ok(())
+}
+
+/// Sets `n` to `least` when it is lower, or refuses it.
+priv fn at_least(mut n: i64, least: i64, name: str, pedantic: bool) -> Option<ApiError> {
+    if n >= least { return .None }
+    if pedantic { return .Some(api_error_with(JS_PEDANTIC, if least == 0 { "$name must not be negative" } else { "$name must be set to -1" })) }
+    n = least
+    .None
+}
+
+priv fn consumer_defaults(mut cfg: ConsumerConfig, stream: StreamConfig, pedantic: bool) -> Option<ApiError> {
+    if at_least(mut cfg.max_deliver, -1, "max_deliver", pedantic) is .Some(e) { return .Some(e) }
+    if cfg.max_deliver == 0 { cfg.max_deliver = -1 }
+    if at_least(mut cfg.max_waiting, 0, "max_waiting", pedantic) is .Some(e) { return .Some(e) }
+    if at_least(mut cfg.max_ack_pending, -1, "max_ack_pending", pedantic) is .Some(e) { return .Some(e) }
+    if at_least(mut cfg.max_batch, 0, "max_batch", pedantic) is .Some(e) { return .Some(e) }
+    if at_least(mut cfg.max_expires_ns, 0, "max_expires", pedantic) is .Some(e) { return .Some(e) }
+    if at_least(mut cfg.max_bytes, 0, "max_bytes", pedantic) is .Some(e) { return .Some(e) }
+    if at_least(mut cfg.idle_heartbeat_ns, 0, "idle_heartbeat", pedantic) is .Some(e) { return .Some(e) }
+    if at_least(mut cfg.inactive_threshold_ns, 0, "inactive_threshold", pedantic) is .Some(e) { return .Some(e) }
+
+    if cfg.deliver_subject.len() == 0 && cfg.max_waiting == 0 { cfg.max_waiting = 512 }
+    if cfg.ack_wait_ns == 0 && cfg.ack_policy != .None { cfg.ack_wait_ns = 30 * SEC }
+    if cfg.backoff_ns.len() > 0 {
+        if pedantic && cfg.ack_wait_ns != cfg.backoff_ns[0] { return .Some(api_error_with(JS_PEDANTIC, "first backoff value has to equal batch AckWait")) }
+        cfg.ack_wait_ns = cfg.backoff_ns[0]
+    }
+    if cfg.max_ack_pending == 0 {
+        if pedantic && stream.consumer_max_ack_pending > 0 { return .Some(api_error_with(JS_PEDANTIC, "max_ack_pending must be set if it's configured in stream limits")) }
+        cfg.max_ack_pending = stream.consumer_max_ack_pending
+    }
+    if cfg.inactive_threshold_ns == 0 {
+        if pedantic && stream.consumer_inactive_threshold_ns > 0 { return .Some(api_error_with(JS_PEDANTIC, "inactive_threshold must be set if it's configured in stream limits")) }
+        cfg.inactive_threshold_ns = stream.consumer_inactive_threshold_ns
+    }
+    if cfg.inactive_threshold_ns == 0 && cfg.durable.len() == 0 { cfg.inactive_threshold_ns = 5 * SEC }
+    if cfg.max_ack_pending == 0 && cfg.ack_policy != .None { cfg.max_ack_pending = 1000 }
+    .None
+}
+
+/// Whether Go keeps a subject for itself, so that nothing may be delivered to it.
+priv fn is_reserved(subject: str) -> bool {
+    if subject.starts_with("_R_.") || subject.starts_with("_GR_.") && subject.len() > 5 || subject.starts_with("$$GR.") && subject.len() > 4 { return true }
+    if !subject.starts_with("$$JS.") { return false }
+    let tokens = subject.split(".")
+    if tokens.len() > 1 {
+        match tokens[1] {
+            "API" | "ACK" | "FC" | "SNAPSHOT" | "EVENT" => { return true }
+            _ => {}
+        }
+    }
+    tokens.len() > 2 && tokens[2] == "API"
+}
+
+priv fn consumer_fault(cfg: ConsumerConfig, stream: StreamConfig) -> Option<ApiError> {
+    if cfg.name.len() > 0 && !valid_js_name(cfg.name) { return .Some(bad_stream("consumer name can not contain '.', '*', '>', '\\', '/'")) }
+    if cfg.durable.len() > 0 && !valid_js_name(cfg.durable) { return .Some(bad_stream("consumer durable name can not contain '.', '*', '>', '\\', '/'")) }
+    if cfg.num_replicas < 0 { return .Some(api_error(JS_REPLICAS_COUNT_CANNOT_BE_NEGATIVE)) }
+    for ns in cfg.backoff_ns { if ns < 0 { return .Some(api_error(JS_CONSUMER_BACK_OFF_NEGATIVE)) } }
+    if cfg.ack_wait_ns < 0 { return .Some(api_error(JS_CONSUMER_ACK_WAIT_NEGATIVE)) }
+    if backoff_too_long(cfg) { return .Some(api_error(JS_CONSUMER_MAX_DELIVER_BACKOFF)) }
+    if cfg.description.len() > MAX_DESCRIPTION { return .Some(api_error_with(JS_CONSUMER_DESCRIPTION_TOO_LONG, "$MAX_DESCRIPTION")) }
+
+    if cfg.deliver_subject.len() > 0 {
+        if has_wildcard(cfg.deliver_subject) { return .Some(api_error(JS_CONSUMER_DELIVER_TO_WILDCARDS)) }
+        if !valid_js_subject(cfg.deliver_subject) || is_reserved(cfg.deliver_subject) { return .Some(api_error(JS_CONSUMER_INVALID_DELIVER_SUBJECT)) }
+        for subject in stream.subjects { if subject_within(cfg.deliver_subject, subject) { return .Some(api_error(JS_CONSUMER_DELIVER_CYCLE)) } }
+        if cfg.max_waiting != 0 { return .Some(api_error(JS_CONSUMER_PUSH_MAX_WAITING)) }
+        if cfg.max_ack_pending > 0 && cfg.ack_policy == .None { return .Some(api_error(JS_CONSUMER_MAX_PENDING_ACK_POLICY_REQUIRED)) }
+        if cfg.idle_heartbeat_ns > 0 && cfg.idle_heartbeat_ns < 100 * MS { return .Some(api_error(JS_CONSUMER_SMALL_HEARTBEAT)) }
+    } else {
+        if cfg.ack_policy == .None && stream.retention == .WorkQueue { return .Some(api_error(JS_CONSUMER_PULL_REQUIRES_ACK)) }
+        if cfg.rate_limit_bps > 0 { return .Some(api_error(JS_CONSUMER_PULL_WITH_RATE_LIMIT)) }
+        if cfg.idle_heartbeat_ns > 0 { return .Some(api_error(JS_CONSUMER_HB_REQUIRES_PUSH)) }
+        if cfg.flow_control { return .Some(api_error(JS_CONSUMER_FC_REQUIRES_PUSH)) }
+        if cfg.max_expires_ns != 0 && cfg.max_expires_ns < MS { return .Some(api_error(JS_CONSUMER_MAX_REQUEST_EXPIRES_TOO_SMALL)) }
+    }
+    if stream.consumer_max_ack_pending > 0 && cfg.max_ack_pending > stream.consumer_max_ack_pending { return .Some(api_error_with(JS_CONSUMER_MAX_PENDING_ACK_EXCESS, "${stream.consumer_max_ack_pending}")) }
+    if stream.consumer_inactive_threshold_ns > 0 && cfg.inactive_threshold_ns > stream.consumer_inactive_threshold_ns { return .Some(api_error_with(JS_CONSUMER_INACTIVE_THRESHOLD_EXCESS, go_duration(stream.consumer_inactive_threshold_ns))) }
+
+    if cfg.filter_subject.len() > 0 && cfg.filter_subjects.len() > 0 { return .Some(api_error(JS_CONSUMER_DUPLICATE_FILTER_SUBJECTS)) }
+    if cfg.filter_subject.len() > 0 && !valid_js_subject(cfg.filter_subject) { return .Some(bad_stream("invalid subject")) }
+    for filter in cfg.filter_subjects { if filter.len() == 0 { return .Some(api_error(JS_CONSUMER_EMPTY_FILTER)) } }
+    for filter in cfg.filter_subjects { if !valid_js_subject(filter) { return .Some(bad_stream("invalid subject")) } }
+    match first_overlap(cfg.filter_subjects, true) {
+        .Ok(.None) => {}
+        .Ok(.Some(_)) => { return .Some(api_error(JS_CONSUMER_OVERLAPPING_SUBJECT_FILTERS)) }
+        .Err(why) => { return .Some(bad_stream(why)) }
+    }
+
+    if start_fault(cfg) is .Some(why) { return .Some(api_error_with(JS_CONSUMER_INVALID_POLICY, "consumer delivery policy is deliver $why")) }
+    if sample_fault(cfg.sample_freq) is .Some(why) { return .Some(api_error_with(JS_CONSUMER_INVALID_SAMPLING, why)) }
+    if cfg.flow_control && cfg.idle_heartbeat_ns == 0 { return .Some(api_error(JS_CONSUMER_WITH_FLOW_CONTROL_NEEDS_HEARTBEATS)) }
+    if cfg.durable.len() > 0 && cfg.name.len() > 0 && cfg.name != cfg.durable { return .Some(api_error(JS_CONSUMER_CREATE_DURABLE_AND_NAME_MISMATCH)) }
+    if metadata_size(cfg.metadata) > MAX_METADATA { return .Some(api_error_with(JS_CONSUMER_METADATA_LENGTH, "${MAX_METADATA / 1024}KB")) }
+    // Go looks at the durable name only; its file system refuses another one.
+    if cfg.durable.len() > MAX_NAME || cfg.name.len() > MAX_NAME { return .Some(api_error_with(JS_CONSUMER_NAME_TOO_LONG, "$MAX_NAME")) }
+    .None
+}
+
+priv fn backoff_too_long(cfg: ConsumerConfig) -> bool {
+    cfg.backoff_ns.len() > 0 && cfg.max_deliver != -1 && cfg.backoff_ns.len().to_i64() > cfg.max_deliver
+}
+
+/// What is wrong between the deliver policy and the optional start.
+priv fn start_fault(cfg: ConsumerConfig) -> Option<str> {
+    let seq = cfg.opt_start_seq > 0
+    let time = cfg.opt_start_time is .Some(_)
+    let name = match cfg.deliver_policy {
+        .All => "all"
+        .Last => "last"
+        .LastPerSubject => "last per subject"
+        .New => "new"
+        .ByStartSequence => {
+            if !seq { return .Some("by start sequence, but optional start sequence is not set") }
+            return if time { .Some("by start sequence, but optional start time is also set") } else { .None }
+        }
+        .ByStartTime => {
+            if !time { return .Some("by start time, but optional start time is not set") }
+            return if seq { .Some("by start time, but optional start start sequence is also set") } else { .None }
+        }
+    }
+    if seq { return .Some("$name, but optional start sequence is also set") }
+    if time { return .Some("$name, but optional start time is also set") }
+    if cfg.deliver_policy == .LastPerSubject && cfg.filter_subject.len() == 0 && cfg.filter_subjects.len() == 0 { return .Some("$name, but optional filter subject is not set") }
+    .None
+}
+
+priv fn sample_fault(freq: str) -> Option<str> {
+    if freq.len() == 0 { return .None }
+    let digits = if freq.ends_with("%") { freq[..freq.len() - 1].clone() } else { freq.clone() }
+    let n = std.num.parse_i64(digits) catch {
+        std.Malformed { .. } => { return .Some("strconv.Atoi: parsing ${go_quote(digits)}: invalid syntax") }
+        std.Overflow { .. } => { return .Some("strconv.Atoi: parsing ${go_quote(digits)}: value out of range") }
+    }
+    if n < 0 { .Some("<nil>") } else { .None }
+}
+
+priv fn fixed(what: str) -> Result<(), ApiError> { .Err(api_error_with(JS_CONSUMER_CREATE, "$what can not be updated")) }
+
+/// Checks what an update of a consumer may change. `bound` tells whether someone listens on the old
+/// deliver subject.
+pub fn check_consumer_update(old: ConsumerConfig, new: ConsumerConfig, bound: bool) -> Result<(), ApiError> {
+    if same_consumer_config(old, new) { return .Ok(()) }
+    if old.deliver_policy != new.deliver_policy { return fixed("deliver policy") }
+    if old.mem_storage != new.mem_storage { return fixed("storage type") }
+    if old.opt_start_seq != new.opt_start_seq { return fixed("start sequence") }
+    if old.opt_start_time != new.opt_start_time { return fixed("start time") }
+    if old.ack_policy != new.ack_policy { return fixed("ack policy") }
+    if old.replay_policy != new.replay_policy { return fixed("replay policy") }
+    if old.idle_heartbeat_ns != new.idle_heartbeat_ns { return fixed("heart beats") }
+    if old.flow_control != new.flow_control { return fixed("flow control") }
+    if old.deliver_subject != new.deliver_subject {
+        if old.deliver_subject.len() == 0 { return .Err(api_error_with(JS_CONSUMER_CREATE, "can not update pull consumer to push based")) }
+        if new.deliver_subject.len() == 0 { return .Err(api_error_with(JS_CONSUMER_CREATE, "can not update push consumer to pull based")) }
+        if bound { return .Err(api_error(JS_CONSUMER_NAME_EXIST)) }
+    }
+    if old.max_waiting != new.max_waiting { return fixed("max waiting") }
+    .Ok(())
+}
+
+/// Whether two checked configurations are the same, so that creating the second changes nothing.
+pub fn same_consumer_config(a: ConsumerConfig, b: ConsumerConfig) -> bool {
+    let x = std.bytes.Bytes.new()
+    let y = std.bytes.Bytes.new()
+    write_consumer_config(mut x, a, false)
+    write_consumer_config(mut y, b, false)
+    x.view_of() == y.view_of()
+}

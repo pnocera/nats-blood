@@ -128,7 +128,7 @@ test "features that this server lacks are refused by name" {
         ("accounts {}", "accounts"), ("mappings {}", "subject mapping"), ("operator: '/o'", "operator mode")
         ("resolver: MEMORY", "operator mode"), ("resolver_preload {}", "operator mode"), ("trusted_keys: O", "operator mode"), ("default_sentinel: x", "operator mode")
         ("https: 1", "HTTPS"), ("https_port: 1", "HTTPS"), ("ocsp: true", "OCSP"), ("ocsp_cache: true", "OCSP"), ("cluster {}", "clustering")
-        ("gateway {}", "gateways"), ("leafnodes {}", "leaf nodes"), ("leaf {}", "leaf nodes"), ("jetstream: true", "JetStream"), ("JetStream {}", "JetStream")
+        ("gateway {}", "gateways"), ("leafnodes {}", "leaf nodes"), ("leaf {}", "leaf nodes"), ("default_js_domain {a: b}", "JetStream domain")
         ("websocket {}", "WebSocket"), ("ws {}", "WebSocket"), ("mqtt {}", "MQTT"), ("proxy_protocol: true", "PROXY"), ("proxies {}", "PROXY")
         ("authorization { token: t, auth_callout {} }", "auth callout"), ("authorization { token: t, proxy_required: true }", "PROXY")
         ("authorization { users: [{user: a, password: b, proxy_required: true}] }", "PROXY")
@@ -142,9 +142,76 @@ test "features that this server lacks are refused by name" {
 }
 
 test "harmless settings that this server lacks give a warning" {
-    for text in ["trace: true", "logtime: false", "syslog: true", "prof_port: 6060", "lame_duck_duration: '30s'", "client_advertise: 'a:1'", "write_timeout: retry", "server_tags: [a]", "log_size_limit: 1m", "store_dir: '/x'", "http_base_path: '/m'", "max_connect_line: 1m", "system_account: S"] { assert warned(text) }
+    for text in ["trace: true", "logtime: false", "syslog: true", "prof_port: 6060", "lame_duck_duration: '30s'", "client_advertise: 'a:1'", "write_timeout: retry", "server_tags: [a]", "log_size_limit: 1m", "http_base_path: '/m'", "max_connect_line: 1m", "system_account: S"] { assert warned(text) }
     assert load("trace: false; logtime: true; write_timeout: close").warnings.len() == 0
     assert load("").warnings.len() == 1
+}
+
+priv fn js_of(text: str) -> JetStreamSettings {
+    let r = load(text)
+    if r.problems.len() > 0 { return JetStreamSettings { store_dir: "refused" } }
+    r.cfg.jetstream.clone() ?? JetStreamSettings { store_dir: "off" }
+}
+
+test "JetStream on and off" {
+    for text in ["jetstream: true", "jetstream: enabled", "JetStream: 'Enable'", "jetstream {}", "jetstream { enabled: true }"] {
+        let js = js_of(text)
+        assert js.store_dir == "" && js.max_memory is .None && js.max_file is .None && !js.sync_always && js.sync_interval_ns == 120_000_000_000
+        assert load(text).warnings.len() == 0
+    }
+    for text in ["", "jetstream: false", "jetstream: disabled", "jetstream: DISABLE", "jetstream { enable: false, max_mem: 5 }", "store_dir: '/x'"] { assert js_of(text).store_dir == "off" }
+    for text in ["jetstream: 1", "jetstream: yess", "jetstream: ''", "jetstream: []", "jetstream { enabled: 1 }", "jetstream { enabled: x }"] { assert problem(text).starts_with("/etc/n.conf:1:") }
+}
+
+test "JetStream: the folder, in one of two places" {
+    for text in ["store_dir: '/x', jetstream: true", "jetstream: true, storedir: '/x'", "jetstream { store: '/x' }", "jetstream { Store_Dir: '/x' }", "store_dir: '', jetstream { storedir: '/x' }", "jetstream { store: '/x' }, store_dir: ''"] {
+        let r = load(text)
+        assert r.problems.len() == 0 && r.warnings.len() == 0
+        assert r.cfg.store_dir == "/x" && js_of(text).store_dir == "/x"
+    }
+    assert load("jetstream { enabled: false, store_dir: '/x' }").cfg.store_dir == "/x"
+    for text in ["store_dir: '/x', jetstream { store_dir: '/x' }", "jetstream { store: a, store_dir: b }", "jetstream { store_dir: 5 }", "store_dir: true"] { assert load(text).problems.len() == 1 }
+}
+
+test "JetStream: the folder of the flag -sd excludes one in the file" {
+    for (text, count) in [("jetstream { store_dir: '/a' }", 1u64), ("jetstream { enabled: false, store: '/b' }", 1), ("store_dir: '/a'", 1), ("jetstream { max_mem: 1 }", 0), ("jetstream { store_dir: '' }", 0), ("", 0)] {
+        let cfg = Config { store_dir: "/b" }
+        let warnings: Vec<str> = []
+        let problems: Vec<str> = ["not read"]
+        provide { std.sys.MemFs, std.sys.Env.Test } {
+            if (try std.sys.Fs.write("/n.conf", std.bytes.of_str(text))) is .Ok(_) { problems = load_config("/n.conf", mut cfg, mut warnings) }
+        }
+        assert problems.len() == count && cfg.store_dir == "/b"
+        if count == 1 { assert problems[0].contains("-sd") }
+        if count == 0 && cfg.jetstream is .Some(js) { assert js.store_dir == "/b" }
+    }
+}
+
+test "JetStream: sizes and the time between two syncs" {
+    let sizes: Vec<(str, Option<u64>)> = [("5", .Some(5)), ("0", .Some(0)), ("-1", .None), ("1K", .Some(1000)), ("1KB", .Some(1024)), ("'1K'", .Some(1024)), ("'3M'", .Some(3 << 20)), ("'2G'", .Some(2 << 30)), ("'1T'", .Some(1 << 40)), ("''", .Some(0)), ("'-1G'", .None)]
+    for (text, n) in sizes {
+        for key in ["max_mem", "max_mem_store", "max_memory_store"] { assert js_of("jetstream { $key: $text }").max_memory == n }
+        for key in ["max_file", "MAX_FILE_STORE"] { assert js_of("jetstream { $key: $text }").max_file == n }
+    }
+    for text in ["x", "'1GB'", "'1k'", "'K'", "'1.5G'", "1.5", "true", "'99999999T'", "'5'", "[]", "'é'"] { assert load("jetstream { max_mem: $text }").problems.len() == 1 }
+    for text in ["always", "'Always'"] { assert js_of("jetstream { sync: $text }").sync_always }
+    assert js_of("jetstream { sync_interval: '10s' }").sync_interval_ns == 10_000_000_000
+    assert js_of("jetstream { sync_interval: 0 }").sync_interval_ns == 120_000_000_000
+    for text in ["never", "'-1s'", "1.5", "true"] { assert load("jetstream { sync_interval: $text }").problems.len() == 1 }
+    let js = JetStreamSettings { sync_interval_ns: 0, max_file: .Some(1 << 63) }
+    assert check_config(Config { jetstream: .Some(js) }).len() == 2
+}
+
+test "JetStream: what this server lacks" {
+    let cases: Vec<(str, str)> = [("domain: hub", "JetStream domain"), ("extension_hint: no_extend", "JetStream domain"), ("key: s3cret", "encryption"), ("ek: s3cret", "encryption"), ("encryption_key: s3cret", "encryption"), ("prev_key: s3cret", "encryption"), ("cipher: aes", "encryption"), ("tpm { srk_password: s3cret }", "encryption"), ("limits { max_ha_assets: 1 }", "limiting"), ("unique_tag: az", "clustering"), ("strict: false", "unknown fields")]
+    for (text, feature) in cases {
+        let why = problem("jetstream { $text }")
+        assert why.contains(feature) && why.contains("not supported") && !why.contains("s3cret")
+    }
+    for text in ["max_outstanding_catchup: 1MB", "max_buffered_size: 1", "max_buffered_msgs: 1", "request_queue_limit: 1", "info_queue_limit: 1", "meta_compact: 1", "meta_compact_size: 1", "meta_compact_sync: true", "max_concurrent_io: 8"] { assert warned("jetstream { $text }") }
+    assert load("jetstream { domain: '', key: '', strict: true }").problems.len() == 0
+    assert problem("jetstream { max_men: 1 }") == "/etc/n.conf:1:13: unknown field \"max_men\""
+    assert load("jetstream { M = 7, max_mem: $$M }").cfg.jetstream is .Some(js) && js.max_memory == .Some(7)
 }
 
 test "unknown keys are refused, unless a variable reads them" {

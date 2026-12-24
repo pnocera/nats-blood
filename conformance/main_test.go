@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -21,6 +23,7 @@ import (
 
 var (
 	goPath    = flag.String("go", os.Getenv("NATS_GO"), "path of the Go nats-server (or NATS_GO)")
+	withJS    = flag.Bool("with-js", false, "switch JetStream on in the tests that do not care")
 	bloodPath = flag.String("blood", os.Getenv("NATS_BLOOD"), "path of the server under test (or NATS_BLOOD)")
 )
 
@@ -38,6 +41,7 @@ func TestMain(m *testing.M) {
 		os.Setenv(name, value)
 	}
 	code := m.Run()
+	printAccepted()
 	if certsDir != "" {
 		os.RemoveAll(certsDir)
 	}
@@ -88,12 +92,31 @@ func startPair(t *testing.T, args ...string) *pair {
 // start runs a server until the end of the test.
 func start(t *testing.T, path string, args ...string) *natsd.Server {
 	t.Helper()
+	if *withJS && !settled(args) {
+		args = append(slices.Clone(args), "-js", "-sd", t.TempDir())
+	}
 	s, err := natsd.Start(path, args...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(s.Stop)
 	return s
+}
+
+// settled is true for arguments that say something about JetStream, or that exclude it: the Go server
+// has no JetStream without its system account.
+func settled(args []string) bool {
+	for i, a := range args {
+		if a == "-js" || a == "-sd" {
+			return true
+		}
+		if a == "-c" && i+1 < len(args) {
+			if text, err := os.ReadFile(args[i+1]); err == nil && (strings.Contains(string(text), "jetstream") || strings.Contains(string(text), "no_system_account")) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // configFile writes a configuration in a temporary folder and returns its path.
@@ -161,6 +184,24 @@ func TestWire(t *testing.T) {
 		}
 	}
 	t.Logf("%d scenarios, %d of them with an intended difference", len(names), len(intended))
+}
+
+// TestWireWithJetStream plays one in ten of the scenarios on servers with JetStream.
+func TestWireWithJetStream(t *testing.T) {
+	for _, g := range groups() {
+		var all []*wire.Scenario
+		for i := 3; i < len(g.all); i += 10 {
+			all = append(all, g.all[i])
+		}
+		for i := 0; i < len(all); i += shard {
+			t.Run(fmt.Sprintf("%s %d", g.name, i/shard+1), func(t *testing.T) {
+				t.Parallel()
+				some := *g
+				some.args = append(slices.Clone(g.args), "-js", "-sd", t.TempDir())
+				playAll(t, &some, all[i:min(i+shard, len(all))], compare)
+			})
+		}
+	}
 }
 
 func playAll(t *testing.T, g *group, all []*wire.Scenario, compare func(*testing.T, *pair, *wire.Scenario)) {

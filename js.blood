@@ -1,0 +1,161 @@
+/// What the parts of JetStream share: settings of streams and consumers, and the errors of its API.
+/// Names and defaults follow the Go server's `StreamConfig` and `ConsumerConfig`.
+namespace nats
+
+/// The `jetstream` block of the configuration.
+pub struct JetStreamSettings {
+    pub store_dir: str = ""
+    /// Bytes that memory and file streams may hold; `None` for no limit.
+    pub max_memory: Option<u64> = .None
+    pub max_file: Option<u64> = .None
+    /// Bring every write to the disk before it is acknowledged.
+    pub sync_always: bool = false
+    /// Otherwise, how often written data is brought to the disk.
+    pub sync_interval_ns: u64 = 120_000_000_000
+}
+
+@derive(Copy, Eq)
+pub enum Retention {
+    Limits
+    Interest
+    WorkQueue
+}
+
+@derive(Copy, Eq)
+pub enum Discard {
+    Old
+    New
+}
+
+@derive(Copy, Eq)
+pub enum Storage {
+    File
+    Memory
+}
+
+/// A limit of -1 means none, as in the API.
+pub struct StreamConfig {
+    pub name: str = ""
+    pub description: str = ""
+    pub subjects: Vec<str> = []
+    pub retention: Retention = .Limits
+    pub max_consumers: i64 = -1
+    pub max_msgs: i64 = -1
+    pub max_bytes: i64 = -1
+    /// 0 for no limit.
+    pub max_age_ns: i64 = 0
+    pub max_msgs_per_subject: i64 = -1
+    pub max_msg_size: i64 = -1
+    pub discard: Discard = .Old
+    pub discard_new_per_subject: bool = false
+    pub storage: Storage = .File
+    pub no_ack: bool = false
+    pub duplicate_window_ns: i64 = 0
+    pub first_seq: u64 = 0
+    pub allow_direct: bool = false
+    pub sealed: bool = false
+    pub deny_delete: bool = false
+    pub deny_purge: bool = false
+    pub allow_rollup: bool = false
+    /// Defaults and ceilings for the stream's consumers, 0 for none.
+    pub consumer_inactive_threshold_ns: i64 = 0
+    pub consumer_max_ack_pending: i64 = 0
+    pub metadata: Vec<(str, str)> = []
+}
+
+@derive(Copy, Eq)
+pub enum DeliverPolicy {
+    All
+    Last
+    New
+    ByStartSequence
+    ByStartTime
+    LastPerSubject
+}
+
+@derive(Copy, Eq)
+pub enum AckPolicy {
+    None
+    All
+    Explicit
+}
+
+@derive(Copy, Eq)
+pub enum ReplayPolicy {
+    Instant
+    Original
+}
+
+pub struct ConsumerConfig {
+    pub durable: str = ""
+    /// Never empty once the consumer exists.
+    pub name: str = ""
+    pub description: str = ""
+    pub deliver_policy: DeliverPolicy = .All
+    pub opt_start_seq: u64 = 0
+    /// Unix time in ns.
+    pub opt_start_time: Option<i64> = .None
+    pub ack_policy: AckPolicy = .None
+    pub ack_wait_ns: i64 = 0
+    pub max_deliver: i64 = 0
+    pub backoff_ns: Vec<i64> = []
+    pub filter_subject: str = ""
+    pub filter_subjects: Vec<str> = []
+    pub replay_policy: ReplayPolicy = .Instant
+    pub rate_limit_bps: u64 = 0
+    pub sample_freq: str = ""
+    pub max_waiting: i64 = 0
+    pub max_ack_pending: i64 = 0
+    pub flow_control: bool = false
+    pub headers_only: bool = false
+    pub max_batch: i64 = 0
+    pub max_expires_ns: i64 = 0
+    pub max_bytes: i64 = 0
+    /// Set for a push consumer, empty for a pull consumer.
+    pub deliver_subject: str = ""
+    pub deliver_group: str = ""
+    pub idle_heartbeat_ns: i64 = 0
+    pub inactive_threshold_ns: i64 = 0
+    /// As asked for: 0 follows the stream, and only 0 and 1 are supported.
+    pub num_replicas: i64 = 0
+    pub mem_storage: bool = false
+    /// Unix time in ns.
+    pub pause_until: Option<i64> = .None
+    pub metadata: Vec<(str, str)> = []
+}
+
+/// An answer of the API that is not a success.
+pub struct ApiError {
+    /// Like an HTTP status.
+    pub code: u32
+    pub err_code: u32
+    pub description: str
+}
+
+/// One message of a stream. Callers reuse it from one load to the next.
+pub struct StoredMsg {
+    pub seq: u64 = 0
+    /// Unix time in ns.
+    pub time: i64 = 0
+    pub subject: std.bytes.Bytes
+    /// With its `NATS/1.0` line, empty when the message has none.
+    pub header: std.bytes.Bytes
+    pub payload: std.bytes.Bytes
+}
+
+pub fn StoredMsg.new() -> StoredMsg {
+    StoredMsg { subject: std.bytes.Bytes.new(), header: std.bytes.Bytes.new(), payload: std.bytes.Bytes.new() }
+}
+
+pub struct StreamState {
+    pub messages: u64 = 0
+    pub bytes: u64 = 0
+    pub first_seq: u64 = 0
+    /// Unix time in ns, 0 when there is none.
+    pub first_time: i64 = 0
+    pub last_seq: u64 = 0
+    pub last_time: i64 = 0
+    pub num_subjects: u64 = 0
+    /// Sequences missing between the first and the last.
+    pub num_deleted: u64 = 0
+}

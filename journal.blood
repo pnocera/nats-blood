@@ -1,0 +1,315 @@
+/// Checked records in a file, and `Journal`: a small file of them, for the state of a consumer.
+///
+/// A record is a checksum (4 bytes, over all that follows), its whole length (4), a guard (2) and its
+/// body. Checksum and guard depend on a salt that only the file knows, so bytes a client sent are
+/// never taken for a record when a reader looks for the next good one behind a damaged one.
+namespace nats
+
+pub const FRAME: u64 = 10
+
+@overflow(wrap)
+priv fn guard_of(len: u32, salt: u32) -> u16 { (((len ^ salt) * 0x9e37_79b1) >> 16).to_u16() }
+
+/// Starts a record at the end of `out`. The body follows, then `seal_record` with the answer.
+pub fn begin_record(mut out: std.bytes.Bytes) -> u64 {
+    let at = out.len()
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u16_le(0)
+    at
+}
+
+pub fn seal_record(mut out: std.bytes.Bytes, at: u64, salt: u32) {
+    let len = (out.len() - at).to_u32()
+    out.put_u32_le(at + 4, len)
+    out.put_u16_le(at + 8, guard_of(len, salt))
+    let sum = std.hash.crc32_from(salt, out.view_range(at + 4, out.len()))
+    out.put_u32_le(at, sum)
+}
+
+/// Seals a record again after a change that kept its length.
+pub fn reseal_record(mut out: std.bytes.Bytes, at: u64, salt: u32) {
+    let len = std.bytes.load_u32_le(out, at + 4).to_u64()
+    let sum = std.hash.crc32_from(salt, out.view_range(at + 4, at + len))
+    out.put_u32_le(at, sum)
+}
+
+/// The length of the good record at `at`, 0 if there is none.
+pub fn record_at(buf: [u8], at: u64, salt: u32) -> u64 {
+    if at + FRAME > buf.len() { return 0 }
+    let short = std.bytes.load_u32_le(buf, at + 4)
+    let len = short.to_u64()
+    if len < FRAME || len > buf.len() - at || std.bytes.load_u16_le(buf, at + 8) != guard_of(short, salt) { return 0 }
+    if std.hash.crc32_from(salt, buf[at + 4..at + len]) == std.bytes.load_u32_le(buf, at) { len } else { 0 }
+}
+
+/// Where the next good record at or after `from` starts, or the end of `buf`.
+pub fn find_record(buf: [u8], from: u64, salt: u32) -> u64 {
+    let at = from
+    while at + FRAME <= buf.len() {
+        if record_at(buf, at, salt) > 0 { return at }
+        at += 1
+    }
+    buf.len()
+}
+
+/// Brings the names in a directory to the disk: files created, renamed or removed there.
+pub fn sync_folder(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
+pub fn close_file(move fd: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move fd {
+        .Some(f) => { let _ = try std.sys.Fs.close(move f) }
+        .None => {}
+    }
+}
+
+/// Appends the whole file to `into`.
+pub fn read_whole(fd: std.os.Fd, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(fd)?
+    into.reserve(size)
+    let at: u64 = 0
+    while at < size {
+        let n = std.sys.Fs.read_at(fd, at, size - at, mut into)?
+        if n == 0 { return }
+        at += n
+    }
+}
+
+priv const JOURNAL_MAGIC: [u8; 4] = b"NBJ1"
+priv const JOURNAL_HEAD: u64 = 12
+
+pub linear struct Journal {
+    priv path: str
+    priv fd: Option<std.os.Fd>
+    priv salt: u32
+    /// Good bytes in the file, and those of them known to be on the disk.
+    priv written: u64 = 0
+    priv synced: u64 = 0
+    /// What the last mark in the file says of `synced`.
+    priv marked: u64 = 0
+    /// The file got its name by a rename that may not be on the disk. When it is opened nobody knows.
+    priv renamed: bool = true
+    priv damaged: bool = false
+    priv pending: std.bytes.Bytes
+    priv broken: bool = false
+    priv warnings: Vec<str> = []
+}
+
+priv fn journal_head(salt: u32) -> std.bytes.Bytes {
+    let head = std.bytes.Bytes.new()
+    head.push_bytes(JOURNAL_MAGIC)
+    head.push_u32_le(salt)
+    head.push_u32_le(std.hash.crc32_from(0, head.view_range(0, 8)))
+    head
+}
+
+/// Opens or creates the journal at `path` and appends what it holds to `records`, oldest first.
+/// An unfinished end is cut. At a damaged record it stops, since what comes later builds on it: then
+/// it is `damaged`. A file whose first bytes are damaged is left as it is: opening fails.
+pub fn Journal.open(path: str, mut records: Vec<Vec<u8>>) -> Journal needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        // Not a secret, but nothing a client learns.
+        let salt = std.hash.wyhash(path, std.sys.Fs.temp_seed(path).1).to_u32()
+        std.sys.Fs.write_durable(path, journal_head(salt), .Stable)?
+    }
+    let j = Journal { path: path.clone(), fd: .None, salt: 0, pending: std.bytes.Bytes.new() }
+    errdefer Journal.close_quiet(move j)
+    let content = std.bytes.Bytes.new()
+    j.reopen(mut content)?
+    j.replay(content, mut records)?
+    j
+}
+
+/// Opens the file and reads it.
+priv fn Journal.reopen(mut j: Journal, mut content: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(j.path, .ReadWrite)?
+    close_file(std.mem.replace(mut j.fd, .Some(move fd)))
+    if j.fd is .Some(f) { read_whole(f, mut content)? }
+}
+
+priv fn Journal.replay(mut j: Journal, content: std.bytes.Bytes, mut records: Vec<Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf = content.view_of()
+    if buf.len() < JOURNAL_HEAD || !std.bytes.starts_with(buf, JOURNAL_MAGIC)
+        || std.hash.crc32_from(0, buf[0..8]) != std.bytes.load_u32_le(buf, 8) {
+        fail std.sys.io(.Invalid, j.path)
+    }
+    j.salt = std.bytes.load_u32_le(buf, 4)
+    let at = JOURNAL_HEAD
+    while at < buf.len() {
+        let len = record_at(buf, at, j.salt)
+        if len > 0 {
+            if len > FRAME && buf[at + FRAME] == DATA { records.push(buf[at + FRAME + 1..at + len].to_vec()) }
+            at += len
+            continue
+        }
+        let next = find_record(buf, at, j.salt)
+        if last_mark(buf, next, j.salt) <= at {
+            j.warnings.push("${j.path}: cut ${buf.len() - at} bytes after ${at}, an unfinished write")
+            if j.fd is .Some(f) { std.sys.Fs.truncate(f, at)? }
+            break
+        }
+        j.warnings.push("${j.path}: DAMAGED, ${next - at} bytes at ${at} cannot be read; the ${buf.len() - next} bytes behind them are not used")
+        j.damaged = true
+        j.broken = true
+        at = buf.len()
+    }
+    j.written = at
+}
+
+priv const DATA: u8 = 0
+/// The body is a length of the file that was on the disk before this record was written.
+priv const MARK: u8 = 1
+
+/// The furthest mark among the good records from `from` on.
+priv fn last_mark(buf: [u8], from: u64, salt: u32) -> u64 {
+    let best: u64 = 0
+    let at = from
+    while at < buf.len() {
+        let len = record_at(buf, at, salt)
+        if len == 0 {
+            at = find_record(buf, at, salt)
+            continue
+        }
+        if len == FRAME + 9 && buf[at + FRAME] == MARK {
+            best = std.num.max(best, std.bytes.load_u64_le(buf, at + FRAME + 1))
+        }
+        at += len
+    }
+    best
+}
+
+/// Whether `open` met a damaged record: what it gave is an earlier state, and commits fail until `rewrite`.
+pub fn Journal.damaged(j: Journal) -> bool { j.damaged }
+
+/// Adds a record; it is written by the next `commit`.
+pub fn Journal.append(mut j: Journal, record: [u8]) {
+    let at = begin_record(mut j.pending)
+    j.pending.push_byte(DATA)
+    j.pending.push_bytes(record)
+    seal_record(mut j.pending, at, j.salt)
+}
+
+/// Writes the waiting records, and with `sync` brings them to the disk. When writing fails they keep
+/// waiting for the next `commit`; after a failed sync the journal fails until `rewrite` or a restart.
+pub fn Journal.commit(mut j: Journal, sync: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if j.broken { fail std.sys.io(.Other { code: std.os.EIO }, j.path) }
+    let .Some(fd) = j.fd else { fail std.sys.io(.Invalid, j.path) }
+    if !j.pending.is_empty() {
+        let kept = j.pending.len()
+        // Tells a record that got damaged from one that never got to the disk.
+        if j.synced > j.marked {
+            let at = begin_record(mut j.pending)
+            j.pending.push_byte(MARK)
+            j.pending.push_u64_le(j.synced)
+            seal_record(mut j.pending, at, j.salt)
+        }
+        let wrote = try std.sys.Fs.write_at(fd, j.written, j.pending)
+        if wrote is .Err(e) {
+            j.pending.truncate(kept)
+            if (try std.sys.Fs.truncate(fd, j.written)).is_err() { j.broken = true }
+            fail e.clone()
+        }
+        j.written += j.pending.len()
+        j.marked = j.synced
+        j.pending.clear()
+    }
+    if sync && j.synced < j.written {
+        let flushed = try std.sys.Fs.sync(fd, .Stable)
+        if flushed is .Err(e) {
+            j.broken = true
+            fail e.clone()
+        }
+        j.synced = j.written
+    }
+    if sync { j.sync_name()? }
+}
+
+/// Replaces all records, waiting ones too, by `snapshot`, at once: after a crash either the old
+/// records are there or the snapshot. Without `sync` a power loss may still bring the old ones back.
+/// When it fails without having replaced them, `commit` goes on from the old records.
+pub fn Journal.rewrite(mut j: Journal, snapshot: [u8], sync: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let content = journal_head(j.salt)
+    let at = begin_record(mut content)
+    content.push_byte(DATA)
+    content.push_bytes(snapshot)
+    seal_record(mut content, at, j.salt)
+    let temp = "${j.path}.tmp"
+    let made = try create_file(temp, content)
+    match move made {
+        .Ok(fd) => { close_file(.Some(move fd)) }
+        .Err(e) => {
+            let _ = try std.sys.Fs.remove(temp)
+            fail e
+        }
+    }
+    // Windows does not replace a file that is open.
+    close_file(std.mem.replace(mut j.fd, .None))
+    let renamed = try std.sys.Fs.rename(temp, j.path)
+    // Whatever the rename says, look which file is there.
+    let now = std.bytes.Bytes.new()
+    let opened = try j.reopen(mut now)
+    if opened is .Err(e) {
+        j.broken = true
+        fail e.clone()
+    }
+    if std.bytes.eq(now, content) {
+        j.broken = false
+        j.damaged = false
+        j.pending.clear()
+        j.written = content.len()
+        j.synced = content.len()
+        j.marked = 0
+        j.renamed = true
+    }
+    if renamed is .Err(e) { fail e.clone() }
+    if !std.bytes.eq(now, content) {
+        j.broken = true
+        fail std.sys.io(.Other { code: std.os.EIO }, j.path)
+    }
+    if sync { j.sync_name()? }
+}
+
+/// Brings the last rename to the disk.
+priv fn Journal.sync_name(mut j: Journal) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !j.renamed { return }
+    let done = try sync_folder((try std.path.parent(j.path)).ok() ?? ".")
+    if done is .Err(e) {
+        j.broken = true
+        fail e.clone()
+    }
+    j.renamed = false
+}
+
+/// A new file with `content`, on the disk but for its name.
+pub fn create_file(path: str, content: std.bytes.Bytes) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+    let done = try {
+        let _ = std.sys.Fs.write_at(fd, 0, content)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    if done is .Err(e) {
+        close_file(.Some(move fd))
+        fail e.clone()
+    }
+    fd
+}
+
+/// Bytes in the file and waiting for it.
+pub fn Journal.size(j: Journal) -> u64 { j.written + j.pending.len() }
+
+/// What went wrong without stopping the journal, for the log.
+pub fn Journal.take_warnings(mut j: Journal) -> Vec<str> { std.mem.take(mut j.warnings) }
+
+/// Closes the file. What was not committed is not written.
+pub fn Journal.close(move j: Journal) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let Journal { fd, .. } = move j
+    match move fd {
+        .Some(f) => { std.sys.Fs.close(move f)? }
+        .None => {}
+    }
+}
+
+/// Closes without a word when that fails, for the way out after another failure.
+pub fn Journal.close_quiet(move j: Journal) needs { std.sys.Fs } { let _ = try j.close() }

@@ -1,0 +1,1948 @@
+/// One consumer of a stream: which messages it still has to deliver, to whom, and which of them
+/// were acknowledged. It opens no file and no socket. Time is an argument (`now` in monotonic ns,
+/// `wall` in Unix ns), messages come from the `Store`, output goes through `Broker.send`, and what
+/// must survive a restart leaves as records for a journal.
+///
+/// Losing the last records of the journal is harmless: the consumer is then as it was a moment
+/// earlier, and delivers again what it delivered since.
+namespace nats
+
+/// No timer is set.
+priv const NO_ALARM: u64 = std.u64.MAX
+priv const NOBODY: u32 = std.u32.MAX
+/// Ack waits are looked at this much late, so that those of one burst end together.
+priv const WAIT_SLACK_NS: u64 = 1_000_000
+/// After a restart, clients get this long to acknowledge before anything is delivered again.
+priv const RESTART_GRACE_NS: u64 = 500_000_000
+/// An ack wait is at least this long, or a message would be sent again and again without a pause.
+priv const LEAST_WAIT_NS: i64 = 1_000_000
+/// No run in the journal is longer, so a damaged one cannot keep the server busy for ever.
+priv const RUN_MOST: u64 = 1_048_576
+/// Longest time counted with, about 73 years. Two of them can be added.
+priv const LONGEST_NS: i64 = 2_305_843_009_213_693_951
+/// Unacknowledged bytes a push consumer may have on the way with flow control, at most and at first.
+priv const FLOW_MOST: u64 = 33_554_432
+priv const FLOW_FIRST: u64 = 2_097_152
+/// A NAK with a delay brings the message back after this long at least, as in Go: what was not
+/// delivered yet goes first.
+priv const LEAST_DELAY_NS: u64 = 10_000_000
+/// A request gets heartbeats at most this often.
+priv const LEAST_BEAT_NS: i64 = 1_000_000
+/// A message buffer larger than this is not kept.
+priv const KEEP_MESSAGE: u64 = 65_536
+/// The highest `Nats-Required-Api-Level` a request may ask for.
+priv const API_LEVEL: i64 = 5
+/// Stands for the account `$G` in subjects: the Go server's hash of the name.
+priv const ACCOUNT_TOKEN: str = "szMpdrwD"
+priv const DIGITS62: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+/// A place in the consumer's own count of deliveries and in the stream.
+@derive(Copy, Eq)
+pub struct Position {
+    pub consumer: u64 = 0
+    pub stream: u64 = 0
+}
+
+/// What the API tells about a consumer.
+pub struct ConsumerState {
+    pub delivered: Position
+    /// Unix ns, since the server started.
+    pub last_delivery: Option<i64>
+    pub ack_floor: Position
+    pub last_ack: Option<i64>
+    pub num_ack_pending: u64
+    pub num_redelivered: u64
+    pub num_waiting: u64
+    pub num_pending: u64
+    pub push_bound: bool
+    pub paused: bool
+    pub pause_remaining_ns: i64
+}
+
+@derive(Copy)
+pub struct AckOutcome {
+    /// Send an empty message to the ack's reply subject once the journal is committed.
+    pub confirm: bool
+}
+
+/// Why waiting requests are turned away.
+@derive(Copy, Eq)
+pub enum ConsumerEnd {
+    Deleted
+    Shutdown
+}
+
+pub struct Consumer {
+    /// Change it with `update`.
+    pub cfg: ConsumerConfig
+    pub stream: str
+    /// Unix ns.
+    pub created: i64
+    /// The largest message the stream takes, for `rate_limit_bps`. 0 for the server's limit.
+    pub burst: u64 = 0
+    /// Collect ranges for `take_done`: set it for a stream that drops what is acknowledged.
+    pub track_done: bool = false
+    /// Journal records that could not be read when it was restored.
+    pub bad_records: u64 = 0
+    /// It was ahead of its stream when it was restored, and went back. The stream will use those
+    /// sequences again, so its journal must be on the disk before the stream takes a message.
+    pub stepped_back: bool = false
+    /// All that clients sent up to this time was handled. An ack wait that ends later may still be
+    /// answered by something that lies in a queue, so it does not end yet. Set it before `deliver`.
+    pub heard: u64 = std.u64.MAX
+    priv filters: Vec<str>
+    /// `cfg.deliver_subject`.
+    priv dest: std.bytes.Bytes
+    /// The next stream sequence to look at.
+    priv next: u64
+    priv delivered: Position
+    priv floor: Position
+    priv last_delivery: Option<i64> = .None
+    priv last_ack: Option<i64> = .None
+    /// Messages left without an ack, which counts as one in `last_ack`.
+    priv left: bool = false
+    /// Unix ns at the last call that told the time.
+    priv wall: i64
+    /// For `LastPerSubject`: what to deliver first, the next one at the end, and where to go on then.
+    priv lasts: Vec<u64> = []
+    priv resume: u64 = 0
+    priv unacked: Unacked
+    priv requests: Pulls
+    /// Messages of the stream that are still to come, counted up to `counted`.
+    priv ahead: u64 = 0
+    priv counted: u64 = 0
+    priv recount: bool = false
+    /// Someone subscribes to the deliver subject.
+    priv bound: bool = false
+    /// The last sign of life, for `inactive_threshold`.
+    priv active_at: u64
+    priv swept_at: u64 = 0
+    priv swept_version: u64 = 0
+    /// The next idle heartbeat of a push consumer.
+    priv beat_at: u64 = NO_ALARM
+    priv pause_ends: u64 = 0
+    /// Delivery waits until then, for the rate limit or the original pace.
+    priv held_until: u64 = NO_ALARM
+    /// Original pace: up to this sequence, and the last message sent.
+    priv replay_until: u64 = 0
+    priv sent_time: Option<i64> = .None
+    priv sent_at: u64 = 0
+    /// Bytes that may be sent now under the rate limit.
+    priv allowance: f64 = 0.0
+    priv allowance_at: Option<u64> = .None
+    priv flow: Flow
+    priv log: EventLog
+    /// Ranges for `take_done`.
+    priv done: Vec<(u64, u64)> = []
+    /// `$JS.ACK...consumer.`
+    priv ack_prefix: std.bytes.Bytes
+    priv ack_subject: std.bytes.Bytes
+    priv head: std.bytes.Bytes
+    priv msg: StoredMsg
+    /// Unix time minus monotonic time.
+    priv wall_offset: i64
+    priv random: u64
+}
+
+/// Flow control of a push consumer: how much is on the way, and the question put to the client.
+priv struct Flow {
+    window: u64 = 0
+    in_flight: u64 = 0
+    asked_bytes: u64 = 0
+    /// Subject of the answer waited for, empty for none.
+    question: std.bytes.Bytes
+}
+
+// ---- alarms ----
+
+@derive(Copy)
+priv struct Alarm {
+    at: u64
+    id: u32
+}
+
+/// Times in order, at most one per id: a binary heap that knows where each id stands.
+priv struct Alarms {
+    heap: Vec<Alarm> = []
+    place: Vec<u32> = []
+}
+
+priv fn Alarms.first(a: Alarms) -> u64 { if a.heap.len() == 0 { NO_ALARM } else { a.heap[0].at } }
+
+priv fn Alarms.put(mut a: Alarms, i: u64, alarm: Alarm) {
+    a.heap[i] = alarm
+    a.place[alarm.id.to_u64()] = i.to_u32()
+}
+
+priv fn Alarms.rise(mut a: Alarms, from: u64) {
+    let i = from
+    let alarm = a.heap[i]
+    while i > 0 {
+        let up = (i - 1) / 2
+        let other = a.heap[up]
+        if other.at <= alarm.at { break }
+        a.put(i, other)
+        i = up
+    }
+    a.put(i, alarm)
+}
+
+priv fn Alarms.sink(mut a: Alarms, from: u64) {
+    let i = from
+    let alarm = a.heap[i]
+    let len = a.heap.len()
+    while true {
+        let down = 2 * i + 1
+        if down >= len { break }
+        if down + 1 < len && a.heap[down + 1].at < a.heap[down].at { down += 1 }
+        let other = a.heap[down]
+        if other.at >= alarm.at { break }
+        a.put(i, other)
+        i = down
+    }
+    a.put(i, alarm)
+}
+
+priv fn Alarms.set(mut a: Alarms, id: u32, at: u64) {
+    while a.place.len() <= id { a.place.push(NOBODY) }
+    let i = a.place[id.to_u64()].to_u64()
+    if i == NOBODY {
+        a.heap.push(Alarm { at, id })
+        a.rise(a.heap.len() - 1)
+        return
+    }
+    let before = a.heap[i].at
+    a.heap[i].at = at
+    if at < before { a.rise(i) } else { a.sink(i) }
+}
+
+priv fn Alarms.clear(mut a: Alarms, id: u32) {
+    if a.place.len() <= id { return }
+    let i = a.place[id.to_u64()].to_u64()
+    if i == NOBODY { return }
+    a.place[id.to_u64()] = NOBODY
+    let last = a.heap.len() - 1
+    let moved = a.heap[last]
+    a.heap.truncate(last)
+    if i == last { return }
+    let before = a.heap[i].at
+    a.put(i, moved)
+    if moved.at < before { a.rise(i) } else { a.sink(i) }
+}
+
+// ---- messages waiting for their ack ----
+
+@derive(Copy)
+priv struct Delivery {
+    stream: u64
+    /// Of its first delivery.
+    consumer: u64
+    /// Monotonic ns, may be negative: its ack wait counts from here.
+    since: i64
+    /// Deliveries beyond the first.
+    again: u32 = 0
+    /// In the queue of those to deliver again, between these two. No alarm is set then.
+    queued: bool = false
+    /// Delivered `max_deliver` times: it is not delivered again, but it was not acknowledged either.
+    lost: bool = false
+    before: u32 = NOBODY
+    after: u32 = NOBODY
+}
+
+@derive(Copy)
+priv struct Placed {
+    stream: u64
+    /// `NOBODY` once it was removed.
+    id: u32
+}
+
+priv struct Unacked {
+    items: Vec<Delivery> = []
+    free: Vec<u32> = []
+    /// By stream sequence, which is also the order of the consumer sequences. Removed ones stay
+    /// until they are many; none stands at `head`.
+    order: Vec<Placed> = []
+    head: u64 = 0
+    live: u64 = 0
+    /// How many of the live ones are lost.
+    lost: u64 = 0
+    /// Those delivered more than once, or lost.
+    repeated: u64 = 0
+    queue_first: u32 = NOBODY
+    queue_last: u32 = NOBODY
+    queued: u64 = 0
+    alarms: Alarms
+    /// No alarm set since the list was last empty is later than this.
+    latest: u64 = 0
+}
+
+/// A new last entry; `stream` is above all others.
+priv fn Unacked.add(mut u: Unacked, move d: Delivery) -> u32 {
+    let id: u32 = 0
+    if (try u.free.pop()).ok() is .Some(spare) {
+        id = spare
+        u.items[id.to_u64()] = d
+    } else {
+        id = u.items.len().to_u32()
+        u.items.push(d)
+    }
+    u.order.push(Placed { stream: d.stream, id })
+    u.live += 1
+    if d.lost { u.lost += 1 }
+    if d.again > 0 || d.lost { u.repeated += 1 }
+    id
+}
+
+/// Ends the redelivery of a message.
+priv fn Unacked.lose(mut u: Unacked, id: u32) {
+    let i = id.to_u64()
+    if u.items[i].lost { return }
+    u.unqueue(id)
+    u.alarms.clear(id)
+    if u.items[i].again == 0 { u.repeated += 1 }
+    u.items[i].lost = true
+    u.lost += 1
+}
+
+/// Those that can still be acknowledged in time.
+priv fn Unacked.waiting(u: Unacked) -> u64 { u.live - u.lost }
+
+/// Its place in `order`.
+priv fn Unacked.find(u: Unacked, stream: u64) -> Option<u64> {
+    let low = u.head
+    let high = u.order.len()
+    if low < high && u.order[low].stream == stream { return .Some(low) }
+    while low < high {
+        let mid = low + (high - low) / 2
+        if u.order[mid].stream < stream { low = mid + 1 } else { high = mid }
+    }
+    if low < u.order.len() && u.order[low].stream == stream && u.order[low].id != NOBODY { .Some(low) } else { .None }
+}
+
+/// The same, but not for a lost one.
+priv fn Unacked.find_waiting(u: Unacked, stream: u64) -> Option<u64> {
+    let .Some(at) = u.find(stream) else { return .None }
+    if u.items[u.order[at].id.to_u64()].lost { .None } else { .Some(at) }
+}
+
+priv fn Unacked.remove(mut u: Unacked, at: u64) {
+    let id = u.order[at].id
+    u.unqueue(id)
+    u.alarms.clear(id)
+    let d = u.items[id.to_u64()]
+    if d.again > 0 || d.lost { u.repeated -= 1 }
+    if d.lost { u.lost -= 1 }
+    u.order[at].id = NOBODY
+    u.free.push(id)
+    u.live -= 1
+    if u.live == 0 {
+        u.order.clear()
+        u.head = 0
+        u.latest = 0
+        return
+    }
+    if u.live == u.lost { u.latest = 0 }
+    while u.order[u.head].id == NOBODY { u.head += 1 }
+    if u.order.len() > 2 * u.live + 64 {
+        let to: u64 = 0
+        for i in u.head..u.order.len() {
+            let entry = u.order[i]
+            if entry.id != NOBODY {
+                u.order[to] = entry
+                to += 1
+            }
+        }
+        u.order.truncate(to)
+        u.head = 0
+    }
+}
+
+priv fn Unacked.enqueue(mut u: Unacked, id: u32) {
+    let i = id.to_u64()
+    if u.items[i].queued { return }
+    u.alarms.clear(id)
+    u.items[i].queued = true
+    u.items[i].before = u.queue_last
+    u.items[i].after = NOBODY
+    if u.queue_last == NOBODY { u.queue_first = id } else { u.items[u.queue_last.to_u64()].after = id }
+    u.queue_last = id
+    u.queued += 1
+}
+
+priv fn Unacked.unqueue(mut u: Unacked, id: u32) {
+    let d = u.items[id.to_u64()]
+    if !d.queued { return }
+    if d.before == NOBODY { u.queue_first = d.after } else { u.items[d.before.to_u64()].after = d.after }
+    if d.after == NOBODY { u.queue_last = d.before } else { u.items[d.after.to_u64()].before = d.before }
+    u.items[id.to_u64()].queued = false
+    u.queued -= 1
+}
+
+// ---- pull requests ----
+
+priv struct Pull {
+    reply: std.bytes.Bytes
+    /// Messages and bytes it still takes, as the client gave them. Bytes count when above 0.
+    left: i64 = 1
+    bytes: i64 = 0
+    given: u64 = 0
+    no_wait: bool = false
+    expires: u64 = NO_ALARM
+    beat_every: u64 = 0
+    beat_at: u64 = NO_ALARM
+    /// `Broker.interest_version` when someone last listened to `reply`.
+    seen: u64 = 0
+    /// Tells it from later requests in the same place.
+    serial: u64 = 0
+    live: bool = true
+    before: u32 = NOBODY
+    after: u32 = NOBODY
+}
+
+priv struct Pulls {
+    items: Vec<Pull> = []
+    free: Vec<u32> = []
+    first: u32 = NOBODY
+    last: u32 = NOBODY
+    count: u64 = 0
+    /// Sum of `left`.
+    asked: i64 = 0
+    /// Each one's next heartbeat or its end. It may be early.
+    alarms: Alarms
+    serial: u64 = 0
+    /// Those with `no_wait`, by place and serial, with some that are gone.
+    one_shots: Vec<(u32, u64)> = []
+}
+
+priv fn Pulls.link(mut q: Pulls, id: u32) {
+    let i = id.to_u64()
+    q.items[i].before = q.last
+    q.items[i].after = NOBODY
+    if q.last == NOBODY { q.first = id } else { q.items[q.last.to_u64()].after = id }
+    q.last = id
+}
+
+priv fn Pulls.unlink(mut q: Pulls, id: u32) {
+    let before = q.items[id.to_u64()].before
+    let after = q.items[id.to_u64()].after
+    if before == NOBODY { q.first = after } else { q.items[before.to_u64()].after = after }
+    if after == NOBODY { q.last = before } else { q.items[after.to_u64()].before = before }
+}
+
+priv fn Pulls.add(mut q: Pulls, move r: Pull) {
+    q.serial += 1
+    r.serial = q.serial
+    q.asked = clamped_add(q.asked, r.left)
+    let at = std.num.min(r.expires, r.beat_at)
+    let no_wait = r.no_wait
+    let id: u32 = 0
+    if (try q.free.pop()).ok() is .Some(spare) {
+        id = spare
+        q.items[id.to_u64()] = move r
+    } else {
+        id = q.items.len().to_u32()
+        q.items.push(move r)
+    }
+    q.link(id)
+    q.count += 1
+    if at != NO_ALARM { q.alarms.set(id, at) }
+    if no_wait {
+        if q.one_shots.len() > 64 && q.one_shots.len() > 2 * q.count { q.prune_one_shots() }
+        q.one_shots.push((id, q.serial))
+    }
+}
+
+priv fn Pulls.is_current(q: Pulls, shot: (u32, u64)) -> bool {
+    q.items[shot.0.to_u64()].live && q.items[shot.0.to_u64()].serial == shot.1
+}
+
+priv fn Pulls.prune_one_shots(mut q: Pulls) {
+    let to: u64 = 0
+    for i in 0..q.one_shots.len() {
+        let shot = q.one_shots[i]
+        if q.is_current(shot) {
+            q.one_shots[to] = shot
+            to += 1
+        }
+    }
+    q.one_shots.truncate(to)
+}
+
+priv fn Pulls.remove(mut q: Pulls, id: u32) {
+    q.unlink(id)
+    q.alarms.clear(id)
+    q.asked = clamped_add(q.asked, 0 - q.items[id.to_u64()].left)
+    q.items[id.to_u64()].live = false
+    q.free.push(id)
+    q.count -= 1
+}
+
+/// Sum and difference that stop at the ends of the range: clients and clocks give any number.
+priv fn capped_sum(a: i64, b: i64) -> i64 {
+    if b > 0 && a > std.i64.MAX - b { return std.i64.MAX }
+    if b < 0 && a < std.i64.MIN - b { return std.i64.MIN }
+    a + b
+}
+
+priv fn capped_difference(a: i64, b: i64) -> i64 {
+    if b < 0 && a > std.i64.MAX + b { return std.i64.MAX }
+    if b > 0 && a < std.i64.MIN + b { return std.i64.MIN }
+    a - b
+}
+
+/// The sequence after `seq`. The very last one, `u64.MAX`, is never used.
+priv fn seq_after(seq: u64) -> u64 { if seq == std.u64.MAX { seq } else { seq + 1 } }
+
+/// A request's numbers come from the client: keep sums of them inside `LONGEST_NS`.
+priv fn clamped_add(a: i64, b: i64) -> i64 { std.num.clamp(a + b, 0 - LONGEST_NS, LONGEST_NS) }
+
+priv fn clamped_ns(n: i64) -> i64 { std.num.clamp(n, 0 - LONGEST_NS, LONGEST_NS) }
+
+/// The moment `ns` after `from`, not before 0.
+priv fn moment(from: i64, ns: i64) -> u64 { std.num.max(clamped_ns(from) + clamped_ns(ns), 0).to_u64() }
+
+// ---- records for the journal ----
+//
+// A record is a list of events: a code, then numbers in base 128 with the low bits first. Applying
+// the events of a record twice gives what applying them once does.
+
+/// Forget all state; the rest of the record holds it anew.
+priv const EV_RESET: u8 = 1
+/// Unix ms of what follows.
+priv const EV_TIME: u8 = 2
+/// Delivered so far: consumer sequence, stream sequence. Deliveries that follow count from there.
+priv const EV_FROM: u8 = 3
+/// Sequences skipped, then how many in a row were delivered for the first time.
+priv const EV_DELIVERED: u8 = 4
+priv const EV_AGAIN: u8 = 5
+/// Acknowledged one by one: the first, and how many in a row.
+priv const EV_ACKED: u8 = 6
+/// Consumer and stream sequence of an ack for everything before it.
+priv const EV_ACKED_ALL: u8 = 7
+/// The ack wait of a message counts from this time (Unix ms plus 2^62, as it may be negative).
+priv const EV_SINCE: u8 = 8
+priv const EV_GAVE_UP: u8 = 9
+/// The message left the stream.
+priv const EV_REMOVED: u8 = 10
+/// Delivered and floor, both sequences of each.
+priv const EV_PLACE: u8 = 11
+/// A message waiting for its ack: stream and consumer sequence, since, redeliveries.
+priv const EV_PENDING: u8 = 12
+/// The same for one that is not delivered again.
+priv const EV_LOST: u8 = 13
+
+priv const SINCE_BASE: i64 = 4_611_686_018_427_387_904
+
+@derive(Copy, Eq)
+priv enum RunKind {
+    Nothing
+    Delivered
+    Acked
+}
+
+priv struct EventLog {
+    bytes: std.bytes.Bytes
+    time_ms: i64 = -1
+    placed: bool = false
+    /// Events in a row that are not in `bytes` yet.
+    run: RunKind = .Nothing
+    run_first: u64 = 0
+    run_len: u64 = 0
+    /// Last stream sequence delivered according to `bytes`.
+    cursor: u64 = 0
+}
+
+priv fn EventLog.number(mut l: EventLog, n: u64) {
+    let rest = n
+    while rest >= 128 {
+        l.bytes.push_byte((rest & 127).to_u8() | 128)
+        rest = rest >> 7
+    }
+    l.bytes.push_byte(rest.to_u8())
+}
+
+priv fn EventLog.end_run(mut l: EventLog) {
+    match l.run {
+        .Nothing => return
+        .Delivered => {
+            l.bytes.push_byte(EV_DELIVERED)
+            l.number(l.run_first - l.cursor - 1)
+            l.cursor = l.run_first + l.run_len - 1
+        }
+        .Acked => {
+            l.bytes.push_byte(EV_ACKED)
+            l.number(l.run_first)
+        }
+    }
+    l.number(l.run_len)
+    l.run = .Nothing
+}
+
+priv fn EventLog.event(mut l: EventLog, code: u8, n: u64) {
+    l.end_run()
+    l.bytes.push_byte(code)
+    l.number(n)
+}
+
+priv fn EventLog.at_time(mut l: EventLog, wall: i64) {
+    let ms = std.num.max(wall, 0) / 1_000_000
+    if ms != l.time_ms {
+        l.event(EV_TIME, ms.to_u64())
+        l.time_ms = ms
+    }
+}
+
+priv fn EventLog.from_position(mut l: EventLog, delivered: Position) {
+    if l.placed { return }
+    l.event(EV_FROM, delivered.consumer)
+    l.number(delivered.stream)
+    l.cursor = delivered.stream
+    l.placed = true
+}
+
+/// Adds `seq` to the current run, or starts one.
+priv fn EventLog.in_run(mut l: EventLog, kind: RunKind, seq: u64) {
+    if l.run == kind && seq == l.run_first + l.run_len && l.run_len < RUN_MOST {
+        l.run_len += 1
+        return
+    }
+    l.end_run()
+    l.run = kind
+    l.run_first = seq
+    l.run_len = 1
+}
+
+priv struct EventReader {
+    at: u64 = 0
+    broken: bool = false
+}
+
+priv fn EventReader.number(mut r: EventReader, record: [u8]) -> u64 {
+    let n: u64 = 0
+    let shift: u64 = 0
+    while r.at < record.len() && shift < 64 {
+        let byte = record[r.at].to_u64()
+        r.at += 1
+        n = n | ((byte & 127) << shift)
+        if byte < 128 { return n }
+        shift += 7
+    }
+    r.broken = true
+    0
+}
+
+// ---- life of a consumer ----
+
+priv fn blank_consumer(move cfg: ConsumerConfig, stream: str, created: i64, now: u64, wall: i64, seed: u64) -> Consumer {
+    let ack_prefix = std.bytes.Bytes.new()
+    ack_prefix.push_str("$$JS.ACK._.$ACCOUNT_TOKEN.$stream.${cfg.name}.")
+    let filters = filters_of(cfg)
+    let dest = std.bytes.Bytes.new()
+    dest.push_str(cfg.deliver_subject)
+    let c = Consumer {
+        cfg
+        stream: stream.clone()
+        created
+        filters
+        dest
+        next: 1
+        delivered: Position {}
+        floor: Position {}
+        unacked: Unacked { alarms: Alarms {} }
+        requests: Pulls { alarms: Alarms {} }
+        active_at: now
+        flow: Flow { question: std.bytes.Bytes.new() }
+        log: EventLog { bytes: std.bytes.Bytes.new() }
+        ack_prefix
+        ack_subject: std.bytes.Bytes.new()
+        head: std.bytes.Bytes.new()
+        msg: StoredMsg.new()
+        wall_offset: capped_difference(wall, now.to_i64())
+        wall
+        random: seed | 1
+    }
+    if c.cfg.flow_control { c.flow.window = FLOW_FIRST }
+    c.set_pause(now, wall)
+    c.next_beat(now)
+    c
+}
+
+priv fn filters_of(cfg: ConsumerConfig) -> Vec<str> {
+    if cfg.filter_subject.len() > 0 { [cfg.filter_subject.clone()] } else { cfg.filter_subjects.clone() }
+}
+
+/// A new consumer, at the place its deliver policy names. Commit its first events before anyone
+/// hears of it: they hold that place.
+pub fn Consumer.new(move cfg: ConsumerConfig, stream: str, mut store: Store, now: u64, wall: i64, seed: u64) -> Consumer needs { std.sys.Fs } {
+    let c = blank_consumer(move cfg, stream, wall, now, wall, seed)
+    let state = store.state()
+    let start: u64 = 0
+    if c.cfg.opt_start_seq > 0 {
+        start = c.cfg.opt_start_seq
+    } else {
+        match c.cfg.deliver_policy {
+            .All => { start = state.first_seq }
+            .Last => {
+                if c.filters.len() == 0 { start = state.last_seq }
+                for filter in c.filters { start = std.num.max(start, store.last_matching(filter, state.last_seq) ?? 0) }
+            }
+            .LastPerSubject => {
+                let lasts = store.last_seqs(c.filters, state.last_seq)
+                start = if lasts.len() > 0 { lasts[0] } else { state.last_seq }
+                lasts.reverse()
+                c.lasts = move lasts
+                c.resume = state.last_seq
+            }
+            .ByStartTime | .ByStartSequence => {
+                if c.cfg.opt_start_time is .Some(time) {
+                    start = store.seq_at(time)
+                } else {
+                    start = seq_after(state.last_seq)
+                }
+            }
+            .New => { start = seq_after(state.last_seq) }
+        }
+        if state.first_seq == 0 {
+            start = 1
+        } else if start > state.last_seq {
+            start = seq_after(state.last_seq)
+        }
+    }
+    start = std.num.max(start, std.num.max(state.first_seq, 1))
+    c.next = start
+    c.delivered = Position { consumer: 0, stream: start - 1 }
+    c.floor = c.delivered
+    c.write_place()
+    c.start(mut store)
+    c
+}
+
+/// A consumer as the journal's `records` describe it, in their order. Without any it is new.
+pub fn Consumer.restore(move cfg: ConsumerConfig, stream: str, created: i64, records: Vec<Vec<u8>>, mut store: Store, now: u64, wall: i64, seed: u64) -> Consumer needs { std.sys.Fs } {
+    if records.len() == 0 {
+        let c = Consumer.new(move cfg, stream, mut store, now, wall, seed)
+        c.created = created
+        return c
+    }
+    let c = blank_consumer(move cfg, stream, created, now, wall, seed)
+    let past = Past {}
+    for i in 0..records.len() {
+        if !c.replay(records[i].view_of(), mut past) {
+            // What comes after a damaged record cannot be trusted, and an earlier state is safe.
+            c.bad_records = records.len() - i
+            break
+        }
+    }
+    c.done.clear()
+    c.last_delivery = .None
+    c.last_ack = .None
+    c.settle_times(past, now)
+    let state = store.state()
+    // The configured start may lie ahead of the stream; nothing before it is wanted.
+    let last = std.num.max(state.last_seq, std.num.max(c.cfg.opt_start_seq, 1) - 1)
+    if c.delivered.stream > last {
+        c.step_back(last)
+        c.stepped_back = true
+    }
+    c.next = seq_after(c.delivered.stream)
+    // Not yet expired waits go on; the others end after a moment for clients that come back.
+    let grace = now + std.num.min(RESTART_GRACE_NS, moment(0, c.wait_of(0)))
+    for i in c.unacked.head..c.unacked.order.len() {
+        let id = c.unacked.order[i].id
+        if id != NOBODY { c.set_wait(id, grace) }
+    }
+    if state.first_seq > 0 { c.removed(0, state.first_seq - 1) }
+    c.left = false
+    if c.bad_records > 0 || c.stepped_back { c.write_all() }
+    c.start(mut store)
+    c
+}
+
+/// The stream lost its end, and will use those sequences again.
+priv fn Consumer.step_back(mut c: Consumer, last: u64) {
+    while c.unacked.live > 0 && c.unacked.order[c.unacked.order.len() - 1].stream > last {
+        let at = c.unacked.order.len() - 1
+        if c.unacked.order[at].id == NOBODY { c.unacked.order.truncate(at) } else { c.unacked.remove(at) }
+    }
+    c.delivered.stream = last
+    c.floor.stream = std.num.min(c.floor.stream, last)
+    if c.unacked.waiting() == 0 { c.floor = c.delivered }
+}
+
+/// The part that `new` and `restore` share.
+priv fn Consumer.start(mut c: Consumer, mut store: Store) {
+    let last = store.state().last_seq
+    c.count_ahead(store)
+    if c.cfg.replay_policy == .Original { c.replay_until = last }
+}
+
+priv fn Consumer.count_ahead(mut c: Consumer, store: Store) {
+    c.recount = false
+    c.ahead = store.pending(c.filters, c.next, c.cfg.deliver_policy == .LastPerSubject)
+    c.counted = store.state().last_seq
+}
+
+priv fn Consumer.is_push(c: Consumer) -> bool { c.dest.len() > 0 }
+
+priv fn Consumer.clock(mut c: Consumer, now: u64, wall: i64) {
+    c.wall_offset = capped_difference(wall, now.to_i64())
+    c.wall = wall
+    if c.left {
+        c.left = false
+        c.last_ack = .Some(wall)
+    }
+}
+
+priv fn Consumer.set_pause(mut c: Consumer, now: u64, wall: i64) {
+    c.pause_ends = match c.cfg.pause_until {
+        .Some(until) => if until > wall { moment(now.to_i64(), capped_difference(until, wall)) } else { 0 }
+        .None => 0
+    }
+}
+
+priv fn Consumer.next_beat(mut c: Consumer, now: u64) {
+    if c.is_push() && c.cfg.idle_heartbeat_ns > 0 { c.beat_at = moment(now.to_i64(), c.cfg.idle_heartbeat_ns) }
+}
+
+/// New settings, which `check_update` allowed.
+pub fn Consumer.update(mut c: Consumer, move cfg: ConsumerConfig, mut store: Store, now: u64, wall: i64) {
+    c.clock(now, wall)
+    let new_subject = cfg.deliver_subject != c.cfg.deliver_subject
+    let filters = filters_of(cfg)
+    let new_filters = filters.len() != c.filters.len()
+    if !new_filters {
+        for i in 0..filters.len() { if filters[i] != c.filters[i] { new_filters = true } }
+    }
+    let same_waits = cfg.ack_wait_ns == c.cfg.ack_wait_ns && cfg.backoff_ns.len() == c.cfg.backoff_ns.len()
+    if same_waits {
+        for i in 0..cfg.backoff_ns.len() { if cfg.backoff_ns[i] != c.cfg.backoff_ns[i] { same_waits = false } }
+    }
+    c.cfg = move cfg
+    c.active_at = now
+    c.set_pause(now, wall)
+    if !same_waits { c.reset_waits(now, false) }
+    if new_subject {
+        // Nobody knows whether the old subscriber still handles what it got.
+        c.reset_waits(now, true)
+        c.bound = false
+        c.dest.clear()
+        c.dest.push_str(c.cfg.deliver_subject)
+    }
+    if new_filters {
+        c.filters = filters
+        c.count_ahead(store)
+    }
+}
+
+/// Sets the alarm of every message anew, or ends every wait.
+priv fn Consumer.reset_waits(mut c: Consumer, now: u64, end: bool) {
+    for i in c.unacked.head..c.unacked.order.len() {
+        let id = c.unacked.order[i].id
+        if id == NOBODY || c.unacked.items[id.to_u64()].queued || c.unacked.items[id.to_u64()].lost { continue }
+        if end { c.unacked.alarms.set(id, now) } else { c.set_wait(id, 0) }
+    }
+}
+
+// ---- journal ----
+
+priv fn Consumer.write_place(mut c: Consumer) {
+    c.log.event(EV_PLACE, c.delivered.consumer)
+    c.log.number(c.delivered.stream)
+    c.log.number(c.floor.consumer)
+    c.log.number(c.floor.stream)
+    c.log.placed = false
+}
+
+priv fn since_number(since_ms: i64) -> u64 { (since_ms + SINCE_BASE).to_u64() }
+
+priv fn Consumer.wall_ms(c: Consumer, mono: i64) -> i64 { capped_sum(clamped_ns(mono), c.wall_offset) / 1_000_000 }
+
+/// The whole state as events.
+priv fn Consumer.write_all(mut c: Consumer) {
+    c.log = EventLog { bytes: std.bytes.Bytes.new() }
+    c.log.bytes.push_byte(EV_RESET)
+    c.log.at_time(c.wall)
+    c.write_place()
+    for i in c.unacked.head..c.unacked.order.len() {
+        let id = c.unacked.order[i].id
+        if id == NOBODY { continue }
+        let d = c.unacked.items[id.to_u64()]
+        c.log.event(if d.lost { EV_LOST } else { EV_PENDING }, d.stream)
+        c.log.number(d.consumer)
+        c.log.number(since_number(c.wall_ms(d.since)))
+        c.log.number(d.again.to_u64())
+    }
+}
+
+/// The whole state as one record, in place of all records before it.
+pub fn Consumer.snapshot(mut c: Consumer) -> Vec<u8> {
+    let events = std.mem.replace(mut c.log, EventLog { bytes: std.bytes.Bytes.new() })
+    c.write_all()
+    let all = std.mem.replace(mut c.log, move events)
+    std.bytes.Bytes.into_vec(move all.bytes)
+}
+
+/// Adds a record of what changed since the last call, if anything did.
+pub fn Consumer.take_events(mut c: Consumer, mut out: Vec<Vec<u8>>) {
+    c.log.end_run()
+    if c.log.bytes.len() == 0 { return }
+    out.push(c.log.bytes.view_of().to_vec())
+    if c.log.bytes.cap() > KEEP_MESSAGE { c.log.bytes = std.bytes.Bytes.new() } else { c.log.bytes.clear() }
+    c.log.time_ms = -1
+    c.log.placed = false
+}
+
+/// The wall clock of the journal while it is read. Waits are counted from `wall + skew`, which never
+/// goes back: where the clock did, `skew` grows, so that no wait gets longer.
+priv struct Past {
+    /// Unix ns, `i64.MIN` while the journal named none.
+    wall: i64 = std.i64.MIN
+    skew: i64 = 0
+}
+
+/// As in the journal, a time before 1970 counts as 1970.
+priv fn Past.reach(mut p: Past, wall: i64) {
+    let time = std.num.max(wall, 0)
+    if time < p.wall { p.skew = capped_sum(p.skew, p.wall - time) }
+    p.wall = time
+}
+
+/// Without any time in the journal, what was delivered counts as delivered long ago.
+priv fn Past.now(p: Past) -> i64 { capped_sum(p.wall, p.skew) }
+
+/// Unix ns of a time in the journal. `None` for one that cannot be.
+priv fn past_ns(ms: u64, base: u64) -> Option<i64> {
+    let most = (std.i64.MAX / 1_000_000).to_u64()
+    if ms > base + most || ms < base - std.num.min(base, most) { return .None }
+    .Some((if ms >= base { (ms - base).to_i64() } else { 0 - (base - ms).to_i64() }) * 1_000_000)
+}
+
+/// Turns the times that `replay` left into monotonic ones.
+priv fn Consumer.settle_times(mut c: Consumer, move past: Past, now: u64) {
+    let unknown = past.wall == std.i64.MIN
+    past.reach(c.wall)
+    let present = past.now()
+    for i in c.unacked.head..c.unacked.order.len() {
+        let id = c.unacked.order[i].id
+        if id == NOBODY { continue }
+        let after = clamped_ns(capped_difference(c.unacked.items[id.to_u64()].since, present))
+        // Without a time to compare with, one ahead may only mean that the clock went back.
+        if unknown && after > 0 { after = 0 }
+        c.unacked.items[id.to_u64()].since = clamped_ns(now.to_i64() + after)
+    }
+}
+
+/// Applies one record. False when it is damaged; the events before the damage count. The times it
+/// leaves in `unacked` are those of `past`.
+priv fn Consumer.replay(mut c: Consumer, record: [u8], mut past: Past) -> bool {
+    let r = EventReader {}
+    let at = c.delivered
+    // Deliveries are counted one by one, so their number stays far below this.
+    let most = std.i64.MAX.to_u64()
+    while r.at < record.len() {
+        let code = record[r.at]
+        r.at += 1
+        if code == EV_RESET {
+            c.unacked = Unacked { alarms: Alarms {} }
+            c.delivered = Position {}
+            c.floor = Position {}
+            at = c.delivered
+            continue
+        }
+        let n = r.number(record)
+        if r.broken { return false }
+        match code {
+            EV_TIME => {
+                let .Some(ns) = past_ns(n, 0) else { return false }
+                past.reach(ns)
+            }
+            EV_FROM => {
+                at = Position { consumer: n, stream: r.number(record) }
+                if n > most { return false }
+            }
+            EV_DELIVERED => {
+                let count = r.number(record)
+                if r.broken || count > RUN_MOST { return false }
+                // The last one has to be below `u64.MAX`.
+                let room = std.u64.MAX - at.stream
+                if n >= room || count >= room - n { return false }
+                for i in 0..count {
+                    at = Position { consumer: at.consumer + 1, stream: at.stream + 1 + (if i == 0 { n } else { 0 }) }
+                    if at.stream > c.delivered.stream { c.note_first(at, past.now()) }
+                }
+            }
+            EV_AGAIN => {
+                at.consumer += 1
+                if at.consumer > c.delivered.consumer {
+                    c.delivered.consumer = at.consumer
+                    if c.unacked.find(n) is .Some(place) {
+                        let id = c.unacked.order[place].id
+                        c.count_again(id)
+                        c.unacked.items[id.to_u64()].since = past.now()
+                    }
+                }
+            }
+            EV_ACKED => {
+                let count = r.number(record)
+                if r.broken || count > RUN_MOST || count > std.u64.MAX - n { return false }
+                for i in 0..count { let _ = c.settle(n + i) }
+            }
+            EV_ACKED_ALL => {
+                let stream = r.number(record)
+                if r.broken || n > most { return false }
+                c.settle_up_to(n, stream)
+            }
+            EV_SINCE => {
+                let .Some(since) = past_ns(r.number(record), SINCE_BASE.to_u64()) else { return false }
+                if c.unacked.find(n) is .Some(place) {
+                    c.unacked.items[c.unacked.order[place].id.to_u64()].since = capped_sum(since, past.skew)
+                }
+            }
+            EV_GAVE_UP => if c.unacked.find(n) is .Some(place) { c.unacked.lose(c.unacked.order[place].id) }
+            EV_REMOVED => { let _ = c.settle(n) }
+            EV_PLACE => {
+                let place = Position { consumer: n, stream: r.number(record) }
+                let floor = Position { consumer: r.number(record), stream: r.number(record) }
+                // It never goes back, but after `EV_RESET`.
+                if r.broken || n > most || floor.consumer > n || floor.stream > place.stream { return false }
+                if n < c.delivered.consumer || place.stream < c.delivered.stream { return false }
+                c.delivered = place
+                c.floor = floor
+                at = place
+            }
+            EV_PENDING | EV_LOST => {
+                let consumer = r.number(record)
+                let since = past_ns(r.number(record), SINCE_BASE.to_u64())
+                let again = r.number(record)
+                let last = if c.unacked.order.len() > 0 { c.unacked.order[c.unacked.order.len() - 1].stream } else { 0 }
+                if r.broken || n <= last || n > c.delivered.stream { return false }
+                if consumer == 0 || consumer > c.delivered.consumer || again > NOBODY.to_u64() { return false }
+                let .Some(ns) = since else { return false }
+                let _ = c.unacked.add(Delivery { stream: n, consumer, since: capped_sum(ns, past.skew), again: again.to_u32(), lost: code == EV_LOST })
+            }
+            _ => return false
+        }
+        if r.broken { return false }
+    }
+    true
+}
+
+// ---- state changes, live and from the journal ----
+
+priv fn Consumer.count_again(mut c: Consumer, id: u32) {
+    let i = id.to_u64()
+    if c.unacked.items[i].again == 0 { c.unacked.repeated += 1 }
+    if c.unacked.items[i].again < NOBODY { c.unacked.items[i].again += 1 }
+}
+
+/// The first delivery of a message, read from the journal. `time` is as in `Past`.
+priv fn Consumer.note_first(mut c: Consumer, at: Position, time: i64) {
+    c.delivered = at
+    if c.cfg.ack_policy == .None {
+        c.floor = at
+    } else {
+        let _ = c.unacked.add(Delivery { stream: at.stream, consumer: at.consumer, since: time })
+    }
+}
+
+priv fn Consumer.finish(mut c: Consumer, from: u64, to: u64) {
+    if !c.track_done { return }
+    let n = c.done.len()
+    if n > 0 && seq_after(c.done[n - 1].1) == from { c.done[n - 1] = (c.done[n - 1].0, to) } else { c.done.push((from, to)) }
+}
+
+/// Takes one message off the list and moves the floor over what is settled. As in Go, a lost
+/// message does not move the floor, and does not stop it either once an ack clears the rest.
+priv fn Consumer.take_off(mut c: Consumer, place: u64) {
+    let d = c.unacked.items[c.unacked.order[place].id.to_u64()]
+    if d.lost {
+        c.unacked.remove(place)
+        return
+    }
+    if d.consumer == c.floor.consumer + 1 {
+        c.floor = Position { consumer: d.consumer, stream: d.stream }
+        for i in place + 1..c.unacked.order.len() {
+            let id = c.unacked.order[i].id
+            if id == NOBODY || c.unacked.items[id.to_u64()].lost { continue }
+            let first = c.unacked.items[id.to_u64()]
+            c.floor = Position { consumer: first.consumer - 1, stream: first.stream - 1 }
+            break
+        }
+    }
+    c.unacked.remove(place)
+    if c.unacked.waiting() == 0 { c.floor = c.delivered }
+}
+
+/// One message needs no more care: acknowledged, or gone. False when there was nothing to settle.
+priv fn Consumer.settle(mut c: Consumer, stream: u64) -> bool {
+    let .Some(place) = c.unacked.find(stream) else { return false }
+    c.take_off(place)
+    true
+}
+
+/// An ack for a message and all before it.
+priv fn Consumer.settle_up_to(mut c: Consumer, consumer: u64, stream: u64) {
+    c.floor = Position { consumer, stream }
+    while c.unacked.live > 0 && c.unacked.order[c.unacked.head].stream <= stream {
+        let seq = c.unacked.order[c.unacked.head].stream
+        c.finish(seq, seq)
+        c.unacked.remove(c.unacked.head)
+    }
+    if c.unacked.waiting() == 0 { c.floor = c.delivered }
+}
+
+priv fn Consumer.give_up(mut c: Consumer, id: u32) {
+    c.unacked.lose(id)
+    c.last_delivery = .Some(c.wall)
+    c.log.event(EV_GAVE_UP, c.unacked.items[id.to_u64()].stream)
+}
+
+/// How long to wait for the ack of a message delivered `again` times beyond the first.
+priv fn Consumer.wait_of(c: Consumer, again: u32) -> i64 {
+    let n = c.cfg.backoff_ns.len()
+    std.num.max(if n == 0 { c.cfg.ack_wait_ns } else { c.cfg.backoff_ns[std.num.min(again.to_u64(), n - 1)] }, LEAST_WAIT_NS)
+}
+
+/// Sets the end of a message's ack wait, not before `least`.
+priv fn Consumer.set_wait(mut c: Consumer, id: u32, least: u64) {
+    let d = c.unacked.items[id.to_u64()]
+    if d.queued || d.lost { return }
+    let at = std.num.max(moment(d.since, c.wait_of(d.again)), least)
+    c.unacked.alarms.set(id, at)
+    if at > c.unacked.latest { c.unacked.latest = at }
+}
+
+/// Queues the messages whose ack wait is over, in the order of the stream.
+priv fn Consumer.end_waits(mut c: Consumer, now: u64) {
+    let until = std.num.min(now, c.heard)
+    if c.unacked.alarms.first() > until { return }
+    let over: Vec<Placed> = []
+    while c.unacked.alarms.first() <= until {
+        let id = c.unacked.alarms.heap[0].id
+        c.unacked.alarms.clear(id)
+        over.push(Placed { stream: c.unacked.items[id.to_u64()].stream, id })
+    }
+    over.sort_by { a, b => a.stream.cmp(b.stream) }
+    for one in over {
+        if c.cfg.max_deliver > 0 && c.unacked.items[one.id.to_u64()].again.to_i64() + 1 >= c.cfg.max_deliver {
+            c.give_up(one.id)
+        } else {
+            c.unacked.enqueue(one.id)
+        }
+    }
+}
+
+// ---- what the stream tells ----
+
+/// A message that matches the filters was stored.
+pub fn Consumer.appended(mut c: Consumer, seq: u64) {
+    if seq <= c.counted { return }
+    c.counted = seq
+    // The start may lie ahead of the stream.
+    if seq >= c.next { c.ahead += 1 }
+}
+
+/// The messages `from..=to` are gone from the stream, whatever the reason.
+pub fn Consumer.removed(mut c: Consumer, from: u64, to: u64) {
+    if to >= c.next { c.recount = true }
+    if c.unacked.live > 0 {
+        let low = c.unacked.head
+        let high = c.unacked.order.len()
+        while low < high {
+            let mid = low + (high - low) / 2
+            if c.unacked.order[mid].stream < from { low = mid + 1 } else { high = mid }
+        }
+        let gone: Vec<u64> = []
+        while low < c.unacked.order.len() && c.unacked.order[low].stream <= to {
+            if c.unacked.order[low].id != NOBODY { gone.push(c.unacked.order[low].stream) }
+            low += 1
+        }
+        for seq in gone {
+            if c.unacked.find_waiting(seq) is .Some(_) { c.left = true }
+            let _ = c.settle(seq)
+            c.log.event(EV_REMOVED, seq)
+        }
+    }
+}
+
+/// The stream was purged of `subject`, empty for everything. Call it after `removed`.
+pub fn Consumer.purged(mut c: Consumer, mut store: Store, subject: str) {
+    c.recount = true
+    let state = store.state()
+    let start = state.first_seq
+    if subject.len() > 0 {
+        let within: u64 = 0
+        let touched = c.filters.len() == 0
+        for filter in c.filters {
+            if covers(std.bytes.of_str(subject), std.bytes.of_str(filter)) {
+                within += 1
+            } else if covers(std.bytes.of_str(filter), std.bytes.of_str(subject)) {
+                touched = true
+            }
+        }
+        if within == 0 && !touched { return }
+        // Go looks further than the stream's start only when the purge was for all the consumer reads.
+        if within > 0 && within == c.filters.len() { start = store.next_seq([subject.clone()], state.first_seq) ?? 0 }
+    }
+    if start == 0 { start = seq_after(state.last_seq) }
+    c.next = std.num.max(c.next, start)
+    c.delivered.stream = std.num.max(c.delivered.stream, c.next - 1)
+    if c.unacked.waiting() == 0 { c.floor = c.delivered }
+    c.write_place()
+}
+
+/// Whether this consumer still wants the message, which its filters let through.
+pub fn Consumer.needs(c: Consumer, seq: u64) -> bool {
+    seq >= c.next || (seq > c.floor.stream && c.cfg.ack_policy == .All) || c.unacked.find(seq) is .Some(_)
+}
+
+/// Moves to `out` the ranges, first to last, that this consumer is done with since the last call.
+pub fn Consumer.take_done(mut c: Consumer, mut out: Vec<(u64, u64)>) {
+    for range in c.done { out.push(range) }
+    c.done.clear()
+}
+
+// ---- acks ----
+
+/// `u64.MAX` for what is no number or too large.
+priv fn ack_number(text: [u8]) -> u64 {
+    if text.len() == 0 || text.len() > 20 { return std.u64.MAX }
+    let n: u64 = 0
+    for d in text {
+        if d < '0' || d > '9' { return std.u64.MAX }
+        let digit = (d - '0').to_u64()
+        if n > (std.u64.MAX - digit) / 10 { return std.u64.MAX }
+        n = n * 10 + digit
+    }
+    n
+}
+
+priv fn has_prefix(text: [u8], prefix: [u8]) -> bool {
+    text.len() >= prefix.len() && std.slice.eq(text[0..prefix.len()], prefix)
+}
+
+priv fn trimmed(text: [u8]) -> [u8] {
+    let from: u64 = 0
+    let to = text.len()
+    while from < to && (text[from] == ' ' || (text[from] >= 9 && text[from] <= 13)) { from += 1 }
+    while to > from && (text[to - 1] == ' ' || (text[to - 1] >= 9 && text[to - 1] <= 13)) { to -= 1 }
+    text[from..to]
+}
+
+/// An answer to a delivered message. `tokens` is what follows the consumer's name in the subject:
+/// deliveries, stream sequence, consumer sequence, time, pending, and perhaps more.
+pub fn Consumer.ack(mut c: Consumer, tokens: [u8], body: [u8], reply: [u8], mut b: Broker, now: u64, wall: i64) -> AckOutcome {
+    c.clock(now, wall)
+    let first = std.bytes.find_byte(tokens, 0, tokens.len(), '.')
+    let second = std.bytes.find_byte(tokens, std.num.min(first + 1, tokens.len()), tokens.len(), '.')
+    let third = std.bytes.find_byte(tokens, std.num.min(second + 1, tokens.len()), tokens.len(), '.')
+    if second >= tokens.len() || c.cfg.ack_policy == .None { return AckOutcome { confirm: false } }
+    let stream = ack_number(tokens[first + 1..second])
+    let consumer = ack_number(tokens[second + 1..third])
+    let reply_wanted = reply.len() > 0
+    c.active_at = now
+
+    if body.len() == 0 || std.slice.eq(body, b"+ACK") || std.slice.eq(body, b"+OK") {
+        return AckOutcome { confirm: c.acked(stream, consumer, wall) && reply_wanted }
+    }
+    if has_prefix(body, b"+NXT") {
+        let _ = c.acked(stream, consumer, wall)
+        c.request(reply, b"", body[4..body.len()], mut b, now, wall)
+        return AckOutcome { confirm: false }
+    }
+    if has_prefix(body, b"+TERM") { return AckOutcome { confirm: c.acked(stream, consumer, wall) && reply_wanted } }
+    if has_prefix(body, b"-NAK") {
+        c.refused(stream, consumer, trimmed(body[4..body.len()]), now, wall)
+    } else if std.slice.eq(body, b"+WPI") {
+        if c.unacked.find_waiting(stream) is .Some(place) {
+            c.wait_from(c.unacked.order[place].id, now.to_i64(), 0)
+            c.last_delivery = .Some(wall)
+        }
+    }
+    AckOutcome { confirm: reply_wanted && stream > 0 }
+}
+
+/// Counts a message's ack wait from another moment, for the journal too. It does not end before `least`.
+priv fn Consumer.wait_from(mut c: Consumer, id: u32, since: i64, least: u64) {
+    c.unacked.items[id.to_u64()].since = since
+    c.set_wait(id, least)
+    c.log.at_time(c.wall)
+    c.log.event(EV_SINCE, c.unacked.items[id.to_u64()].stream)
+    c.log.number(since_number(c.wall_ms(since)))
+}
+
+/// False when the ack is for something never delivered, and so gets no confirmation.
+priv fn Consumer.acked(mut c: Consumer, stream: u64, consumer: u64, wall: i64) -> bool {
+    if stream >= c.next { return false }
+    // As Go, which answers this only where the ack does not go through the stream.
+    if stream == 0 { return c.cfg.ack_policy == .Explicit && !c.track_done }
+    if c.cfg.ack_policy == .Explicit {
+        if c.settle(stream) { c.log.in_run(.Acked, stream) }
+        c.finish(stream, stream)
+        c.last_ack = .Some(wall)
+        return true
+    }
+    if consumer <= c.floor.consumer || stream <= c.floor.stream { return true }
+    let own = std.num.min(consumer, c.delivered.consumer)
+    if c.unacked.find(stream) is .Some(place) { own = c.unacked.items[c.unacked.order[place].id.to_u64()].consumer }
+    c.settle_up_to(own, stream)
+    c.log.event(EV_ACKED_ALL, own)
+    c.log.number(stream)
+    c.last_ack = .Some(wall)
+    true
+}
+
+/// A NAK: deliver it again, now or after the delay it names.
+priv fn Consumer.refused(mut c: Consumer, stream: u64, consumer: u64, delay: [u8], now: u64, wall: i64) {
+    if consumer <= c.floor.consumer || consumer > c.delivered.consumer { return }
+    let .Some(place) = c.unacked.find_waiting(stream) else { return }
+    let id = c.unacked.order[place].id
+    if delay.len() > 0 && nak_delay(delay) is .Some(ns) {
+        c.unacked.unqueue(id)
+        c.wait_from(id, clamped_ns(now.to_i64() - clamped_ns(c.wait_of(c.unacked.items[id.to_u64()].again)) + clamped_ns(ns)), now + LEAST_DELAY_NS)
+        c.last_delivery = .Some(wall)
+        return
+    }
+    if c.unacked.items[id.to_u64()].queued { return }
+    // Its wait is over, also for a snapshot.
+    let since = clamped_ns(now.to_i64() - clamped_ns(c.wait_of(c.unacked.items[id.to_u64()].again)))
+    c.unacked.items[id.to_u64()].since = since
+    c.log.at_time(c.wall)
+    c.log.event(EV_SINCE, stream)
+    c.log.number(since_number(c.wall_ms(since)))
+    c.unacked.enqueue(id)
+}
+
+/// The delay of a NAK, as `{"delay": ns}` or in Go's notation (`1.5s`). `None` when it is wrong.
+priv fn nak_delay(text: [u8]) -> Option<i64> {
+    if text[0] != '{' { return parse_go_duration(text) }
+    let .Ok(v) = (try std.json.Value.parse_bytes(text)) else { return .None }
+    let .Some(delay) = field_of(v, "delay") else { return .Some(0) }
+    if delay.is_null() { .Some(0) } else { delay.as_i64() }
+}
+
+/// Reads a duration as Go's `time.ParseDuration` does.
+priv fn parse_go_duration(text: [u8]) -> Option<i64> {
+    let i: u64 = 0
+    let negative = false
+    if i < text.len() && (text[i] == '-' || text[i] == '+') {
+        negative = text[i] == '-'
+        i += 1
+    }
+    let rest = text[i..text.len()]
+    if std.slice.eq(rest, b"0") { return .Some(0) }
+    if rest.len() == 0 { return .None }
+    let total: f64 = 0.0
+    while i < text.len() {
+        let value: f64 = 0.0
+        let digits: u64 = 0
+        while i < text.len() && text[i] >= '0' && text[i] <= '9' {
+            value = value * 10.0 + (text[i] - '0').to_u64().to_f64()
+            i += 1
+            digits += 1
+        }
+        if i < text.len() && text[i] == '.' {
+            i += 1
+            let scale: f64 = 1.0
+            while i < text.len() && text[i] >= '0' && text[i] <= '9' {
+                scale = scale * 10.0
+                value += (text[i] - '0').to_u64().to_f64() / scale
+                i += 1
+                digits += 1
+            }
+        }
+        if digits == 0 { return .None }
+        let from = i
+        while i < text.len() && text[i] != '.' && (text[i] < '0' || text[i] > '9') { i += 1 }
+        let unit = text[from..i]
+        let ns: f64 = if std.slice.eq(unit, b"ns") { 1.0 }
+            else if std.slice.eq(unit, b"us") || std.slice.eq(unit, b"\xC2\xB5s") || std.slice.eq(unit, b"\xCE\xBCs") { 1_000.0 }
+            else if std.slice.eq(unit, b"ms") { 1_000_000.0 }
+            else if std.slice.eq(unit, b"s") { 1_000_000_000.0 }
+            else if std.slice.eq(unit, b"m") { 60_000_000_000.0 }
+            else if std.slice.eq(unit, b"h") { 3_600_000_000_000.0 }
+            else { return .None }
+        total += value * ns
+    }
+    if total >= 9_223_372_036_854_775_808.0 { return .None }
+    // Rounded: 1.1s must not lose a nanosecond to the fraction.
+    let whole = (total + 0.5).to_i64()
+    .Some(if negative { 0 - whole } else { whole })
+}
+
+// ---- requests ----
+
+/// A request's body: empty for one message, a number for a batch, or JSON.
+priv fn read_ask(body: [u8]) -> Result<NextRequest, str> {
+    let text = trimmed(body)
+    if text.len() == 0 { return .Ok(NextRequest { batch: 1 }) }
+    if text[0] != '{' {
+        let from: u64 = if text[0] == '-' || text[0] == '+' { 1 } else { 0 }
+        let n = ack_number(text[from..text.len()])
+        if n > std.i64.MAX.to_u64() { return .Ok(NextRequest { batch: 1 }) }
+        return .Ok(NextRequest { batch: if text[0] == '-' { 0 - n.to_i64() } else { n.to_i64() } })
+    }
+    let ask = match parse_next_request(text) {
+        .Ok(ask) => move ask
+        .Err(why) => return .Err(why)
+    }
+    if ask.idle_heartbeat > 0 && clamped_ns(ask.idle_heartbeat) * 2 > ask.expires { return .Err("heartbeat value too large") }
+    // Priority groups are not supported, so no consumer has the policy these ask for.
+    if ask.min_pending != 0 || ask.min_ack_pending != 0 { return .Err("Not a Overflow Priority consumer") }
+    if ask.id.len() > 0 { return .Err("Not a Pinned Client Priority consumer") }
+    if ask.priority < 0 || ask.priority > 9 { return .Err("Priority must be between 0 and 9") }
+    .Ok(move ask)
+}
+
+/// Sends headers alone to `dest`: `text` follows `NATS/1.0 `.
+priv fn say_status(mut b: Broker, dest: [u8], text: str, now: u64) {
+    let _ = b.send(dest, dest, b"", "NATS/1.0 $text\r\n\r\n", b"", now)
+}
+
+/// Tells a waiting request why it ends, or that it did.
+priv fn Consumer.close_request(mut c: Consumer, id: u32, why: str, mut b: Broker, now: u64) {
+    let i = id.to_u64()
+    let text = "$why\r\nNats-Pending-Messages: ${c.requests.items[i].left}\r\nNats-Pending-Bytes: ${c.requests.items[i].bytes}"
+    say_status(mut b, c.requests.items[i].reply.view_of(), text, now)
+    c.requests.remove(id)
+}
+
+priv fn api_level_too_high(header: [u8]) -> bool {
+    if header.len() == 0 { return false }
+    let key = b"\r\nNats-Required-Api-Level:"
+    if header.len() < key.len() { return false }
+    for i in 0..header.len() - key.len() {
+        if header[i] == '\r' && std.slice.eq(header[i..i + key.len()], key) {
+            let from = i + key.len()
+            let to = std.bytes.find_byte(header, from, header.len(), '\r')
+            let value = trimmed(header[from..to])
+            return value.len() > 0 && ack_number(value) > API_LEVEL.to_u64()
+        }
+    }
+    false
+}
+
+/// A client asks for messages, to be sent to `reply`.
+pub fn Consumer.request(mut c: Consumer, reply: [u8], header: [u8], body: [u8], mut b: Broker, now: u64, wall: i64) {
+    if reply.len() == 0 { return }
+    c.clock(now, wall)
+    if c.is_push() {
+        say_status(mut b, reply, "409 Consumer is push based", now)
+        return
+    }
+    if api_level_too_high(header) {
+        say_status(mut b, reply, "412 Required Api Level", now)
+        return
+    }
+    let ask = match read_ask(body) {
+        .Ok(ask) => move ask
+        .Err(why) => {
+            say_status(mut b, reply, "400 Bad Request - $why", now)
+            return
+        }
+    }
+    if c.cfg.max_batch > 0 && ask.batch > c.cfg.max_batch {
+        say_status(mut b, reply, "409 Exceeded MaxRequestBatch of ${c.cfg.max_batch}", now)
+        return
+    }
+    if c.cfg.max_expires_ns > 0 && ask.expires > c.cfg.max_expires_ns {
+        say_status(mut b, reply, "409 Exceeded MaxRequestExpires of ${go_duration(c.cfg.max_expires_ns)}", now)
+        return
+    }
+    if c.cfg.max_bytes > 0 && ask.max_bytes > c.cfg.max_bytes {
+        say_status(mut b, reply, "409 Exceeded MaxRequestMaxBytes of ${c.cfg.max_bytes}", now)
+        return
+    }
+    let full = c.requests.count.to_i64() >= c.cfg.max_waiting
+    if full && now - c.swept_at > SECOND { c.sweep(mut b, now) }
+    if ask.no_wait {
+        let pending = c.ahead + c.unacked.queued
+        if pending == 0 && ask.expires == 0 {
+            c.active_at = now
+            say_status(mut b, reply, "404 No Messages", now)
+            return
+        }
+        if pending > 0 && pending.to_i64() < c.requests.asked {
+            c.sweep(mut b, now)
+            if pending.to_i64() < c.requests.asked {
+                c.active_at = now
+                say_status(mut b, reply, "408 Requests Pending", now)
+                return
+            }
+        }
+    }
+    if c.requests.count.to_i64() >= c.cfg.max_waiting {
+        // A client with heartbeats notices by itself, and would only ask again at once.
+        if ask.idle_heartbeat <= 0 { say_status(mut b, reply, "409 Exceeded MaxWaiting", now) }
+        return
+    }
+    let beat = if ask.idle_heartbeat > 0 { std.num.max(clamped_ns(ask.idle_heartbeat), LEAST_BEAT_NS) } else { 0 }
+    let to = std.bytes.Bytes.with_capacity(reply.len())
+    to.push_bytes(reply)
+    c.active_at = now
+    c.requests.add(Pull {
+        reply: to
+        left: clamped_ns(ask.batch)
+        bytes: clamped_ns(ask.max_bytes)
+        no_wait: ask.no_wait
+        expires: if ask.expires == 0 { NO_ALARM } else { moment(now.to_i64(), ask.expires) }
+        beat_every: beat.to_u64()
+        beat_at: if beat > 0 { moment(now.to_i64(), beat) } else { NO_ALARM }
+        seen: std.u64.MAX
+    })
+}
+
+/// Drops the requests that ended or whose client left.
+priv fn Consumer.sweep(mut c: Consumer, mut b: Broker, now: u64) {
+    c.swept_at = now
+    c.swept_version = b.interest_version
+    let id = c.requests.first
+    while id != NOBODY {
+        let after = c.requests.items[id.to_u64()].after
+        let _ = c.still_waits(id, mut b, now)
+        id = after
+    }
+}
+
+/// Whether the request can take a message. If not, it is gone.
+priv fn Consumer.still_waits(mut c: Consumer, id: u32, mut b: Broker, now: u64) -> bool {
+    let i = id.to_u64()
+    if c.requests.items[i].expires <= now {
+        c.active_at = std.num.max(c.active_at, c.requests.items[i].expires)
+        c.close_request(id, "408 Request Timeout", mut b, now)
+        return false
+    }
+    if c.requests.items[i].seen != b.interest_version {
+        if !b.has_interest(c.requests.items[i].reply.view_of()) {
+            c.requests.remove(id)
+            return false
+        }
+        c.requests.items[i].seen = b.interest_version
+    }
+    true
+}
+
+/// The next request that takes a message of `size` bytes.
+priv fn Consumer.next_request(mut c: Consumer, size: u64, mut b: Broker, now: u64) -> Option<u32> {
+    while c.requests.first != NOBODY {
+        let id = c.requests.first
+        if !c.still_waits(id, mut b, now) { continue }
+        let bytes = c.requests.items[id.to_u64()].bytes
+        if bytes > 0 && size.to_i64() > bytes {
+            c.close_request(id, "409 Message Size Exceeds MaxBytes", mut b, now)
+            continue
+        }
+        return .Some(id)
+    }
+    .None
+}
+
+/// Counts a message sent to a request, which goes to the end of the line.
+priv fn Consumer.charge(mut c: Consumer, id: u32, size: u64, mut b: Broker, now: u64) {
+    let i = id.to_u64()
+    let left = c.requests.items[i].left - 1
+    if c.requests.items[i].bytes > 0 {
+        c.requests.items[i].bytes -= size.to_i64()
+        if c.requests.items[i].bytes == 0 { left = 0 }
+    }
+    c.requests.asked = clamped_add(c.requests.asked, left - c.requests.items[i].left)
+    c.requests.items[i].left = left
+    c.requests.items[i].given += 1
+    if left <= 0 {
+        if c.requests.items[i].bytes > 0 { c.close_request(id, "409 Batch Completed", mut b, now) } else { c.requests.remove(id) }
+        return
+    }
+    if c.requests.items[i].beat_every > 0 { c.requests.items[i].beat_at = now + c.requests.items[i].beat_every }
+    if c.requests.count > 1 {
+        c.requests.unlink(id)
+        c.requests.link(id)
+    }
+}
+
+/// There is nothing to deliver now: ends the requests that do not wait for more.
+priv fn Consumer.end_one_shots(mut c: Consumer, mut b: Broker, now: u64) {
+    if c.requests.one_shots.len() == 0 { return }
+    c.requests.prune_one_shots()
+    for i in 0..c.requests.one_shots.len() {
+        let id = c.requests.one_shots[i].0
+        let r = id.to_u64()
+        if c.requests.items[r].expires != NO_ALARM && c.requests.items[r].given == 0 { continue }
+        say_status(mut b, c.requests.items[r].reply.view_of(), "404 No Messages", now)
+        c.active_at = now
+        c.requests.remove(id)
+    }
+    c.requests.prune_one_shots()
+}
+
+priv fn Consumer.heartbeat(mut c: Consumer, dest: [u8], mut b: Broker, now: u64) {
+    let text = "100 Idle Heartbeat\r\nNats-Last-Consumer: ${c.delivered.consumer}\r\nNats-Last-Stream: ${c.next - 1}"
+    if c.flow.question.len() > 0 {
+        text.push("\r\nNats-Consumer-Stalled: ")
+        text.push(std.text.from_utf8_lossy(c.flow.question.view_of()))
+    }
+    say_status(mut b, dest, text, now)
+}
+
+/// Heartbeats and the end of requests.
+priv fn Consumer.ring(mut c: Consumer, mut b: Broker, now: u64) {
+    while c.requests.alarms.first() <= now {
+        let id = c.requests.alarms.heap[0].id
+        let i = id.to_u64()
+        // Most of the time the message sent last moved the heartbeat.
+        if c.requests.items[i].expires <= now || c.requests.items[i].beat_at <= now {
+            if !c.still_waits(id, mut b, now) { continue }
+            let reply = c.requests.items[i].reply.clone()
+            c.heartbeat(reply.view_of(), mut b, now)
+            c.requests.items[i].beat_at = now + c.requests.items[i].beat_every
+        }
+        c.requests.alarms.set(id, std.num.min(c.requests.items[i].expires, c.requests.items[i].beat_at))
+    }
+    if c.beat_at <= now {
+        if c.bound {
+            let dest = c.dest.clone()
+            c.heartbeat(dest.view_of(), mut b, now)
+        }
+        c.next_beat(now)
+    }
+}
+
+/// Turns every waiting request away.
+pub fn Consumer.end(mut c: Consumer, mut b: Broker, why: ConsumerEnd, now: u64) {
+    while c.requests.first != NOBODY {
+        let id = c.requests.first
+        if why == .Shutdown {
+            c.close_request(id, "409 Server Shutdown", mut b, now)
+        } else {
+            say_status(mut b, c.requests.items[id.to_u64()].reply.view_of(), "409 Consumer Deleted", now)
+            c.requests.remove(id)
+        }
+    }
+}
+
+// ---- interest and flow control ----
+
+/// Someone subscribed or left (`Broker.interest_version` changed).
+pub fn Consumer.interest(mut c: Consumer, mut b: Broker, now: u64) {
+    if !c.is_push() { return }
+    let bound = b.is_subscribed(c.dest.view_of(), std.bytes.of_str(c.cfg.deliver_group))
+    if bound != c.bound { c.active_at = now }
+    c.bound = bound
+}
+
+/// Since when nobody uses the consumer. The time may lie ahead, while acks can still come. `None`
+/// while it is used.
+pub fn Consumer.idle_since(mut c: Consumer, mut b: Broker, now: u64) -> Option<u64> {
+    if c.is_push() { return if c.bound { .None } else { .Some(c.active_at) } }
+    if c.requests.count > 0 {
+        if c.swept_version != b.interest_version { c.sweep(mut b, now) }
+        if c.requests.count > 0 { return .None }
+    }
+    .Some(std.num.max(c.active_at, c.unacked.latest))
+}
+
+/// An answer to a flow control question came on `subject`.
+pub fn Consumer.flow(mut c: Consumer, subject: [u8], now: u64) {
+    if c.flow.question.len() == 0 || !std.slice.eq(c.flow.question.view_of(), subject) { return }
+    c.flow.window = std.num.min(c.flow.window * 2, FLOW_MOST)
+    c.flow.in_flight -= std.num.min(c.flow.asked_bytes, c.flow.in_flight)
+    c.flow.asked_bytes = 0
+    c.flow.question.clear()
+}
+
+/// Counts what was sent, and asks the client to answer when half of the window is used.
+priv fn Consumer.count_flow(mut c: Consumer, size: u64, mut b: Broker, now: u64) {
+    c.flow.in_flight += size
+    if c.flow.question.len() > 0 {
+        if c.flow.in_flight - c.flow.asked_bytes >= c.flow.window { c.flow.asked_bytes += size }
+        return
+    }
+    if c.flow.in_flight <= c.flow.window / 2 { return }
+    c.flow.question.push_str("$$JS.FC._.$ACCOUNT_TOKEN.${c.stream}.${c.cfg.name}.")
+    let n = next_random(mut c.random) >> 8
+    for _ in 0..4 {
+        c.flow.question.push_byte(DIGITS62.byte(n % 62))
+        n = n / 62
+    }
+    c.flow.asked_bytes = c.flow.in_flight
+    let _ = b.send(c.dest.view_of(), c.dest.view_of(), c.flow.question.view_of(), "NATS/1.0 100 FlowControl Request\r\n\r\n", b"", now)
+}
+
+// ---- delivery ----
+
+@derive(Copy)
+priv enum Choice {
+    /// Loaded into `msg`: one to deliver again, by its id.
+    Again(u32)
+    /// Loaded into `msg`: a new one, by its sequence.
+    Fresh(u64)
+    /// Too many wait for their ack.
+    Full
+    Nothing
+    /// The store could not read a message.
+    Unreadable
+}
+
+/// Finds the next message to deliver and loads it.
+priv fn Consumer.choose(mut c: Consumer, mut store: Store, committed: u64) -> Choice needs { std.sys.Fs } {
+    let errors = store.read_errors
+    while c.unacked.queue_first != NOBODY {
+        let id = c.unacked.queue_first
+        let d = c.unacked.items[id.to_u64()]
+        if c.cfg.max_deliver > 0 && d.again.to_i64() + 2 > c.cfg.max_deliver {
+            c.give_up(id)
+            continue
+        }
+        if store.load(d.stream, mut c.msg) { return .Again(id) }
+        if store.read_errors != errors { return .Unreadable }
+        // It left the stream.
+        let _ = c.settle(d.stream)
+        c.last_ack = .Some(c.wall)
+        c.log.event(EV_REMOVED, d.stream)
+    }
+    if c.cfg.max_ack_pending > 0 && c.unacked.waiting().to_i64() >= c.cfg.max_ack_pending { return .Full }
+    while c.lasts.len() > 0 {
+        let seq = c.lasts[c.lasts.len() - 1]
+        if seq > committed { return .Nothing }
+        if store.load(seq, mut c.msg) { return .Fresh(seq) }
+        if store.read_errors != errors { return .Unreadable }
+        c.pass(seq)
+    }
+    if c.next > committed || c.next == std.u64.MAX { return .Nothing }
+    match store.next(c.filters, c.next, mut c.msg) {
+        .Some(seq) => if seq <= committed { return .Fresh(seq) }
+        .None => {
+            if store.read_errors != errors { return .Unreadable }
+            c.ahead = 0
+            c.recount = false
+            c.counted = std.num.max(c.counted, committed)
+        }
+    }
+    c.next = seq_after(committed)
+    .Nothing
+}
+
+/// Goes on after `seq`.
+priv fn Consumer.pass(mut c: Consumer, seq: u64) {
+    c.next = std.num.max(c.next, seq_after(seq))
+    if c.lasts.len() > 0 {
+        c.lasts.truncate(c.lasts.len() - 1)
+        if c.lasts.len() == 0 { c.next = std.num.max(c.next, seq_after(c.resume)) }
+    }
+}
+
+/// How long the loaded message must still wait, for the original pace or the rate limit.
+priv fn Consumer.hold(mut c: Consumer, size: u64, max_payload: u64, now: u64) -> bool {
+    if c.replay_until > 0 && c.sent_time is .Some(time) && capped_difference(c.msg.time, time) > 1_000_000 {
+        let at = moment(c.sent_at.to_i64(), capped_difference(c.msg.time, time))
+        if at > now {
+            c.held_until = at
+            return true
+        }
+    }
+    if c.cfg.rate_limit_bps == 0 { return false }
+    let rate = c.cfg.rate_limit_bps.to_f64() / 8.0
+    let burst = (if c.burst > 0 { c.burst } else { max_payload }).to_f64()
+    let need = size.to_f64()
+    // A message larger than the burst waits for as much as it needs.
+    let most = std.num.max(burst, need)
+    c.allowance = match c.allowance_at {
+        .Some(at) => std.num.min(most, c.allowance + (now - at).to_f64() / 1_000_000_000.0 * rate)
+        .None => burst
+    }
+    c.allowance_at = .Some(now)
+    if c.allowance < need {
+        c.held_until = now + std.num.max(((need - c.allowance) / rate * 1_000_000_000.0).to_u64(), 1)
+        return true
+    }
+    c.allowance -= need
+    false
+}
+
+/// Turns the loaded message into its headers and the size of its payload.
+priv fn Consumer.strip_payload(mut c: Consumer) {
+    c.head.clear()
+    let n = c.msg.header.len()
+    // Nobody checks what a client calls headers: these may be too short to end in a line.
+    if n <= 2 { c.head.push_str("NATS/1.0\r\n") } else { c.head.push_bytes(c.msg.header.view_of()[0..n - 2]) }
+    c.head.push_str("Nats-Msg-Size: ")
+    c.head.push_u64(c.msg.payload.len())
+    c.head.push_str("\r\n\r\n")
+}
+
+/// Sends what can be sent now, up to and including sequence `committed`. True when `b.queued`
+/// reached `FLUSH_AT` first: write it and call again. Otherwise call again after any other call
+/// that changes the consumer, and when `wake_at` comes.
+pub fn Consumer.deliver(mut c: Consumer, mut store: Store, mut b: Broker, now: u64, wall: i64, committed: u64) -> bool needs { std.sys.Fs } {
+    c.clock(now, wall)
+    c.end_waits(now)
+    c.held_until = NO_ALARM
+    if c.pause_ends > 0 && now >= c.pause_ends { c.pause_ends = 0 }
+    let push = c.is_push()
+    // Something stands in the way, so a request that wants only what is there now must stay.
+    let blocked = false
+    while c.pause_ends == 0 {
+        if push {
+            if !c.bound || (c.flow.window > 0 && c.flow.in_flight > c.flow.window) { break }
+        } else if c.requests.count == 0 {
+            break
+        }
+        if b.queued >= FLUSH_AT { return true }
+        let choice = c.choose(mut store, committed)
+        let count: u64 = 1
+        let seq: u64 = 0
+        match choice {
+            .Fresh(n) => {
+                seq = n
+                if c.recount { c.count_ahead(store) }
+            }
+            .Again(id) => {
+                seq = c.unacked.items[id.to_u64()].stream
+                count = c.unacked.items[id.to_u64()].again.to_u64() + 2
+            }
+            .Full => {
+                blocked = true
+                break
+            }
+            .Unreadable => {
+                blocked = true
+                c.held_until = now + SECOND
+                break
+            }
+            .Nothing => break
+        }
+        let still_ahead = if count == 1 && c.ahead > 0 { c.ahead - 1 } else { c.ahead }
+        c.ack_subject.clear()
+        c.ack_subject.push_bytes(c.ack_prefix.view_of())
+        c.ack_subject.push_u64(count)
+        c.ack_subject.push_byte('.')
+        c.ack_subject.push_u64(seq)
+        c.ack_subject.push_byte('.')
+        c.ack_subject.push_u64(c.delivered.consumer + 1)
+        c.ack_subject.push_byte('.')
+        c.ack_subject.push_i64(c.msg.time)
+        c.ack_subject.push_byte('.')
+        c.ack_subject.push_u64(still_ahead)
+
+        let body_len = c.msg.header.len() + c.msg.payload.len()
+        if c.cfg.headers_only {
+            c.strip_payload()
+            body_len = c.head.len()
+        }
+        let size = c.msg.subject.len() + c.ack_subject.len() + body_len
+        let to: u32 = NOBODY
+        if !push {
+            let .Some(id) = c.next_request(size, mut b, now) else { break }
+            to = id
+        }
+        if c.hold(size, b.cfg.max_payload, now) {
+            blocked = true
+            break
+        }
+        if !c.send(to, mut b, now) {
+            // The client is leaving. Nothing was counted, so the message is still to be delivered.
+            if push {
+                c.bound = false
+                c.active_at = now
+                break
+            }
+            c.requests.remove(to)
+            continue
+        }
+        c.record(choice, seq, wall, now)
+        c.ahead = still_ahead
+        c.sent_time = .Some(c.msg.time)
+        c.sent_at = now
+        if push {
+            c.next_beat(now)
+            if c.flow.window > 0 { c.count_flow(size - c.msg.subject.len() + c.dest.len(), mut b, now) }
+        } else {
+            c.active_at = now
+            c.charge(to, size, mut b, now)
+        }
+    }
+    if c.replay_until > 0 && c.next > c.replay_until { c.replay_until = 0 }
+    if c.msg.payload.cap() > KEEP_MESSAGE { c.msg.payload = std.bytes.Bytes.new() }
+    if !blocked { c.end_one_shots(mut b, now) }
+    c.ring(mut b, now)
+    false
+}
+
+/// Sends the loaded message to a request, or to the deliver subject.
+priv fn Consumer.send(mut c: Consumer, to: u32, mut b: Broker, now: u64) -> bool {
+    if to == NOBODY { return c.send_to(c.dest.view_of(), mut b, now) }
+    c.send_to(c.requests.items[to.to_u64()].reply.view_of(), mut b, now)
+}
+
+priv fn Consumer.send_to(c: Consumer, dest: [u8], mut b: Broker, now: u64) -> bool {
+    if c.cfg.headers_only {
+        b.send(dest, c.msg.subject.view_of(), c.ack_subject.view_of(), c.head.view_of(), b"", now)
+    } else {
+        b.send(dest, c.msg.subject.view_of(), c.ack_subject.view_of(), c.msg.header.view_of(), c.msg.payload.view_of(), now)
+    }
+}
+
+/// Remembers a delivery.
+priv fn Consumer.record(mut c: Consumer, choice: Choice, seq: u64, wall: i64, now: u64) {
+    c.log.at_time(wall)
+    c.log.from_position(c.delivered)
+    c.delivered.consumer += 1
+    c.last_delivery = .Some(wall)
+    if choice is .Again(id) {
+        c.log.event(EV_AGAIN, seq)
+        c.count_again(id)
+        c.unacked.unqueue(id)
+        c.unacked.items[id.to_u64()].since = now.to_i64()
+        c.set_wait(id, 0)
+        return
+    }
+    c.log.in_run(.Delivered, seq)
+    c.delivered.stream = seq
+    c.pass(seq)
+    if c.cfg.ack_policy == .None {
+        c.floor = c.delivered
+        c.finish(seq, seq)
+        return
+    }
+    let id = c.unacked.add(Delivery { stream: seq, consumer: c.delivered.consumer, since: now.to_i64() })
+    c.set_wait(id, 0)
+}
+
+/// When `deliver` has something to do even if nothing else happens. `u64.MAX` for never. An ack wait
+/// that ends after `heard` is left out: who sets `heard` calls again once it is later.
+pub fn Consumer.wake_at(c: Consumer) -> u64 {
+    let at = std.num.min(c.requests.alarms.first(), c.held_until)
+    let waits = c.unacked.alarms.first()
+    if waits != NO_ALARM && waits <= c.heard { at = std.num.min(at, waits + WAIT_SLACK_NS) }
+    if c.bound { at = std.num.min(at, c.beat_at) }
+    if c.pause_ends > 0 { at = std.num.min(at, c.pause_ends) }
+    at
+}
+
+pub fn Consumer.info(mut c: Consumer, mut store: Store, mut b: Broker, now: u64, wall: i64) -> ConsumerState {
+    c.clock(now, wall)
+    if c.recount { c.count_ahead(store) }
+    let state = store.state()
+    if c.next > state.last_seq {
+        c.ahead = 0
+    } else {
+        c.ahead = std.num.min(c.ahead, std.num.min(state.messages, state.last_seq - c.next + 1))
+    }
+    if c.requests.count > 0 { c.sweep(mut b, now) }
+    let remaining: i64 = match c.cfg.pause_until {
+        .Some(until) => if until > wall { capped_difference(until, wall) } else { 0 }
+        .None => 0
+    }
+    ConsumerState {
+        delivered: c.delivered
+        last_delivery: c.last_delivery
+        ack_floor: c.floor
+        last_ack: c.last_ack
+        num_ack_pending: c.unacked.waiting()
+        num_redelivered: if c.cfg.max_deliver == 1 { 0 } else { c.unacked.repeated }
+        num_waiting: c.requests.count
+        num_pending: c.ahead
+        push_bound: c.is_push() && c.bound
+        paused: remaining > 0
+        pause_remaining_ns: remaining
+    }
+}

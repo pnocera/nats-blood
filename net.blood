@@ -27,6 +27,16 @@ priv const HANDSHAKE_LATE_NS: u64 = 5_000_000
 /// Refused handshakes logged in one second; the others are only counted.
 priv const HANDSHAKE_NOTES_MAX: u64 = 10
 
+/// How long the engine rests when a client falls far behind what it sends, as publishers do.
+priv const ENGINE_REST_NS: u64 = 5_000_000
+/// How soon to look again whether the engine can take more from a client.
+priv const BEHIND_NS: u64 = 2_000_000
+/// Lines of the engine logged in one second; the others are only counted. A turn may have one each
+/// time, and a log that nobody reads would stop the server.
+priv const ENGINE_NOTES_MAX: u64 = 10
+/// Longest that a shutdown waits for the engine to finish its work.
+priv const ENGINE_LAST_NS: u64 = 2 * SECOND
+
 /// HTTP connections at once. One more takes the place of the oldest that has not asked yet.
 priv const HTTP_MAX: u64 = 128
 /// Answers on their way at once, each of about 1 MiB at most.
@@ -130,6 +140,16 @@ pub linear struct Server {
     priv spare_in: std.bytes.Bytes
     priv spare_out: std.bytes.Bytes
 
+    /// One if JetStream is on.
+    priv engine: Vec<JetStream>
+    /// Its last turn left work.
+    priv engine_more: bool = false
+    /// `Broker.interest_version` before its last turn.
+    priv engine_interest: u64 = 0
+    priv engine_rest_until: u64 = 0
+    /// Lines of the engine this second.
+    priv engine_notes: u64 = 0
+
     priv monitor: Monitor
     priv http_listener: Option<std.os.Fd>
     priv http_accepting: bool = true
@@ -186,6 +206,7 @@ pub fn Server.open(mut cfg: Config) -> Server needs { std.sys.Net, std.sys.Poll,
         steps: std.VecDeque.new()
         spare_in: std.bytes.Bytes.new()
         spare_out: std.bytes.Bytes.new()
+        engine: Vec.new_linear<JetStream>()
         monitor: Monitor.new(std.sys.Clock.now(), std.sys.Clock.wall())
         http_listener: .None
         http_fds: Vec.new_linear<Option<std.os.Fd>>()
@@ -203,6 +224,9 @@ pub fn Server.use_tls(mut s: Server, move id: Identity) {
     let old = std.mem.replace<Option<tls.TlsServer>>(mut s.identity, .Some(move server))
     if move old is .Some(server) { server.close() }
 }
+
+/// The server closes `engine` when it is closed itself.
+pub fn Server.use_engine(mut s: Server, move engine: JetStream) { s.engine.push_linear(move engine) }
 
 /// Binds the monitoring port and writes the bound one back to `cfg.http_port`.
 pub fn Server.open_monitor(mut s: Server, mut cfg: Config, port: u16) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
@@ -222,8 +246,16 @@ priv fn close_all(move fds: Vec<Option<std.os.Fd>>) needs { std.sys.Net } {
     }
 }
 
-pub fn Server.close(move s: Server) needs { std.sys.Net, std.sys.Poll } {
-    let Server { poll, listener, fds, http_listener, http_fds, identity, secure, .. } = move s
+/// `failed` is set when the engine could not bring everything to the disk.
+pub fn Server.close(move s: Server, mut b: Broker, log: Log, mut failed: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let Server { poll, listener, fds, http_listener, http_fds, identity, secure, engine, .. } = move s
+    // First, while the port still tells a new server that this one is there.
+    for js in move engine {
+        for problem in js.close(mut b) {
+            log.line("ERR", problem)
+            failed = true
+        }
+    }
     std.sys.Poll.close(mut poll) ?? ()
     std.sys.Net.close_quiet(move listener)
     if move http_listener is .Some(fd) { std.sys.Net.close_quiet(move fd) }
@@ -281,6 +313,8 @@ pub fn Server.run(mut s: Server, mut b: Broker, log: Log)
         s.run_steps(mut b, now)
         s.expire_shaking(mut b, now)
         s.flush_dirty(mut b, now)
+        // After the flush, so that no answer to a client waits for a disk.
+        if s.run_engine(mut b) { now = std.sys.Clock.now() }
         if accept {
             s.accept_waiting(mut b, now)
             s.flush_dirty(mut b, now)
@@ -298,6 +332,8 @@ pub fn Server.run(mut s: Server, mut b: Broker, log: Log)
             s.listen_again()
             if s.refused > HANDSHAKE_NOTES_MAX { s.notes.push(("ERR", "TLS handshake error: ${s.refused - HANDSHAKE_NOTES_MAX} more in the last second")) }
             s.refused = 0
+            if s.engine_notes > ENGINE_NOTES_MAX { s.notes.push(("WRN", "JetStream: ${s.engine_notes - ENGINE_NOTES_MAX} more warnings in the last second")) }
+            s.engine_notes = 0
             next_second = now + SECOND
         }
         for (level, text) in s.notes { log.line(level, text) }
@@ -306,6 +342,9 @@ pub fn Server.run(mut s: Server, mut b: Broker, log: Log)
 
     log.line("INF", "Initiating Shutdown...")
     let now = std.sys.Clock.now()
+    let last = now + ENGINE_LAST_NS
+    // What it sends may come back to it as input.
+    while s.run_engine(mut b) && (s.engine_more || b.inbox.len() > 0) && now < last { now = std.sys.Clock.now() }
     for slot in 0..s.links.len() {
         if s.is_open(slot) && s.write(mut b, slot, now) { s.say_goodbye(slot) }
     }
@@ -316,16 +355,48 @@ priv fn Server.wake_at(s: Server, b: Broker, next_tick: u64) -> u64 {
     let at = next_tick
     for slot in s.paused { at = std.num.min(at, b.clients[slot.to_u64()].paused_until) }
     if s.next_request() is .Some(_) { at = std.num.min(at, s.http_rest_until) }
-    if !s.steps.is_empty() { 0 } else { std.num.min(at, s.next_due) }
+    if !s.steps.is_empty() { 0 } else { std.num.min(std.num.min(at, s.next_due), s.engine_at(b)) }
+}
+
+/// When the engine has something to do, 0 for now.
+priv fn Server.engine_at(s: Server, b: Broker) -> u64 {
+    if s.engine.is_empty_linear() { return std.u64.MAX }
+    if b.inbox.len() > 0 { return 0 }
+    let at = if s.engine_more || b.interest_version != s.engine_interest { 0 } else { s.engine[0].wake_at() }
+    std.num.max(at, s.engine_rest_until)
+}
+
+/// One turn of the engine if it has something to do, and a flush of what it queued.
+priv fn Server.run_engine(mut s: Server, mut b: Broker) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    if s.engine.is_empty_linear() { return false }
+    let now = std.sys.Clock.now()
+    if s.engine_at(b) > now { return false }
+    s.engine_interest = b.interest_version
+    b.lagging = false
+    s.engine_more = s.engine[0].turn(mut b, now, std.sys.Clock.wall().ns)
+    for warning in s.engine[0].take_warnings() {
+        s.engine_notes += 1
+        if s.engine_notes > ENGINE_NOTES_MAX { continue }
+        s.notes.push((if warning.starts_with("cannot write") { "ERR" } else { "WRN" }, warning.clone()))
+    }
+    // The engine must not run ahead of a slow client until that one is dropped for it.
+    s.engine_rest_until = 0
+    if b.lagging {
+        b.lagging = false
+        s.engine_rest_until = std.sys.Clock.now() + ENGINE_REST_NS
+    }
+    s.flush_dirty(mut b, std.sys.Clock.now())
+    true
 }
 
 priv fn Server.is_open(s: Server, slot: u64) -> bool { slot < s.links.len() && s.fds[slot] is .Some(_) }
 
-priv fn Server.on_event(mut s: Server, mut b: Broker, ev: std.sys.PollEvent, now: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn Server.on_event(mut s: Server, mut b: Broker, ev: std.sys.PollEvent, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
     let slot = ev.token.raw
     if !s.is_open(slot) { return }
     if ev.writable && s.has_output(b, slot) { s.flush(mut b, slot, now) }
-    let ready = (ev.readable && now >= b.clients[slot].paused_until) || ev.hangup || ev.error
+    // What it sent before the pause comes first, also when it is gone meanwhile.
+    let ready = !s.links[slot].paused && (ev.readable || ev.hangup || ev.error)
     if s.is_open(slot) && ready && !s.read(mut b, slot, ev.error, now) {
         s.drop_client(mut b, slot)
     }
@@ -342,7 +413,7 @@ priv fn Server.has_output(s: Server, b: Broker, slot: u64) -> bool {
 }
 
 /// Reads once and hands the bytes to the broker. False when the connection is over.
-priv fn Server.read(mut s: Server, mut b: Broker, slot: u64, failed: bool, now: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+priv fn Server.read(mut s: Server, mut b: Broker, slot: u64, failed: bool, now: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
     if s.links[slot].stage != .Clear { return s.read_secure(mut b, slot, failed, now) }
     let .Some(fd) = s.fds[slot] else { return false }
     let size = s.links[slot].read_size
@@ -364,10 +435,15 @@ priv fn Server.read(mut s: Server, mut b: Broker, slot: u64, failed: bool, now: 
     true
 }
 
-/// Handles what a client sent, up to where the broker wants a pause.
-priv fn Server.process(mut s: Server, mut b: Broker, slot: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
-    while b.process(slot, now) {
+/// Whether the engine still has enough to do with what this client sent.
+priv fn Server.is_behind(mut s: Server, b: Broker, slot: u64, now: u64) -> bool { !s.engine.is_empty_linear() && s.engine[0].is_behind(b.clients[slot].cid, now) }
+
+/// Handles what a client sent, up to where the broker or the engine wants a pause.
+priv fn Server.process(mut s: Server, mut b: Broker, slot: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    if s.is_behind(b, slot, now) { b.hold(slot, now, now + BEHIND_NS) }
+    while b.clients[slot].paused_until <= now && b.process(slot, now) {
         s.flush_dirty(mut b, now)
+        if b.inbox_bytes >= INBOX_AT { let _ = s.run_engine(mut b) }
         if b.clients[slot].paused_until > now { break }
     }
     if b.clients[slot].paused_until > now && s.is_open(slot) {
@@ -380,10 +456,11 @@ priv fn Server.process(mut s: Server, mut b: Broker, slot: u64, now: u64) needs 
 }
 
 /// Reads again from the clients whose pause is over.
-priv fn Server.resume_paused(mut s: Server, mut b: Broker, now: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn Server.resume_paused(mut s: Server, mut b: Broker, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
     let i: u64 = 0
     while i < s.paused.len() {
         let slot = s.paused[i].to_u64()
+        if s.is_open(slot) && s.is_behind(b, slot, now) { b.hold(slot, now, now + BEHIND_NS) }
         if s.is_open(slot) && b.clients[slot].paused_until > now {
             i += 1
             continue
@@ -537,7 +614,7 @@ priv fn Server.greet(mut s: Server, mut b: Broker, slot: u64, now: u64) {
 }
 
 /// `read` for a connection that is, or may become, encrypted.
-priv fn Server.read_secure(mut s: Server, mut b: Broker, slot: u64, failed: bool, now: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+priv fn Server.read_secure(mut s: Server, mut b: Broker, slot: u64, failed: bool, now: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
     // What arrives while a step waits for its turn stays in the socket.
     if s.links[slot].queued { return !failed }
     let stage = s.links[slot].stage
@@ -587,7 +664,7 @@ priv fn Server.keep_spare(mut s: Server, slot: u64) {
 }
 
 /// Input before the connection is encrypted.
-priv fn Server.take_first(mut s: Server, mut b: Broker, slot: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn Server.take_first(mut s: Server, mut b: Broker, slot: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
     if s.links[slot].stage == .Undecided && !is_handshake(s.secure[slot].raw.byte(0)) {
         s.links[slot].stage = .Clear
         b.clients[slot].rx.push_bytes(s.secure[slot].raw.view_of())
@@ -605,7 +682,7 @@ priv fn Server.take_first(mut s: Server, mut b: Broker, slot: u64, now: u64) nee
 }
 
 /// Goes on with the handshakes that have input, for as long as a turn allows.
-priv fn Server.run_steps(mut s: Server, mut b: Broker, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+priv fn Server.run_steps(mut s: Server, mut b: Broker, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } {
     if s.steps.is_empty() { return }
     let from = std.sys.Clock.now()
     while s.steps.pop_front() is .Some((id, cid)) {
@@ -617,7 +694,7 @@ priv fn Server.run_steps(mut s: Server, mut b: Broker, now: u64) needs { std.sys
     }
 }
 
-priv fn Server.run_step(mut s: Server, mut b: Broker, slot: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn Server.run_step(mut s: Server, mut b: Broker, slot: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Clock } {
     if !s.secure[slot].is_started() {
         let .Some(server) = s.identity else { return }
         let fresh = (try std.sys.Random.bytes(32)).ok() ?? []
@@ -667,7 +744,7 @@ priv fn Server.note_refused(mut s: Server, b: Broker, slot: u64, why: str, probe
 }
 
 /// Decrypts all that has arrived: the queue would not report what stays behind here.
-priv fn Server.take_sealed(mut s: Server, mut b: Broker, slot: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn Server.take_sealed(mut s: Server, mut b: Broker, slot: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
     let got = s.secure[slot].open(mut b.clients[slot].rx)
     s.links[slot].peak = std.num.max(s.links[slot].peak, b.clients[slot].rx.len())
     s.links[slot].leaving = !(got is .More)
@@ -739,7 +816,7 @@ priv fn Server.send_secure(mut s: Server, slot: u64) -> Option<u64> needs { std.
 
 /// Asks for writability only while output waits, and for input unless the client is paused.
 priv fn Server.watch(mut s: Server, b: Broker, slot: u64, now: u64) -> bool needs { std.sys.Poll } {
-    let input = now >= b.clients[slot].paused_until
+    let input = !s.links[slot].paused
     let output = s.has_output(b, slot)
     let want: Watch = if input && output { .Both } else if input { .Input } else if output { .Output } else { .Nothing }
     let .Some(fd) = s.fds[slot] else { return false }
@@ -984,12 +1061,12 @@ priv fn Server.next_request(s: Server) -> Option<u64> {
 }
 
 /// Answers the oldest request, if the last answer is long enough ago.
-priv fn Server.answer_one(mut s: Server, mut b: Broker, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Server.answer_one(mut s: Server, mut b: Broker, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
     if now < s.http_rest_until { return }
     let .Some(i) = s.next_request() else { return }
     let start = std.sys.Clock.now()
     let machine = Machine { now: start, wall: std.sys.Clock.wall(), memory: std.perf.rss_bytes() ?? 0, cores: s.cores }
-    s.http[i].tx = s.monitor.answer(mut b, s.http[i].rx.view_of(), machine)
+    s.http[i].tx = s.monitor.answer(mut b, mut s.engine, s.http[i].rx.view_of(), machine)
     s.http[i].rx = std.bytes.Bytes.new()
     s.http[i].phase = .Answering
     s.http[i].deadline = start + HTTP_WRITE_NS

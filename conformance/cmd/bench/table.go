@@ -26,6 +26,9 @@ func print(w io.Writer, list servers, cases []*benchCase) {
 	}
 	rates("Throughput", "Thousands of messages delivered per second, or published for \"publish only\".", rate)
 	rates("Request/reply", "Requests per second.", requests)
+	rates("Publishing without waiting", "Thousands of messages stored and acknowledged per second. One publisher has up to 1,000 of them on the way.", asyncRate)
+	rates("Consuming", "Thousands of messages read per second by one pull consumer, from a stream filled before.", consumeRate)
+	rates("Publishing one by one", "Messages per second. Each publisher waits for the acknowledgement before its next message.", oneByOne)
 	if some := having(p50); len(some) > 0 {
 		section(w, "", "Latency in microseconds. The maximum depends on a single message per round and varies a lot.")
 		table(w, list, some, p50, p99, longest)

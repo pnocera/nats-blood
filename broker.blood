@@ -9,11 +9,17 @@ priv const RTT_INTERVAL_NS: u64 = 3_600_000_000_000
 priv const COMPACT_AT: u64 = 65_536
 /// Output queued before the caller should write some of it.
 pub const FLUSH_AT: u64 = 1_048_576
+/// Bytes in `inbox` before the engine should have its turn. Many messages share one disk write.
+pub const INBOX_AT: u64 = 1_048_576
 /// Pause of a publisher whose consumer has three quarters of `max_pending` waiting.
 priv const STALL_NS: u64 = 5_000_000
 /// Leaves to answer that a client may hold before the finished ones are looked for.
 priv const LEAVES_MAX: u64 = 4096
 priv const KEEP_CAPACITY: u64 = 1_048_576
+/// What an inbox entry counts for beside its text.
+priv const INBOUND_COST: u64 = 128
+/// The `client` of a subscription held by the server itself.
+priv const INTERNAL: u32 = std.u32.MAX
 
 @derive(Copy, Eq)
 pub enum Phase {
@@ -121,6 +127,8 @@ priv struct Subscription {
     at: u32
     max: u64 = 0
     delivered: u64 = 0
+    /// For the server's own subscriptions.
+    tag: u64 = 0
 }
 
 /// Messages and payload bytes, `in` meaning received by the server.
@@ -139,6 +147,28 @@ pub struct Totals {
     pub slow_consumers: u64 = 0
 }
 
+/// A message for the server itself.
+pub struct Inbound {
+    /// As given to `listen`.
+    pub tag: u64
+    /// The sender. The slot may have another client by now, or none: compare `cid`, which is 0 if
+    /// the server itself sent the message.
+    pub slot: u64
+    pub cid: u64
+    pub subject: Vec<u8>
+    pub reply: Vec<u8>
+    pub header: Vec<u8>
+    pub payload: Vec<u8>
+}
+
+/// Buffers of `Broker.send`, kept from call to call.
+priv struct Outgoing {
+    body: std.bytes.Bytes
+    sizes: std.bytes.Bytes
+}
+
+priv fn Outgoing.new() -> Outgoing { Outgoing { body: std.bytes.Bytes.new(), sizes: std.bytes.Bytes.new() } }
+
 pub struct Broker {
     pub cfg: Config
     pub clients: Vec<Client>
@@ -155,6 +185,7 @@ pub struct Broker {
     /// Subscription ids by client id and sid.
     priv sids: std.SecureMap<Vec<u8>, u32>
     priv scratch: std.bytes.Bytes
+    priv outgoing: Outgoing
     /// Subscriptions that reached their maximum during the current publish.
     priv spent: Vec<u32>
     priv random: u64
@@ -164,6 +195,12 @@ pub struct Broker {
     priv rules: Vec<Rules>
     /// For each of `cfg.users`, its place in `rules`.
     priv user_rules: Vec<Option<u32>>
+    /// Messages for subscriptions made with `listen`, in the order received. The caller takes them.
+    pub inbox: Vec<Inbound>
+    /// Bytes that `inbox` holds. `process` stops once they reach `INBOX_AT`.
+    pub inbox_bytes: u64 = 0
+    /// Grows whenever a client subscribes or a subscription ends.
+    pub interest_version: u64 = 0
     /// A consumer lagged during the current `process`, so its publisher should pause.
     priv lagging: bool = false
 }
@@ -196,7 +233,9 @@ pub fn Broker.new(move cfg: Config, server_id: str, key: std.crypto.SipKey, seed
         sublist: Sublist.new(key)
         sids: std.SecureMap.with_key(key)
         scratch: std.bytes.Bytes.new()
+        outgoing: Outgoing.new()
         spent: []
+        inbox: []
         random: seed | 1
     }
 }
@@ -299,7 +338,9 @@ priv fn Broker.info_line(b: Broker, slot: u64, kind: InfoKind) -> str {
     let c = b.clients[slot]
     let name = std.json.encode(if b.cfg.name.len() == 0 { b.server_id.clone() } else { b.cfg.name.clone() })
     let host = std.json.encode(b.cfg.host)
-    let line = "INFO {\"server_id\":\"${b.server_id}\",\"server_name\":$name,\"version\":\"$PROTOCOL_VERSION\",\"proto\":1,\"go\":\"blood\",\"host\":$host,\"port\":${b.cfg.port},\"headers\":true,\"max_payload\":${b.cfg.max_payload},\"client_id\":${c.cid}"
+    let line = "INFO {\"server_id\":\"${b.server_id}\",\"server_name\":$name,\"version\":\"$PROTOCOL_VERSION\",\"proto\":1,\"go\":\"blood\",\"host\":$host,\"port\":${b.cfg.port},\"headers\":true,\"max_payload\":${b.cfg.max_payload}"
+    if b.cfg.jetstream is .Some(_) { line.push(",\"jetstream\":true") }
+    line.push(",\"client_id\":${c.cid}")
     if c.ip.len() > 0 { line.push(",\"client_ip\":\"${c.ip}\"") }
     // The one sent after CONNECT states the plain rule and has no nonce.
     if b.auth_required() && (after_connect || b.cfg.no_auth_user.len() == 0) { line.push(",\"auth_required\":true") }
@@ -467,6 +508,17 @@ priv fn Broker.drop_slow(mut b: Broker, slot: u64) {
     mark_dirty(mut b.clients, mut b.dirty, slot)
 }
 
+/// Lets a client wait. Its answers to `PING` are among what is not read, so it does not count as
+/// stale. It gets no `PING` either: if it has closed, that brings a reset, and Windows then discards
+/// what was not read. The next one is due as after CONNECT, or after the last `PING`.
+pub fn Broker.hold(mut b: Broker, slot: u64, now: u64, until: u64) {
+    let interval = b.cfg.ping_interval_ns
+    let wait = if b.clients[slot].last_ping is .Some(_) { interval } else { std.num.min(interval, 2 * SECOND) }
+    b.clients[slot].paused_until = std.num.max(b.clients[slot].paused_until, until)
+    b.clients[slot].next_ping = std.num.max(b.clients[slot].next_ping, now + wait)
+    b.clients[slot].pings_out = 0
+}
+
 priv fn Broker.ping(mut b: Broker, slot: u64, now: u64) {
     let interval = b.cfg.ping_interval_ns
     let measured = match b.clients[slot].last_ping {
@@ -508,7 +560,7 @@ pub fn Broker.process(mut b: Broker, slot: u64, now: u64) -> bool {
     let need: u64 = 0
     let more = false
     while at < rx.len() && b.clients[slot].phase is .Open {
-        if b.queued >= FLUSH_AT {
+        if b.queued >= FLUSH_AT || b.inbox_bytes >= INBOX_AT {
             more = true
             break
         }
@@ -830,6 +882,7 @@ priv fn Broker.on_sub(mut b: Broker, slot: u64, buf: [u8], from: u64, to: u64) -
         }
         if (try b.free_subs.pop()) is .Ok(_) { b.subs[id.to_u64()] = move sub } else { b.subs.push(move sub) }
         b.clients[slot].subs.push(id)
+        b.interest_version += 1
         sid_key(mut b.scratch, b.clients[slot].cid, sid)
         b.sids.insert(b.scratch.view_of().to_vec(), id)
     }
@@ -859,10 +912,15 @@ priv fn Broker.remove_sub(mut b: Broker, id: u32) {
     let i = id.to_u64()
     if !b.subs[i].live { return }
     b.subs[i].live = false
+    b.interest_version += 1
     let sid = std.mem.take(mut b.subs[i].sid)
     let queue = std.mem.take(mut b.subs[i].queue)
     if b.sublist.remove(b.subs[i].place, queue.view_of()) is .Some(moved) {
         b.subs[moved.to_u64()].place = b.subs[i].place
+    }
+    if b.subs[i].client == INTERNAL {
+        b.free_subs.push(id)
+        return
     }
     let slot = b.subs[i].client.to_u64()
     sid_key(mut b.scratch, b.clients[slot].cid, sid.view_of())
@@ -874,6 +932,70 @@ priv fn Broker.remove_sub(mut b: Broker, id: u32) {
     b.subs[moved.to_u64()].at = at.to_u32()
     b.clients[slot].subs.truncate(last)
     b.free_subs.push(id)
+}
+
+/// Subscribes the server itself: what matches `subject` goes to `inbox` with `tag`. `None` for a
+/// bad subject.
+pub fn Broker.listen(mut b: Broker, subject: [u8], tag: u64) -> Option<u32> {
+    let spare = b.free_subs.len()
+    let id = if spare > 0 { b.free_subs[spare - 1] } else { b.subs.len().to_u32() }
+    let .Some(place) = b.sublist.insert(subject, b"", id) else { return .None }
+    let sub = Subscription { client: INTERNAL, subject: subject.to_vec(), sid: [], queue: [], place, filtered: false, at: 0, tag }
+    if (try b.free_subs.pop()) is .Ok(_) { b.subs[id.to_u64()] = move sub } else { b.subs.push(move sub) }
+    .Some(id)
+}
+
+/// Ends a subscription made with `listen`. Messages already in `inbox` stay there.
+pub fn Broker.unlisten(mut b: Broker, id: u32) { b.remove_sub(id) }
+
+/// Whether a client, or the server itself, would receive a message sent to `dest`.
+pub fn Broker.has_interest(mut b: Broker, dest: [u8]) -> bool {
+    let found = b.sublist.find(dest)
+    for id in b.sublist.results[found].plain { if b.is_listening(id) { return true } }
+    for group in b.sublist.results[found].groups {
+        for id in group.subs { if b.is_listening(id) { return true } }
+    }
+    false
+}
+
+/// Whether someone subscribes to `subject` itself, as a member of `queue` if that is not empty.
+/// Subscriptions with wildcards do not count: Go starts a push consumer for none of them.
+pub fn Broker.is_subscribed(mut b: Broker, subject: [u8], queue: [u8]) -> bool {
+    let found = b.sublist.find(subject)
+    if queue.len() == 0 {
+        for id in b.sublist.results[found].plain {
+            if b.is_listening(id) && std.slice.eq(b.subs[id.to_u64()].subject.view_of(), subject) { return true }
+        }
+        return false
+    }
+    for group in b.sublist.results[found].groups {
+        for id in group.subs {
+            if b.is_listening(id) && std.slice.eq(b.subs[id.to_u64()].queue.view_of(), queue) && std.slice.eq(b.subs[id.to_u64()].subject.view_of(), subject) { return true }
+        }
+    }
+    false
+}
+
+priv fn Broker.is_listening(b: Broker, id: u32) -> bool {
+    let sub = b.subs[id.to_u64()]
+    sub.live && (sub.client == INTERNAL || b.clients[sub.client.to_u64()].phase is .Open)
+}
+
+/// Sends a message of the server's own to whoever subscribes to `dest`; they see `subject`.
+/// `header` is empty or complete, from `NATS/1.0` to the empty line. False when nobody took it.
+pub fn Broker.send(mut b: Broker, dest: [u8], subject: [u8], reply: [u8], header: [u8], payload: [u8], now: u64) -> bool {
+    let out = std.mem.replace(mut b.outgoing, Outgoing.new())
+    out.body.clear()
+    out.body.push_bytes(header)
+    out.body.push_bytes(payload)
+    out.sizes.clear()
+    out.sizes.push_u64(header.len)
+    let split = out.sizes.len()
+    out.sizes.push_u64(out.body.len())
+    let sizes = out.sizes.view_of()
+    let taken = b.route_to(INTERNAL, dest, subject, reply, sizes[0..split], sizes[split..sizes.len()], header.len, out.body.view_of(), now)
+    if out.body.cap() <= KEEP_CAPACITY { b.outgoing = move out }
+    taken
 }
 
 priv fn Broker.drop_subs(mut b: Broker, slot: u64) {
@@ -1059,10 +1181,42 @@ priv fn Broker.route(
     payload: [u8],
     now: u64,
 ) {
-    let from = slot.to_u32()
-    let found = b.sublist.find(subject)
+    let delivered = b.route_to(slot.to_u32(), subject, subject, reply, header_text, size_text, header_len, payload, now)
+    if !delivered && reply.len() > 0 && b.clients[slot].no_responders { b.no_responders(slot, subject, reply) }
+}
+
+/// Delivers to whoever subscribes to `dest`. False when nobody took the message.
+priv fn Broker.route_to(
+    mut b: Broker,
+    from: u32,
+    dest: [u8],
+    subject: [u8],
+    reply: [u8],
+    header_text: [u8],
+    size_text: [u8],
+    header_len: u64,
+    payload: [u8],
+    now: u64,
+) -> bool {
+    let found = b.sublist.find(dest)
     let delivered = false
     for id in b.sublist.results[found].plain {
+        if b.subs[id.to_u64()].client == INTERNAL {
+            if b.subs[id.to_u64()].live {
+                b.inbox.push(Inbound {
+                    tag: b.subs[id.to_u64()].tag
+                    slot: if from == INTERNAL { std.u64.MAX } else { from.to_u64() }
+                    cid: if from == INTERNAL { 0 } else { b.clients[from.to_u64()].cid }
+                    subject: subject.to_vec()
+                    reply: reply.to_vec()
+                    header: payload[0..header_len].to_vec()
+                    payload: payload[header_len..payload.len()].to_vec()
+                })
+                b.inbox_bytes += subject.len() + reply.len() + payload.len() + INBOUND_COST
+                delivered = true
+            }
+            continue
+        }
         if deliver(mut b.clients, mut b.subs, mut b.rules, mut b.dirty, mut b.spent, mut b.totals, mut b.queued, mut b.lagging, b.cfg.max_pending, from, id, subject, reply, header_text, size_text, header_len, payload, now) {
             delivered = true
         }
@@ -1079,7 +1233,7 @@ priv fn Broker.route(
         }
     }
     while (try b.spent.pop()).ok() is .Some(id) { b.remove_sub(id) }
-    if !delivered && reply.len() > 0 && b.clients[slot].no_responders { b.no_responders(slot, subject, reply) }
+    delivered
 }
 
 /// Queues one message for subscription `id`. False when it cannot take it: a closing client, or

@@ -1,0 +1,903 @@
+/// What a stream knows of its messages without reading them: by sequence, and by subject. No I/O here.
+///
+/// Sequences are found in chunks of `SPAN` consecutive ones. A chunk is an array with one slot per
+/// sequence until most of it is removed, then a sorted list of what is left. Every subject keeps the
+/// sorted sequences of its messages, so neither side ever scans the other.
+namespace nats
+
+/// Sequences from `from` to `to`, both included.
+@derive(Copy, Eq)
+pub struct SeqRange {
+    pub from: u64
+    pub to: u64
+}
+
+/// The last sequence a message can get. One more still fits in 64 bits, so `last + 1` never overflows.
+pub const LAST_SEQ: u64 = 0xffff_ffff_ffff_fffe
+
+/// Appends a range, or widens the last one when they touch.
+pub fn push_range(mut ranges: Vec<SeqRange>, from: u64, to: u64) {
+    let n = ranges.len()
+    if n > 0 && from > 0 && ranges[n - 1].to == from - 1 {
+        ranges[n - 1].to = to
+    } else {
+        ranges.push(SeqRange { from, to })
+    }
+}
+
+/// Whether a literal subject is one of those `filter` names. Both are valid.
+pub fn subject_matches(filter: [u8], subject: [u8]) -> bool {
+    let f: u64 = 0
+    let s: u64 = 0
+    while f <= filter.len() {
+        let f_end = std.bytes.find_byte(filter, f, filter.len(), '.')
+        if s > subject.len() { return false }
+        if f_end - f == 1 && filter[f] == '>' { return true }
+        let s_end = std.bytes.find_byte(subject, s, subject.len(), '.')
+        if !(f_end - f == 1 && filter[f] == '*') && !std.bytes.eq(filter[f..f_end], subject[s..s_end]) {
+            return false
+        }
+        f = f_end + 1
+        s = s_end + 1
+    }
+    s > subject.len()
+}
+
+/// Whether some token of `subject` is `*` or `>`.
+pub fn has_wildcard(subject: [u8]) -> bool {
+    for i in 0..subject.len() {
+        let c = subject[i]
+        if (c == '*' || c == '>') && (i == 0 || subject[i - 1] == '.')
+            && (i + 1 == subject.len() || subject[i + 1] == '.') { return true }
+    }
+    false
+}
+
+/// Whether the filters let every subject through; none at all does.
+priv fn takes_all(filters: [str]) -> bool {
+    if filters.len() == 0 { return true }
+    for f in filters {
+        if f.len() == 0 || f == ">" { return true }
+    }
+    false
+}
+
+/// Where a message lies. `size` 0 marks a removed one.
+@derive(Copy)
+pub struct Entry {
+    pub time: i64 = 0
+    /// Position in its segment.
+    pub at: u32 = 0
+    /// Bytes of its record, and `HAS_HEADER`.
+    pub size: u32 = 0
+    pub subject: u32 = 0
+    pub segment: u32 = 0
+}
+
+pub const HAS_HEADER: u32 = 0x8000_0000
+
+pub fn Entry.record_len(e: Entry) -> u64 { (e.size & 0x7fff_ffff).to_u64() }
+
+priv const SPAN: u64 = 4096
+priv const SPAN_BITS: u64 = 12
+priv const ABSENT: u64 = 0xffff_ffff_ffff_ffff
+
+priv struct Chunk {
+    /// Its first sequence divided by `SPAN`.
+    number: u64
+    live: u64 = 0
+    /// Offset of `items[0]` in the chunk while `keys` is empty.
+    first: u64 = 0
+    /// Sorted offsets, one per item, once the chunk is sparse.
+    keys: Vec<u16> = []
+    items: Vec<Entry> = []
+}
+
+/// The first item whose offset is at least `low`.
+priv fn Chunk.seek(c: Chunk, low: u64) -> u64 {
+    if c.keys.is_empty() { return if low <= c.first { 0 } else { std.num.min(low - c.first, c.items.len()) } }
+    let lo: u64 = 0
+    let hi = c.keys.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c.keys[mid] < low { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn Chunk.low_of(c: Chunk, i: u64) -> u64 {
+    if c.keys.is_empty() { c.first + i } else { c.keys[i].to_u64() }
+}
+
+/// The item for offset `low`, or `ABSENT`; a removed one counts as absent.
+priv fn Chunk.find(c: Chunk, low: u64) -> u64 {
+    let i = c.seek(low)
+    if i < c.items.len() && c.low_of(i) == low && c.items[i].size != 0 { i } else { ABSENT }
+}
+
+/// Keeps only the live items, as a sorted list.
+priv fn Chunk.pack(mut c: Chunk) {
+    let keys: Vec<u16> = Vec.with_capacity(c.live)
+    let items: Vec<Entry> = Vec.with_capacity(c.live)
+    for i in 0..c.items.len() {
+        if c.items[i].size != 0 {
+            keys.push(c.low_of(i).to_u16())
+            items.push(c.items[i])
+        }
+    }
+    c.keys = move keys
+    c.items = move items
+}
+
+/// Adds the item for `low`, normally past all others.
+priv fn Chunk.add(mut c: Chunk, low: u64, e: Entry) {
+    c.live += 1
+    if c.items.is_empty() {
+        c.first = low
+        c.keys.clear()
+        c.items.push(e)
+        return
+    }
+    let i = c.seek(low)
+    if i < c.items.len() && c.low_of(i) == low {
+        c.items[i] = e
+        return
+    }
+    if c.keys.is_empty() && low >= c.first {
+        while c.first + c.items.len() < low { c.items.push(Entry {}) }
+        c.items.push(e)
+        return
+    }
+    if c.keys.is_empty() {
+        c.live -= 1
+        c.pack()
+        c.live += 1
+        i = c.seek(low)
+    }
+    c.keys.insert_copy(i, low.to_u16()) ?? ()
+    c.items.insert_copy(i, e) ?? ()
+}
+
+/// Removes item `i`, which is live.
+priv fn Chunk.drop_item(mut c: Chunk, i: u64) {
+    c.items[i].size = 0
+    c.live -= 1
+    if c.live == 0 {
+        c.keys = []
+        c.items = []
+    } else if c.items.len() >= 64 && c.live * 2 < c.items.len() {
+        c.pack()
+    }
+}
+
+/// At most `RUN_MAX` sequences, as offsets from `base`.
+priv struct Run {
+    base: u64
+    offs: Vec<u32>
+}
+
+priv const RUN_MAX: u64 = 512
+
+/// The first position in `offs` holding at least `off`.
+priv fn Run.seek(r: Run, off: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = r.offs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if r.offs[mid] < off { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Sorted sequences. Up to two are held by `first` and `last` alone; from the third on, `runs`
+/// holds all of them.
+priv struct SeqList {
+    first: u64 = 0
+    last: u64 = 0
+    count: u64 = 0
+    runs: Vec<Run> = []
+}
+
+priv fn SeqList.extend(mut l: SeqList, seq: u64) {
+    let n = l.runs.len()
+    if n > 0 && l.runs[n - 1].offs.len() < RUN_MAX && seq - l.runs[n - 1].base <= 0xffff_ffff {
+        let base = l.runs[n - 1].base
+        l.runs[n - 1].offs.push((seq - base).to_u32())
+    } else {
+        l.runs.push(Run { base: seq, offs: [0] })
+    }
+}
+
+/// Adds a sequence past all others.
+priv fn SeqList.push(mut l: SeqList, seq: u64) {
+    if l.count == 2 {
+        l.extend(l.first)
+        l.extend(l.last)
+    }
+    if l.count == 0 { l.first = seq }
+    l.last = seq
+    l.count += 1
+    if l.count > 2 { l.extend(seq) }
+}
+
+/// The run that holds the first sequence at or after `seq`, and its position; past the last run if none.
+priv fn SeqList.seek(l: SeqList, seq: u64) -> (u64, u64) {
+    let lo: u64 = 0
+    let hi = l.runs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if l.runs[mid].base <= seq { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return (0, 0) }
+    let i = l.runs[lo - 1].seek(seq - l.runs[lo - 1].base)
+    if i < l.runs[lo - 1].offs.len() { (lo - 1, i) } else { (lo, 0) }
+}
+
+priv fn SeqList.read(l: SeqList, run: u64, i: u64) -> u64 { l.runs[run].base + l.runs[run].offs[i].to_u64() }
+
+/// The first sequence at or after `seq`, 0 if none.
+priv fn SeqList.at_or_after(l: SeqList, seq: u64) -> u64 {
+    if l.count == 0 || seq > l.last { return 0 }
+    if seq <= l.first { return l.first }
+    if l.count <= 2 { return l.last }
+    let (run, i) = l.seek(seq)
+    l.read(run, i)
+}
+
+/// The last sequence at or before `seq`, 0 if none.
+priv fn SeqList.at_or_before(l: SeqList, seq: u64) -> u64 {
+    if l.count == 0 || seq < l.first { return 0 }
+    if seq >= l.last { return l.last }
+    if l.count <= 2 { return l.first }
+    let (run, i) = l.seek(seq + 1)
+    if i > 0 { l.read(run, i - 1) } else { l.read(run - 1, l.runs[run - 1].offs.len() - 1) }
+}
+
+/// How many are at or after `seq`.
+priv fn SeqList.count_from(l: SeqList, seq: u64) -> u64 {
+    if l.count == 0 || seq > l.last { return 0 }
+    if seq <= l.first { return l.count }
+    if l.count <= 2 { return 1 }
+    let (run, i) = l.seek(seq)
+    let n = l.runs[run].offs.len() - i
+    for r in run + 1..l.runs.len() { n += l.runs[r].offs.len() }
+    n
+}
+
+/// Removes `seq`, which must be there.
+priv fn SeqList.remove(mut l: SeqList, seq: u64) {
+    l.count -= 1
+    if l.count == 0 {
+        l.first = 0
+        l.last = 0
+        return
+    }
+    if l.count == 1 {
+        if seq == l.first { l.first = l.last } else { l.last = l.first }
+        return
+    }
+    let (run, i) = l.seek(seq)
+    if l.runs[run].offs.len() == 1 {
+        l.runs.remove(run) ?? { return }
+    } else {
+        l.runs[run].offs.remove_copy(i) ?? 0
+    }
+    let n = l.runs.len() - 1
+    if seq == l.first { l.first = l.read(0, 0) }
+    if seq == l.last { l.last = l.read(n, l.runs[n].offs.len() - 1) }
+    if l.count == 2 { l.runs = [] }
+}
+
+/// Puts back a sequence that was removed.
+priv fn SeqList.restore(mut l: SeqList, seq: u64) {
+    if l.count == 0 || seq > l.last {
+        l.push(seq)
+        return
+    }
+    let all: Vec<u64> = []
+    if l.count <= 2 {
+        if seq < l.first { all.push(seq) }
+        all.push(l.first)
+        if seq > l.first { all.push(seq) }
+        if l.count == 2 { all.push(l.last) }
+        l = SeqList {}
+        for s in all { l.push(s) }
+        return
+    }
+    let (run, i) = l.seek(seq)
+    if seq < l.first { l.first = seq }
+    l.count += 1
+    let base = l.runs[run].base
+    if seq >= base {
+        l.runs[run].offs.insert_copy(i, (seq - base).to_u32()) ?? ()
+        return
+    }
+    let n = l.runs[run].offs.len()
+    if n >= RUN_MAX || l.read(run, n - 1) - seq > 0xffff_ffff {
+        l.runs.insert(run, Run { base: seq, offs: [0] }) ?? ()
+        return
+    }
+    let shift = (base - seq).to_u32()
+    for j in 0..n { l.runs[run].offs[j] += shift }
+    l.runs[run].offs.insert_copy(0, 0) ?? ()
+    l.runs[run].base = seq
+}
+
+priv struct Subject {
+    /// Entry in `MsgIndex.names`, which holds the text.
+    name: u64
+    seqs: SeqList
+    /// Queued in `MsgIndex.idle`.
+    idle: bool = false
+}
+
+/// The subjects a set of wildcard filters names, kept from one search to the next.
+priv struct Selection {
+    filters: Vec<str>
+    hash: u64
+    /// One bit per subject id: named by the filters.
+    named: Vec<u64> = []
+    /// One bit per subject id: in `members`.
+    listed: Vec<u64> = []
+    members: Vec<u32> = []
+    /// How far it has read `MsgIndex.born`.
+    seen: u64 = 0
+    /// No message from `clear_from` up to, not including, `clear_to` matches.
+    clear_from: u64 = 0
+    clear_to: u64 = 0
+    used: u64 = 0
+}
+
+priv const SELECTIONS_MAX: u64 = 256
+
+priv fn bit(bits: Vec<u64>, id: u32) -> bool {
+    let word = id.to_u64() / 64
+    word < bits.len() && (bits[word] >> (id % 64)) & 1 == 1
+}
+
+priv fn put_bit(mut bits: Vec<u64>, id: u32, on: bool) {
+    let word = id.to_u64() / 64
+    while bits.len() <= word { bits.push(0) }
+    let one: u64 = 1
+    if on { bits[word] |= one << (id % 64) } else { bits[word] &= ~(one << (id % 64)) }
+}
+
+/// Live messages of one segment.
+@derive(Copy)
+pub struct SegmentUse {
+    pub live: u64 = 0
+    pub bytes: u64 = 0
+}
+
+pub struct MsgIndex {
+    storage: Storage
+    pub messages: u64 = 0
+    pub bytes: u64 = 0
+    /// The Go server's FirstSeq: the first message, or when there is none, what the next purge or
+    /// append made of it.
+    pub first: u64 = 0
+    /// The last sequence ever used.
+    pub last: u64 = 0
+    pub last_time: i64 = 0
+    /// Subjects that have messages.
+    pub num_subjects: u64 = 0
+    /// By number. Mostly without gaps, but the sequence can jump far.
+    priv chunks: Vec<Chunk> = []
+    /// Emptied chunks at the front, not yet taken out.
+    priv chunk_head: u64 = 0
+    priv names: std.SecureMap<Vec<u8>, u32>
+    priv subjects: Vec<Subject> = []
+    priv free: Vec<u32> = []
+    /// Subjects that ran out of messages. Their ids stay valid until `settle`.
+    priv idle: Vec<u32> = []
+    /// Ids given out, in order, from number `born_base` on.
+    priv born: Vec<u32> = []
+    priv born_base: u64 = 0
+    priv selections: Vec<Selection> = []
+    priv clock: u64 = 0
+    /// By segment slot.
+    pub usage: Vec<SegmentUse> = []
+}
+
+pub fn MsgIndex.new(storage: Storage, seed: u64) -> MsgIndex {
+    let key: [u8; 16] = [0; 16]
+    let a = std.hash.mix64(seed)
+    let b = std.hash.mix64(a ^ 0x9e37_79b9_7f4a_7c15)
+    for i in 0..8 {
+        key[i] = (a >> (i * 8)).to_u8()
+        key[i + 8] = (b >> (i * 8)).to_u8()
+    }
+    MsgIndex { storage, names: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(key)) }
+}
+
+/// The bytes a message counts for, from the length of its record. See `stored_size`.
+pub fn MsgIndex.counted(x: MsgIndex, e: Entry) -> u64 {
+    match x.storage {
+        .File => e.record_len() - 2 + (if e.size >= HAS_HEADER { 4 } else { 0 })
+        .Memory => e.record_len() - 16
+    }
+}
+
+priv fn MsgIndex.id_of(x: MsgIndex, subject: [u8]) -> Option<u32> {
+    if x.names.index_of_slice_opt(subject) is .Some(i) { .Some(x.names.values_view()[i]) } else { .None }
+}
+
+priv fn MsgIndex.id_for(mut x: MsgIndex, subject: [u8]) -> u32 {
+    if x.names.index_of_slice_opt(subject) is .Some(i) { return x.names.values_view()[i] }
+    let id = x.free.try_pop() ?? x.subjects.len().to_u32()
+    let name = x.names.put(subject.to_vec(), id)
+    let s = Subject { name, seqs: SeqList {} }
+    if id == x.subjects.len() { x.subjects.push(move s) } else { x.subjects[id.to_u64()] = move s }
+    if x.born.len() > 4096 && x.born.len() > 2 * x.subjects.len() {
+        x.born_base += x.born.len()
+        x.born.clear()
+    }
+    x.born.push(id)
+    id
+}
+
+/// Forgets the subjects without messages.
+pub fn MsgIndex.settle(mut x: MsgIndex) {
+    for i in 0..x.idle.len() {
+        let id = x.idle[i]
+        x.subjects[id.to_u64()].idle = false
+        if x.subjects[id.to_u64()].seqs.count > 0 { continue }
+        let at = x.subjects[id.to_u64()].name
+        let name = x.names.keys_view()[at].clone()
+        let _ = x.names.remove(name)
+        // The last name took its place.
+        if at < x.names.len() {
+            let moved = x.names.values_view()[at]
+            x.subjects[moved.to_u64()].name = at
+        }
+        x.free.push(id)
+    }
+    x.idle.clear()
+}
+
+priv fn MsgIndex.name_of(x: MsgIndex, id: u32) -> [u8] {
+    x.names.keys_view()[x.subjects[id.to_u64()].name].view_of()
+}
+
+/// The chunk that holds `seq`, made if missing.
+priv fn MsgIndex.chunk_for(mut x: MsgIndex, seq: u64) -> u64 {
+    let number = seq >> SPAN_BITS
+    let c = x.chunk_at(number)
+    if c == x.chunks.len() {
+        x.chunks.push(Chunk { number })
+    } else if x.chunks[c].number != number {
+        x.chunks.insert(c, Chunk { number }) ?? ()
+    }
+    if c < x.chunk_head { x.chunk_head = c }
+    c
+}
+
+/// The place of the first chunk with this number or a higher one.
+priv fn MsgIndex.chunk_at(x: MsgIndex, number: u64) -> u64 {
+    if x.chunks.is_empty() || number <= x.chunks[0].number { return 0 }
+    let hi = number - x.chunks[0].number
+    if hi < x.chunks.len() && x.chunks[hi].number == number { return hi }
+    // There are gaps, so it is further in front.
+    hi = std.num.min(hi, x.chunks.len())
+    let lo: u64 = 0
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if x.chunks[mid].number < number { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The place of message `seq`: its chunk and the item there.
+priv fn MsgIndex.find(x: MsgIndex, seq: u64) -> Option<(u64, u64)> {
+    let number = seq >> SPAN_BITS
+    let c = x.chunk_at(number)
+    if c == x.chunks.len() || x.chunks[c].number != number { return .None }
+    let i = x.chunks[c].find(seq & (SPAN - 1))
+    if i == ABSENT { .None } else { .Some((c, i)) }
+}
+
+priv fn MsgIndex.count_in(mut x: MsgIndex, e: Entry) {
+    x.messages += 1
+    x.bytes += x.counted(e)
+    let s = e.segment.to_u64()
+    while x.usage.len() <= s { x.usage.push(SegmentUse {}) }
+    x.usage[s].live += 1
+    x.usage[s].bytes += e.record_len()
+}
+
+/// Adds the message `seq` and answers how many its subject has now. Only recovery ever adds one
+/// that is not later than `last`.
+pub fn MsgIndex.append(mut x: MsgIndex, seq: u64, subject: [u8], e: Entry) -> u64 {
+    let id = x.id_for(subject)
+    let entry = Entry { subject: id, ..e }
+    if seq <= x.last {
+        x.restore(seq, entry)
+        return x.subjects[id.to_u64()].seqs.count
+    }
+    let c = x.chunk_for(seq)
+    x.chunks[c].add(seq & (SPAN - 1), entry)
+    x.count_in(entry)
+    let i = id.to_u64()
+    if x.subjects[i].seqs.count == 0 { x.num_subjects += 1 }
+    x.subjects[i].seqs.push(seq)
+    if x.messages == 1 { x.first = seq }
+    x.last = seq
+    x.last_time = e.time
+    x.subjects[i].seqs.count
+}
+
+/// Adds a message in any order, as recovery and undoing need. `first` and `last` are the caller's business.
+pub fn MsgIndex.restore(mut x: MsgIndex, seq: u64, e: Entry) {
+    let c = x.chunk_for(seq)
+    x.chunks[c].add(seq & (SPAN - 1), e)
+    x.count_in(e)
+    let i = e.subject.to_u64()
+    if x.subjects[i].seqs.count == 0 { x.num_subjects += 1 }
+    x.subjects[i].seqs.restore(seq)
+}
+
+pub fn MsgIndex.get(x: MsgIndex, seq: u64) -> Option<Entry> {
+    if x.find(seq) is .Some(place) { .Some(x.chunks[place.0].items[place.1]) } else { .None }
+}
+
+/// Changes where a message lies.
+pub fn MsgIndex.relocate(mut x: MsgIndex, seq: u64, segment: u32, at: u32) {
+    let .Some((c, i)) = x.find(seq) else { return }
+    let e = x.chunks[c].items[i]
+    x.usage[e.segment.to_u64()].live -= 1
+    x.usage[e.segment.to_u64()].bytes -= e.record_len()
+    while x.usage.len() <= segment { x.usage.push(SegmentUse {}) }
+    x.usage[segment.to_u64()].live += 1
+    x.usage[segment.to_u64()].bytes += e.record_len()
+    x.chunks[c].items[i].segment = segment
+    x.chunks[c].items[i].at = at
+}
+
+/// Removes a message and answers what it was, or `None` when there is none.
+pub fn MsgIndex.remove(mut x: MsgIndex, seq: u64) -> Option<Entry> {
+    let .Some((c, i)) = x.find(seq) else { return .None }
+    let e = x.chunks[c].items[i]
+    x.chunks[c].drop_item(i)
+    x.messages -= 1
+    x.bytes -= x.counted(e)
+    x.usage[e.segment.to_u64()].live -= 1
+    x.usage[e.segment.to_u64()].bytes -= e.record_len()
+    let id = e.subject.to_u64()
+    x.subjects[id].seqs.remove(seq)
+    if x.subjects[id].seqs.count == 0 {
+        x.num_subjects -= 1
+        if !x.subjects[id].idle {
+            x.subjects[id].idle = true
+            x.idle.push(e.subject)
+        }
+    }
+    if seq == x.first {
+        let next = if x.messages == 0 { 0 } else { x.next_live(seq + 1) }
+        x.first = if next == 0 { x.last + 1 } else { next }
+    }
+    while x.chunk_head + 1 < x.chunks.len() && x.chunks[x.chunk_head].live == 0 { x.chunk_head += 1 }
+    if x.chunk_head >= 16 && x.chunk_head * 2 > x.chunks.len() {
+        x.chunks.drop_front(x.chunk_head)
+        x.chunk_head = 0
+    }
+    .Some(e)
+}
+
+/// The first message at or after `from`, 0 if none.
+pub fn MsgIndex.next_live(x: MsgIndex, from: u64) -> u64 {
+    let number = from >> SPAN_BITS
+    let c = x.chunk_at(number)
+    let low = if c < x.chunks.len() && x.chunks[c].number == number { from & (SPAN - 1) } else { 0 }
+    if c < x.chunk_head {
+        c = x.chunk_head
+        low = 0
+    }
+    while c < x.chunks.len() {
+        if x.chunks[c].live > 0 {
+            for i in x.chunks[c].seek(low)..x.chunks[c].items.len() {
+                if x.chunks[c].items[i].size != 0 {
+                    return (x.chunks[c].number << SPAN_BITS) + x.chunks[c].low_of(i)
+                }
+            }
+        }
+        c += 1
+        low = 0
+    }
+    0
+}
+
+/// The last message at or before `upto`, 0 if none.
+pub fn MsgIndex.prev_live(x: MsgIndex, upto: u64) -> u64 {
+    let number = upto >> SPAN_BITS
+    let c = x.chunk_at(number)
+    let end = (upto & (SPAN - 1)) + 1
+    if c == x.chunks.len() || x.chunks[c].number != number {
+        if c == 0 { return 0 }
+        c -= 1
+        end = SPAN
+    }
+    loop {
+        if x.chunks[c].live > 0 {
+            let i = x.chunks[c].seek(end)
+            while i > 0 {
+                i -= 1
+                if x.chunks[c].items[i].size != 0 {
+                    return (x.chunks[c].number << SPAN_BITS) + x.chunks[c].low_of(i)
+                }
+            }
+        }
+        if c == 0 { return 0 }
+        c -= 1
+        end = SPAN
+    }
+}
+
+/// Messages at or after `from`.
+priv fn MsgIndex.count_from(x: MsgIndex, from: u64) -> u64 {
+    if from <= x.first { return x.messages }
+    if from > x.last { return 0 }
+    let number = from >> SPAN_BITS
+    let c = x.chunk_at(number)
+    let n: u64 = 0
+    if c < x.chunks.len() && x.chunks[c].number == number {
+        for i in x.chunks[c].seek(from & (SPAN - 1))..x.chunks[c].items.len() {
+            if x.chunks[c].items[i].size != 0 { n += 1 }
+        }
+        c += 1
+    }
+    for i in c..x.chunks.len() { n += x.chunks[i].live }
+    n
+}
+
+pub fn MsgIndex.first_time(x: MsgIndex) -> i64 {
+    if x.get(x.first) is .Some(e) { e.time } else { 0 }
+}
+
+/// The first sequence stored at or after `time`, or the one after the last.
+pub fn MsgIndex.seq_at(x: MsgIndex, time: i64) -> u64 {
+    let lo = x.first
+    let hi = x.last + 1
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let s = x.next_live(mid)
+        if s == 0 || s >= hi {
+            hi = mid
+        } else if x.get(s) is .Some(e) && e.time >= time {
+            hi = mid
+        } else {
+            lo = s + 1
+        }
+    }
+    let s = if x.messages == 0 { 0 } else { x.next_live(lo) }
+    if s == 0 { x.last + 1 } else { s }
+}
+
+pub fn MsgIndex.count_of(x: MsgIndex, subject: [u8]) -> u64 {
+    if x.id_of(subject) is .Some(id) { x.subjects[id.to_u64()].seqs.count } else { 0 }
+}
+
+pub fn MsgIndex.last_of(x: MsgIndex, subject: [u8]) -> Option<u64> {
+    if x.id_of(subject) is .Some(id) && x.subjects[id.to_u64()].seqs.count > 0 {
+        .Some(x.subjects[id.to_u64()].seqs.last)
+    } else {
+        .None
+    }
+}
+
+/// The first sequence of the subject with this id, and how many it has.
+pub fn MsgIndex.subject_first(x: MsgIndex, id: u32) -> (u64, u64) {
+    (x.subjects[id.to_u64()].seqs.first, x.subjects[id.to_u64()].seqs.count)
+}
+
+pub fn MsgIndex.subject_of(x: MsgIndex, seq: u64) -> [u8] {
+    if x.get(seq) is .Some(e) { x.name_of(e.subject) } else { b"" }
+}
+
+/// Ids of the subjects with messages that some filter names.
+pub fn MsgIndex.matching(x: MsgIndex, filters: [str]) -> Vec<u32> {
+    let all = takes_all(filters)
+    let ids: Vec<u32> = []
+    if !all && filters.len() == 1 && !has_wildcard(filters[0]) {
+        if x.id_of(filters[0]) is .Some(id) && x.subjects[id.to_u64()].seqs.count > 0 { ids.push(id) }
+        return ids
+    }
+    let names = x.names.keys_view()
+    let values = x.names.values_view()
+    for i in 0..names.len() {
+        if x.subjects[values[i].to_u64()].seqs.count > 0 && (all || any_matches(filters, names[i].view_of())) {
+            ids.push(values[i])
+        }
+    }
+    ids
+}
+
+priv fn any_matches(filters: [str], subject: [u8]) -> bool {
+    for f in filters {
+        if subject_matches(f, subject) { return true }
+    }
+    false
+}
+
+pub fn MsgIndex.subject_counts(x: MsgIndex, filter: str) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for id in x.matching([filter.clone()]) {
+        out.push((std.text.from_utf8_lossy(x.name_of(id)), x.subjects[id.to_u64()].seqs.count))
+    }
+    out
+}
+
+/// How many messages at or after `from` match, or only how many subjects' last ones.
+pub fn MsgIndex.pending(x: MsgIndex, filters: [str], from: u64, last_per_subject: bool) -> u64 {
+    if !last_per_subject && takes_all(filters) { return x.count_from(from) }
+    let n: u64 = 0
+    for id in x.matching(filters) {
+        if last_per_subject {
+            if x.subjects[id.to_u64()].seqs.last >= from { n += 1 }
+        } else {
+            n += x.subjects[id.to_u64()].seqs.count_from(from)
+        }
+    }
+    n
+}
+
+/// The last sequence of each matching subject at or before `upto`, ascending.
+pub fn MsgIndex.last_seqs(x: MsgIndex, filters: [str], upto: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in x.matching(filters) {
+        let s = x.subjects[id.to_u64()].seqs.at_or_before(upto)
+        if s != 0 { out.push(s) }
+    }
+    out.sort_u64()
+    out
+}
+
+pub fn MsgIndex.last_matching(x: MsgIndex, filter: str, upto: u64) -> u64 {
+    if takes_all([filter.clone()]) { return x.prev_live(upto) }
+    if has_wildcard(filter) {
+        let at = upto
+        for _ in 0..256 {
+            at = x.prev_live(at)
+            if at == 0 { return 0 }
+            if subject_matches(filter, x.subject_of(at)) { return at }
+            at -= 1
+        }
+    }
+    let best: u64 = 0
+    for id in x.matching([filter.clone()]) { best = std.num.max(best, x.subjects[id.to_u64()].seqs.at_or_before(upto)) }
+    best
+}
+
+/// The selection for `filters`, brought up to date.
+priv fn MsgIndex.select(mut x: MsgIndex, filters: [str]) -> u64 {
+    let hash: u64 = filters.len()
+    for f in filters { hash = std.hash.wyhash(f, hash) }
+    x.clock += 1
+    let at = x.selections.len()
+    let oldest: u64 = 0
+    for i in 0..x.selections.len() {
+        if x.selections[i].hash == hash && same_filters(x.selections[i].filters, filters) {
+            at = i
+            break
+        }
+        if x.selections[i].used < x.selections[oldest].used { oldest = i }
+    }
+    if at == x.selections.len() {
+        let texts: Vec<str> = []
+        for f in filters { texts.push(f.clone()) }
+        let s = Selection { filters: move texts, hash, seen: ABSENT }
+        if at < SELECTIONS_MAX { x.selections.push(move s) } else {
+            at = oldest
+            x.selections[at] = move s
+        }
+    }
+    x.selections[at].used = x.clock
+    let end = x.born_base + x.born.len()
+    if x.selections[at].seen == ABSENT || x.selections[at].seen < x.born_base {
+        x.selections[at].named = []
+        x.selections[at].listed = []
+        x.selections[at].members = []
+        let values = x.names.values_view()
+        for i in 0..values.len() { x.selections[at].judge(x.names.keys_view()[i].view_of(), values[i]) }
+    } else {
+        for p in x.selections[at].seen..end {
+            let id = x.born[p - x.born_base]
+            // It may have died since, and its name moved on.
+            let name = x.subjects[id.to_u64()].name
+            if name < x.names.len() && x.names.values_view()[name] == id {
+                x.selections[at].judge(x.names.keys_view()[name].view_of(), id)
+            }
+        }
+    }
+    x.selections[at].seen = end
+    at
+}
+
+priv fn same_filters(a: Vec<str>, b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn Selection.judge(mut s: Selection, name: [u8], id: u32) {
+    let hit = any_matches(s.filters, name)
+    put_bit(mut s.named, id, hit)
+    if hit && !bit(s.listed, id) {
+        put_bit(mut s.listed, id, true)
+        s.members.push(id)
+    }
+}
+
+/// The first matching message at or after `from`, 0 if none.
+pub fn MsgIndex.next_match(mut x: MsgIndex, filters: [str], from: u64) -> u64 {
+    if from > x.last || x.messages == 0 { return 0 }
+    if takes_all(filters) { return x.next_live(from) }
+    if filters.len() == 1 && !has_wildcard(filters[0]) {
+        return if x.id_of(filters[0]) is .Some(id) { x.subjects[id.to_u64()].seqs.at_or_after(from) } else { 0 }
+    }
+    let n = x.select(filters)
+    let start = from
+    if x.selections[n].clear_from <= from && from < x.selections[n].clear_to { start = x.selections[n].clear_to }
+    let found = x.search(x.selections[n], start)
+    let clear_to = if found == 0 { x.last + 1 } else { found }
+    if from < x.selections[n].clear_from || from > x.selections[n].clear_to { x.selections[n].clear_from = from }
+    x.selections[n].clear_to = clear_to
+    found
+}
+
+/// Walks the messages while that is likely cheaper than asking every subject, then asks.
+priv fn MsgIndex.search(x: MsgIndex, s: Selection, from: u64) -> u64 {
+    let at = from
+    for _ in 0..s.members.len() * 8 + 256 {
+        at = x.next_live(at)
+        if at == 0 { return 0 }
+        if x.get(at) is .Some(e) && bit(s.named, e.subject) { return at }
+        at += 1
+    }
+    let best: u64 = 0
+    for id in s.members {
+        if bit(s.named, id) {
+            let q = x.subjects[id.to_u64()].seqs.at_or_after(at)
+            if q != 0 && (best == 0 || q < best) { best = q }
+        }
+    }
+    best
+}
+
+/// What the selections learned about sequences no longer holds: sequences are being given back.
+pub fn MsgIndex.forget_searches(mut x: MsgIndex) { x.selections.clear() }
+
+/// `deleted` lists no more than this.
+priv const DELETED_MAX: u64 = 1_000_000
+
+/// The removed sequences between the first and the last, at most `DELETED_MAX` of them.
+pub fn MsgIndex.deleted(x: MsgIndex) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if x.messages == 0 { return out }
+    let at = x.first
+    while at <= x.last {
+        let next = x.next_live(at)
+        let end = if next == 0 { x.last + 1 } else { next }
+        for s in at..end {
+            if out.len() == DELETED_MAX { return out }
+            out.push(s)
+        }
+        if next == 0 { break }
+        at = end + 1
+    }
+    out
+}
+
+pub fn MsgIndex.state(x: MsgIndex) -> StreamState {
+    StreamState {
+        messages: x.messages
+        bytes: x.bytes
+        first_seq: x.first
+        first_time: x.first_time()
+        last_seq: x.last
+        last_time: x.last_time
+        num_subjects: x.num_subjects
+        num_deleted: if x.messages == 0 { 0 } else { x.last - x.first + 1 - x.messages }
+    }
+}

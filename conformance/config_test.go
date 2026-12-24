@@ -191,7 +191,6 @@ func refused(t *testing.T) map[string]refusal {
 		nobody  = "The operator meant to ask for credentials and there are none. The Go server starts open to everybody."
 		who     = "It decides who may connect or what they may do, and this server has no accounts."
 		mesh    = "This server stands alone, clients would wait for messages that never come."
-		store   = "This server keeps no message, and clients would believe that theirs are safe."
 		front   = "Clients of this protocol could not connect."
 		keys    = "Clients would connect without the certificate that the operator asked for."
 		only13  = "This server only speaks TLS 1.3, with X25519 and P-256, and no client could connect."
@@ -240,8 +239,6 @@ func refused(t *testing.T) map[string]refusal {
 		"cluster":                   {"cluster { name: c, listen: \"127.0.0.1:0\" }", mesh},
 		"gateway":                   {"gateway { name: g, listen: \"127.0.0.1:-1\" }", mesh},
 		"leafnodes":                 {"leafnodes { listen: \"127.0.0.1:0\" }", mesh},
-		"jetstream":                 {fmt.Sprintf("jetstream { store_dir: %q }", dir), store},
-		"jetstream switched on":     {fmt.Sprintf("jetstream: enabled\nstore_dir: %q", dir), store},
 		"websocket":                 {"websocket { listen: \"127.0.0.1:0\", no_tls: true }", front},
 		"mqtt":                      {"mqtt { listen: \"127.0.0.1:0\" }", front},
 		"mappings":                  {"mappings { a: b }", routing},

@@ -1,0 +1,1358 @@
+/// The messages of one stream, in memory or in a directory of its own.
+///
+/// The directory holds segments, `<number>-<salt>.seg`, written only at the end. A segment starts with a
+/// head record; then come messages, and facts: records that say which sequences are gone. Sequences are
+/// never used twice, so what is gone stays gone and the order in which facts are read does not matter.
+/// Every sequence from the first message to the last is either in a segment or named by a fact;
+/// recovery reports any that is neither.
+///
+/// Rules that make a crash at any point harmless:
+/// - A segment is on the disk, all of it, before the next one is created. So only the last one can
+///   have an unfinished end.
+/// - Files are deleted or rewritten right after that moment, when all that made them useless is on the disk.
+/// - A rewritten segment replaces the old one by a rename, and names the later segments it took in.
+///   They are removed once that name is on the disk.
+///
+/// A file that cannot be removed does no harm: what it holds is known to be gone. It is tried again later.
+namespace nats
+
+/// Bytes before the subject in a message record: frame, sequence, time, lengths of subject and header.
+priv const MSG_HEAD: u64 = 32
+/// A record without a subject is not a message. The two top bits of its sequence field say what it
+/// is; those of the sequence itself stand in the second number of its body, which never needs them.
+priv const FACTS: u64 = 0x8000_0000_0000_0000
+priv const HEAD: u64 = 0xc000_0000_0000_0000
+priv const SEQ_MASK: u64 = 0x3fff_ffff_ffff_ffff
+/// No record is this long.
+priv const RECORD_MAX: u64 = 0x4000_0000
+/// In the header length of a message: the facts that end its batch belong to it. A batch that also
+/// removes messages counts as a whole or not at all.
+priv const OPEN: u32 = 0x8000_0000
+/// The whole head record: magic, number, `upto` and the first sequence.
+priv const SEGMENT_HEAD: u64 = 64
+priv const SEGMENT_MAGIC: [u8; 8] = b"NBSTORE1"
+
+priv const SEGMENT_MAX: u64 = 16_777_216
+/// Written data kept in memory, since consumers mostly read what has just arrived.
+priv const TAIL_KEPT: u64 = 262_144
+priv const READ_AHEAD: u64 = 262_144
+priv const READ_LEAST: u64 = 4096
+priv const WINDOWS_MAX: u64 = 4
+priv const READERS_MAX: u64 = 16
+/// Written bytes that may wait for a sync. Each segment is synced before the next one starts, and
+/// all of it at once would take long.
+priv const UNSYNCED_MAX: u64 = 2_097_152
+
+priv struct Segment {
+    number: u64 = 0
+    /// The last segment number whose messages it holds: more than `number` after merging.
+    upto: u64 = 0
+    /// Nothing in it is before this sequence, nothing in earlier segments at or after it.
+    base: u64 = 0
+    size: u64 = 0
+    /// Some of it could not be read. It is never rewritten.
+    damaged: bool = false
+    /// The records themselves, in a memory store.
+    bytes: std.bytes.Bytes
+}
+
+/// A piece of a segment file read ahead.
+priv struct Window {
+    slot: u32
+    from: u64
+    bytes: std.bytes.Bytes
+    used: u64
+}
+
+/// A segment file open for reading.
+priv linear struct Reader {
+    slot: u32
+    fd: std.os.Fd
+    used: u64
+}
+
+@derive(Copy)
+priv struct Removed {
+    seq: u64
+    entry: Entry
+}
+
+/// The end of the stream at the last good commit.
+@derive(Copy)
+priv struct Mark {
+    first: u64 = 0
+    last: u64 = 0
+    last_time: i64 = 0
+}
+
+pub linear struct Store {
+    priv dir: str
+    priv storage: Storage
+    priv salt: u32
+    priv segment_max: u64
+    priv unsynced_max: u64 = UNSYNCED_MAX
+    priv index: MsgIndex
+    priv segments: Vec<Segment> = []
+    priv free_slots: Vec<u32> = []
+    /// Segment slots by age; the last one is written to.
+    priv order: Vec<u32> = []
+    priv active: Option<std.os.Fd> = .None
+    /// The end of the active segment: from `tail_at` on, waiting data included.
+    priv tail: std.bytes.Bytes
+    priv tail_at: u64 = 0
+    /// What was in `tail` before it, from `before_at` on.
+    priv before: std.bytes.Bytes
+    priv before_at: u64 = 0
+    /// Bytes of the active segment in the file, those known to be on the disk, and what the last
+    /// fact in it says of the latter.
+    priv written: u64 = 0
+    priv synced: u64 = 0
+    priv marked: u64 = 0
+    priv folder_dirty: bool = false
+    /// Numbers of segment files to remove, and how many of them could not be the last time.
+    priv leftovers: Vec<u64> = []
+    priv stuck: u64 = 0
+    priv windows: Vec<Window> = []
+    priv readers: Vec<Reader>
+    priv clock: u64 = 0
+
+    // Since the last commit: how to go back, and what to write.
+    priv mark: Mark = Mark {}
+    priv undo: Vec<Removed> = []
+    /// The index as it was before everything was purged.
+    priv saved: Option<MsgIndex> = .None
+    priv dead: Vec<SeqRange> = []
+    priv moved: bool = false
+    priv gone_now: Vec<SeqRange> = []
+
+    priv gone: Vec<SeqRange> = []
+    /// Limit of messages per subject at the last `enforce`.
+    priv per_subject: i64 = 0
+    /// Subjects that may be over that limit.
+    priv over: Vec<u32> = []
+    /// Bytes of all segments but the active one.
+    priv sealed: u64 = 0
+    /// Useless bytes left after the last `tidy`.
+    priv garbage_left: u64 = 0
+    /// After a failed start of a segment, the size the active one must reach before the next try.
+    priv retry_at: u64 = 0
+    priv failed: bool = false
+    priv warnings: Vec<str> = []
+    /// Grows by one for each message that exists but could not be read.
+    pub read_errors: u64 = 0
+}
+
+/// The bytes a message counts for in limits and states, as the Go server's stores count them.
+pub fn stored_size(storage: Storage, subject_len: u64, header_len: u64, payload_len: u64) -> u64 {
+    let n = subject_len + header_len + payload_len
+    match storage {
+        .File => n + 30 + (if header_len > 0 { 4 } else { 0 })
+        .Memory => n + 16
+    }
+}
+
+priv fn segment_max_for(cfg: StreamConfig) -> u64 {
+    let most = if cfg.storage == .File { SEGMENT_MAX } else { 1_048_576 }
+    if cfg.max_bytes > 0 { std.num.clamp(cfg.max_bytes.to_u64() / 4, 1_048_576, most) } else { most }
+}
+
+/// Opens or creates the store in directory `dir`, or one in memory. Damage does not make it fail:
+/// it holds what is good and `take_warnings` tells the rest.
+pub fn Store.open(dir: Option<str>, cfg: StreamConfig, wall: i64) -> Store needs { std.sys.Fs } fails { std.sys.IoError } {
+    open_store(dir ?? "", if dir.is_some() { cfg.storage } else { .Memory }, cfg, wall, segment_max_for(cfg))?
+}
+
+priv fn open_store(dir: str, storage: Storage, cfg: StreamConfig, wall: i64, segment_max: u64) -> Store needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Clients see the creation time. If one knew the salt, bytes in its messages could pass for
+    // records when a torn or damaged file is read.
+    let seed = std.hash.wyhash(dir, wall.to_u64() ^ std.sys.Fs.temp_seed(dir).1)
+    let s = Store {
+        dir: dir.clone()
+        storage
+        salt: std.hash.mix64(seed).to_u32()
+        segment_max
+        index: MsgIndex.new(storage, seed)
+        tail: std.bytes.Bytes.new()
+        before: std.bytes.Bytes.new()
+        readers: Vec.new_linear()
+    }
+    errdefer Store.close_quiet(move s)
+    if storage == .File {
+        std.sys.Fs.make_dir_all(dir)?
+        s.recover()?
+    } else {
+        let slot = s.take_slot(Segment { number: 1, upto: 1, bytes: std.bytes.Bytes.new() })
+        s.order.push(slot)
+    }
+    if cfg.first_seq > s.index.first {
+        // Not `purge` for an empty stream: as in the Go server, that does nothing before sequence 1.
+        if cfg.first_seq > s.index.last { s.drop_all(cfg.first_seq) } else { let _ = s.purge("", cfg.first_seq, 0)? }
+        s.commit(true)?
+        s.gone.clear()
+    }
+    s
+}
+
+priv fn Store.take_slot(mut s: Store, move g: Segment) -> u32 {
+    if s.free_slots.try_pop() is .Some(slot) {
+        s.segments[slot.to_u64()] = move g
+        return slot
+    }
+    s.segments.push(move g)
+    (s.segments.len() - 1).to_u32()
+}
+
+priv fn Store.active_slot(s: Store) -> u32 { s.order[s.order.len() - 1] }
+
+priv fn Store.path_of(s: Store, number: u64) -> str {
+    let name = std.bytes.Bytes.new()
+    name.push_hex(number, 16, .Lower)
+    name.push_byte('-')
+    name.push_hex(s.salt.to_u64(), 8, .Lower)
+    name.push_str(".seg")
+    std.path.join(s.dir, name.to_str() ?? "")
+}
+
+/// The number and salt in a segment's file name.
+priv fn parse_name(name: str) -> Option<(u64, u32)> {
+    if name.len() != 29 || !name.ends_with(".seg") || name.byte(16) != '-' { return .None }
+    let number: u64 = 0
+    let salt: u64 = 0
+    for i in 0..25 {
+        if i == 16 { continue }
+        let c = name.byte(i)
+        let digit: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { return .None }
+        if i < 16 { number = number << 4 | digit.to_u64() } else { salt = salt << 4 | digit.to_u64() }
+    }
+    .Some((number, salt.to_u32()))
+}
+
+priv fn Store.warn(mut s: Store, text: str) {
+    if s.warnings.len() < 100 { s.warnings.push(text.clone()) }
+}
+
+// Records
+
+priv fn put_message(mut out: std.bytes.Bytes, salt: u32, seq: u64, time: i64, subject: [u8], header: [u8], payload: [u8]) {
+    let at = begin_record(mut out)
+    out.push_u64_le(seq)
+    out.push_u64_le(time.to_u64())
+    out.push_u16_le(subject.len().to_u16())
+    out.push_u32_le(header.len().to_u32())
+    out.push_bytes(subject)
+    out.push_bytes(header)
+    out.push_bytes(payload)
+    seal_record(mut out, at, salt)
+}
+
+/// Starts a record that is not a message; `seal_record` ends it.
+priv fn begin_note(mut out: std.bytes.Bytes, kind: u64, seq: u64, time: i64) -> u64 {
+    let at = begin_record(mut out)
+    out.push_u64_le(kind | (seq & SEQ_MASK))
+    out.push_u64_le(time.to_u64())
+    out.push_u16_le(0)
+    out.push_u32_le(0)
+    at
+}
+
+priv fn put_varint(mut out: std.bytes.Bytes, value: u64) {
+    let v = value
+    while v >= 128 {
+        out.push_byte((v & 127).to_u8() | 128)
+        v >>= 7
+    }
+    out.push_byte(v.to_u8())
+}
+
+priv fn take_varint(buf: [u8], mut at: u64) -> u64 {
+    let v: u64 = 0
+    let shift: u64 = 0
+    while at < buf.len() && shift < 64 {
+        let b = buf[at]
+        at += 1
+        v |= (b & 127).to_u64() << shift
+        if b < 128 { break }
+        shift += 7
+    }
+    v
+}
+
+/// Says that `ranges`, ascending, and all before `first` are gone, and that `last` was used.
+/// `synced` tells how much of the segment was on the disk by then.
+priv fn put_facts(mut out: std.bytes.Bytes, salt: u32, last: u64, last_time: i64, first: u64, synced: u64, ranges: Vec<SeqRange>) {
+    let at = begin_note(mut out, FACTS, last, last_time)
+    out.push_u64_le(first)
+    out.push_u64_le(synced | (last & ~SEQ_MASK))
+    let end: u64 = 0
+    for r in ranges {
+        if r.to < first { continue }
+        put_varint(mut out, r.from - end)
+        put_varint(mut out, r.to - r.from)
+        end = r.to
+    }
+    seal_record(mut out, at, salt)
+}
+
+priv fn put_head(mut out: std.bytes.Bytes, salt: u32, g: Segment, last_time: i64, first: u64) {
+    let at = begin_note(mut out, HEAD, g.base, last_time)
+    out.push_bytes(SEGMENT_MAGIC)
+    out.push_u64_le(g.number | (g.base & ~SEQ_MASK))
+    out.push_u64_le(g.upto)
+    out.push_u64_le(first)
+    seal_record(mut out, at, salt)
+}
+
+/// Adds the ranges of a facts record to `ranges`.
+priv fn read_ranges(record: [u8], mut ranges: Vec<SeqRange>) {
+    let at = MSG_HEAD + 16
+    let end: u64 = 0
+    while at < record.len() {
+        let from = end.saturating_add(take_varint(record, mut at))
+        end = from.saturating_add(take_varint(record, mut at))
+        if from <= LAST_SEQ { push_range(mut ranges, from, std.num.min(end, LAST_SEQ)) }
+    }
+}
+
+priv fn is_message(record: [u8]) -> bool { std.bytes.load_u16_le(record, 26) > 0 }
+
+priv fn is_head(record: [u8]) -> bool {
+    !is_message(record) && record.len() == SEGMENT_HEAD && std.bytes.load_u64_le(record, 10) >= HEAD
+        && std.bytes.eq(record[MSG_HEAD..MSG_HEAD + 8], SEGMENT_MAGIC)
+}
+
+/// The length of the record at `at`, 0 unless it is good and its parts fit in it.
+priv fn whole_record(buf: [u8], at: u64, salt: u32) -> u64 {
+    let len = record_at(buf, at, salt)
+    if len < MSG_HEAD + 1 || len >= RECORD_MAX { return 0 }
+    let subject = std.bytes.load_u16_le(buf, at + 26).to_u64()
+    let needed = if subject > 0 { subject + header_len(buf[at..at + len]) } else { 16 }
+    if MSG_HEAD + needed > len { 0 } else { len }
+}
+
+/// Where the next whole record after `from` starts, or the end of `buf`.
+priv fn next_record(buf: [u8], from: u64, salt: u32) -> u64 {
+    let at = find_record(buf, from + 1, salt)
+    while at < buf.len() && whole_record(buf, at, salt) == 0 { at = find_record(buf, at + 1, salt) }
+    at
+}
+
+/// Sorts the ranges and joins those that touch or overlap.
+priv fn join_ranges(mut ranges: Vec<SeqRange>) {
+    let sorted = true
+    for i in 1..ranges.len() {
+        if ranges[i].from <= ranges[i - 1].to.saturating_add(1) { sorted = false }
+    }
+    if sorted { return }
+    ranges.sort_unstable_by { a, b => a.from.cmp(b.from) }
+    let kept: u64 = 0
+    for i in 1..ranges.len() {
+        if ranges[i].from <= ranges[kept].to.saturating_add(1) {
+            ranges[kept].to = std.num.max(ranges[kept].to, ranges[i].to)
+        } else {
+            kept += 1
+            ranges[kept] = ranges[i]
+        }
+    }
+    ranges.truncate(kept + 1)
+}
+
+/// The length of the header in a message record.
+priv fn header_len(record: [u8]) -> u64 { (std.bytes.load_u32_le(record, 28) & ~OPEN).to_u64() }
+
+priv fn is_open(record: [u8]) -> bool { is_message(record) && std.bytes.load_u32_le(record, 28) & OPEN != 0 }
+
+/// Whether the batch that goes on at `from` has its last record. Only that one names a first sequence.
+priv fn batch_ends(buf: [u8], from: u64, salt: u32) -> bool {
+    let at = from
+    loop {
+        let len = whole_record(buf, at, salt)
+        if len == 0 { return false }
+        let record = buf[at..at + len]
+        if !is_message(record) && !is_head(record) && std.bytes.load_u64_le(record, MSG_HEAD) > 0 { return true }
+        at += len
+    }
+}
+
+/// Marks the first message of the batch that starts at `from`: its last record must follow.
+priv fn open_batch(mut out: std.bytes.Bytes, from: u64, salt: u32) {
+    let at = from
+    while at < out.len() {
+        let len = std.bytes.load_u32_le(out, at + 4).to_u64()
+        if is_message(out.view_range(at, at + len)) {
+            let marked = std.bytes.load_u32_le(out, at + 28) | OPEN
+            out.put_u32_le(at + 28, marked)
+            reseal_record(mut out, at, salt)
+            return
+        }
+        at += len
+    }
+}
+
+priv fn copy_record(record: [u8], mut msg: StoredMsg) {
+    let subject_end = MSG_HEAD + std.bytes.load_u16_le(record, 26).to_u64()
+    let header_end = subject_end + header_len(record)
+    msg.seq = std.bytes.load_u64_le(record, 10)
+    msg.time = std.bytes.load_i64_le(record, 18)
+    msg.subject.clear()
+    msg.subject.push_bytes(record[MSG_HEAD..subject_end])
+    msg.header.clear()
+    msg.header.push_bytes(record[subject_end..header_end])
+    msg.payload.clear()
+    msg.payload.push_bytes(record[header_end..record.len()])
+}
+
+// Recovery
+
+/// What the segments say, on the way to an index.
+priv struct Recovery {
+    dead: Vec<SeqRange> = []
+    /// Everything before it is gone.
+    floor: u64 = 0
+}
+
+priv fn Store.recover(mut s: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let numbers: Vec<u64> = []
+    let salted = false
+    for entry in std.sys.Fs.list(s.dir)? {
+        if parse_name(entry.name) is .Some(id) {
+            if !salted { s.salt = id.1 }
+            salted = true
+            if id.1 == s.salt { numbers.push(id.0) } else { s.warn("${s.dir}: ${entry.name} belongs to another store and is ignored") }
+        } else if entry.name.ends_with(".tmp") {
+            // One that stays is written over or tried again at the next start.
+            let _ = try std.sys.Fs.remove(std.path.join(s.dir, entry.name))
+        }
+    }
+    numbers.sort_u64()
+    let r = Recovery {}
+    let buf = std.bytes.Bytes.new()
+    let covered: u64 = 0
+    // From this one on, files may have an unfinished end: nothing was added to those behind it.
+    let last = numbers.len()
+    while last > 0 {
+        last -= 1
+        if std.sys.Fs.stat(s.path_of(numbers[last]))?.len > SEGMENT_HEAD { break }
+    }
+    for i in 0..numbers.len() {
+        if numbers[i] <= covered {
+            // Taken in by the segment before; the crash came before its removal.
+            s.leftovers.push(numbers[i])
+            continue
+        }
+        covered = s.recover_segment(numbers[i], i >= last, mut buf, mut r)?
+    }
+    s.finish_recovery(mut r)
+    for g in s.segments { s.sealed += g.size }
+    if !s.order.is_empty() { s.sealed -= s.segments[s.active_slot().to_u64()].size }
+    s.mark = Mark { first: s.index.first, last: s.index.last, last_time: s.index.last_time }
+    s.folder_dirty = true
+    if s.order.is_empty() { return s.start_segment()? }
+    // A process killed before it could sync may have left this. From here on it is on the disk.
+    s.flush()?
+    s.sync_names()?
+    s.drop_leftovers()
+    // A damaged file stays as it is.
+    if s.segments[s.active_slot().to_u64()].damaged { s.start_segment()? }
+}
+
+/// Reads one segment and answers the last segment number it stands for. `tears`: its end may be unfinished.
+priv fn Store.recover_segment(mut s: Store, number: u64, tears: bool, mut buf: std.bytes.Bytes, mut r: Recovery) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = s.path_of(number)
+    let fd = std.sys.Fs.open(path, if tears { .ReadWrite } else { .Read })?
+    buf.clear()
+    let got = try read_whole(fd, mut buf)
+    close_file(std.mem.replace(mut s.active, .Some(move fd)))
+    if got is .Err(e) { fail e.clone() }
+
+    let g = Segment { number, upto: number, base: s.index.last + 1, bytes: std.bytes.Bytes.new() }
+    let at: u64 = 0
+    let len = whole_record(buf, 0, s.salt)
+    if len > 0 && is_head(buf.view_range(0, len)) {
+        let base = std.bytes.load_u64_le(buf, 10) & SEQ_MASK | std.bytes.load_u64_le(buf, MSG_HEAD + 8) & ~SEQ_MASK
+        // All before it was used up by the segments in front.
+        g.base = std.num.max(base, g.base)
+        g.upto = std.num.max(number, std.bytes.load_u64_le(buf, MSG_HEAD + 16))
+        r.floor = std.num.max(r.floor, std.bytes.load_u64_le(buf, MSG_HEAD + 24))
+        if g.base > s.index.last + 1 || s.index.last == 0 {
+            s.index.last = std.num.max(s.index.last, g.base - 1)
+            s.index.last_time = std.bytes.load_i64_le(buf, 18)
+        }
+        at = len
+    } else if tears && buf.len() <= SEGMENT_HEAD {
+        // The crash came while it was created: nothing in it was ever promised. If it stays, the
+        // segment that gets this number writes over it.
+        close_file(std.mem.replace(mut s.active, .None))
+        let _ = try std.sys.Fs.remove(path)
+        if !s.order.is_empty() {
+            // The segment before is the last one again. It is whole.
+            let slot = s.active_slot().to_u64()
+            let back = std.sys.Fs.open(s.path_of(s.segments[slot].number), .ReadWrite)?
+            close_file(std.mem.replace(mut s.active, .Some(move back)))
+        }
+        return number
+    }
+    let slot = s.take_slot(move g)
+    s.order.push(slot)
+    while at < buf.len() {
+        len = whole_record(buf, at, s.salt)
+        let half = tears && len > 0 && is_open(buf.view_range(at, at + len)) && !batch_ends(buf, at + len, s.salt)
+        if len > 0 && !(half && s.last_synced(buf, at) <= at) {
+            s.recover_record(buf.view_range(at, at + len), slot, at, mut r)
+            at += len
+            continue
+        }
+        let next = if half { at } else { next_record(buf, at, s.salt) }
+        // Its head was on the disk before anything came behind it.
+        if half || (tears && at > 0 && s.last_synced(buf, next) <= at) {
+            if next < buf.len() && !half {
+                // Not promised to anybody unless the damage has another cause: keep a copy.
+                let copy = "${path}.cut-$at"
+                let _ = try std.sys.Fs.write(copy, buf.view_range(at, buf.len()).to_vec())
+                s.warn("$path: the end is broken after $at of ${buf.len()} bytes; the rest is moved to $copy")
+            } else {
+                s.warn("$path: cut ${buf.len() - at} bytes after $at, an unfinished write")
+            }
+            if s.active is .Some(f) {
+                std.sys.Fs.truncate(f, at)?
+                std.sys.Fs.sync(f, .Stable)?
+            }
+            break
+        }
+        s.warn("$path: DAMAGED, ${next - at} bytes at $at cannot be read")
+        s.segments[slot.to_u64()].damaged = true
+        at = next
+    }
+    s.segments[slot.to_u64()].size = at
+    s.tail_at = at
+    s.written = at
+    s.segments[slot.to_u64()].upto
+}
+
+/// The furthest position known to be on the disk, says any good record from `from` on.
+priv fn Store.last_synced(s: Store, buf: std.bytes.Bytes, from: u64) -> u64 {
+    let best: u64 = 0
+    let at = from
+    while at < buf.len() {
+        let len = whole_record(buf, at, s.salt)
+        if len == 0 {
+            at = next_record(buf, at, s.salt)
+            continue
+        }
+        let record = buf.view_range(at, at + len)
+        if !is_message(record) && !is_head(record) {
+            best = std.num.max(best, std.bytes.load_u64_le(record, MSG_HEAD + 8) & SEQ_MASK)
+        }
+        at += len
+    }
+    best
+}
+
+priv fn Store.recover_record(mut s: Store, record: [u8], slot: u32, at: u64, mut r: Recovery) {
+    let seq = std.bytes.load_u64_le(record, 10)
+    let time = std.bytes.load_i64_le(record, 18)
+    if is_head(record) { return }
+    if !is_message(record) {
+        let last = std.num.min(seq & SEQ_MASK | std.bytes.load_u64_le(record, MSG_HEAD + 8) & ~SEQ_MASK, LAST_SEQ)
+        if last >= s.index.last {
+            s.index.last = last
+            s.index.last_time = time
+        }
+        r.floor = std.num.max(r.floor, std.bytes.load_u64_le(record, MSG_HEAD))
+        read_ranges(record, mut r.dead)
+        return
+    }
+    if seq == 0 || seq > LAST_SEQ || at > 0xffff_ffff {
+        s.warn("${s.dir}: DAMAGED, message $seq at $at cannot be there; it is left out")
+        return
+    }
+    if seq <= s.index.last && s.index.get(seq).is_some() {
+        s.warn("${s.dir}: message $seq is there twice; the first one counts")
+        return
+    }
+    let subject_end = MSG_HEAD + std.bytes.load_u16_le(record, 26).to_u64()
+    let size = record.len().to_u32() | (if header_len(record) > 0 { HAS_HEADER } else { 0 })
+    let _ = s.index.append(seq, record[MSG_HEAD..subject_end], Entry { time, at: at.to_u32(), size, segment: slot })
+}
+
+/// Takes the removed messages out and looks for lost ones.
+priv fn Store.finish_recovery(mut s: Store, mut r: Recovery) {
+    let seq = s.index.next_live(0)
+    while seq != 0 && seq < r.floor {
+        let _ = s.index.remove(seq)
+        seq = s.index.next_live(seq + 1)
+    }
+    join_ranges(mut r.dead)
+    // What is gone was used.
+    if r.dead.len() > 0 { s.index.last = std.num.max(s.index.last, r.dead[r.dead.len() - 1].to) }
+    for d in r.dead {
+        seq = s.index.next_live(d.from)
+        while seq != 0 && seq <= d.to {
+            let _ = s.index.remove(seq)
+            seq = s.index.next_live(seq + 1)
+        }
+    }
+    s.index.settle()
+    if s.index.messages == 0 {
+        s.index.first = std.num.max(r.floor, if s.index.last == 0 { 0 } else { s.index.last + 1 })
+        if s.index.first > s.index.last + 1 { s.index.last = s.index.first - 1 }
+    } else {
+        s.index.first = s.index.next_live(0)
+    }
+    s.report_lost(r)
+}
+
+/// Warns of sequences that are neither there nor known to be removed.
+priv fn Store.report_lost(mut s: Store, r: Recovery) {
+    // Below the floor all is gone; the floor itself is a message, or the end.
+    let from = std.num.max(r.floor, 1)
+    if from > s.index.last { return }
+    let known = s.index.messages
+    for d in r.dead {
+        if d.to >= from { known += std.num.min(d.to, s.index.last) + 1 - std.num.max(d.from, from) }
+    }
+    if known >= s.index.last - from + 1 { return }
+    let lost: Vec<SeqRange> = []
+    let at = from
+    let d: u64 = 0
+    while at <= s.index.last {
+        while d < r.dead.len() && r.dead[d].to < at { d += 1 }
+        if d < r.dead.len() && r.dead[d].from <= at {
+            at = r.dead[d].to + 1
+            continue
+        }
+        let live = s.index.next_live(at)
+        if live == at {
+            at += 1
+            continue
+        }
+        let end = if live == 0 { s.index.last } else { live - 1 }
+        if d < r.dead.len() { end = std.num.min(end, r.dead[d].from - 1) }
+        lost.push(SeqRange { from: at, to: end })
+        at = end + 1
+    }
+    for l in lost {
+        s.warn("${s.dir}: DAMAGED, messages ${l.from} to ${l.to} are lost")
+        // From now on they count as removed.
+        push_range(mut s.dead, l.from, l.to)
+    }
+}
+
+// Segments
+
+/// Creates the next segment and makes it the active one. The active one must be on the disk already.
+/// When it fails the store can go on, with whichever is active.
+priv fn Store.start_segment(mut s: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before = if s.order.is_empty() { 0 } else { s.segments[s.active_slot().to_u64()].upto }
+    if before == std.u64.MAX { fail std.sys.io(.Invalid, s.path_of(before)) }
+    // Files must not get to the disk in another order than they were made.
+    if before > 0 && s.storage == .File { s.sync_names()? }
+    let number = before + 1
+    let g = Segment { number, upto: number, base: s.index.last + 1, bytes: std.bytes.Bytes.new() }
+    if s.storage == .Memory {
+        let old = s.active_slot().to_u64()
+        s.segments[old].bytes = std.mem.take(mut s.tail)
+    } else {
+        let head = std.bytes.Bytes.new()
+        put_head(mut head, s.salt, g, s.index.last_time, s.index.first)
+        g.size = head.len()
+        let path = s.path_of(number)
+        let made = try create_file(path, head)
+        match move made {
+            .Ok(fd) => { close_file(std.mem.replace(mut s.active, .Some(move fd))) }
+            .Err(e) => {
+                let _ = try std.sys.Fs.remove(path)
+                fail e
+            }
+        }
+        s.folder_dirty = true
+        s.tail.clear()
+        s.before.clear()
+    }
+    s.tail_at = g.size
+    s.written = g.size
+    s.synced = g.size
+    s.marked = g.size
+    let slot = s.take_slot(move g)
+    s.order.push(slot)
+    if s.storage == .File { s.sync_names()? }
+}
+
+priv fn Store.sync_names(mut s: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.folder_dirty { sync_folder(s.dir)? }
+    s.folder_dirty = false
+}
+
+priv fn Store.live_in(s: Store, slot: u32) -> SegmentUse {
+    if slot < s.index.usage.len() { s.index.usage[slot.to_u64()] } else { SegmentUse {} }
+}
+
+/// Removes the files that are not needed any more. Those that somebody holds open stay for now.
+priv fn Store.drop_leftovers(mut s: Store) needs { std.sys.Fs } {
+    if s.folder_dirty { return }
+    let numbers = std.mem.take(mut s.leftovers)
+    for number in numbers {
+        let removed = try std.sys.Fs.remove(s.path_of(number))
+        if removed is .Err(e) && !(e.kind is .NotFound) {
+            s.leftovers.push(number)
+            if s.leftovers.len() > s.stuck { s.warn("a file that is not needed any more cannot be removed yet: ${std.text.show(e)}") }
+        }
+    }
+    s.stuck = s.leftovers.len()
+}
+
+/// Deletes the segments in front that hold nothing any more, and rewrites runs of mostly
+/// useless ones. Everything is committed and on the disk when it is called. What fails is left
+/// for the next time.
+priv fn Store.tidy(mut s: Store) needs { std.sys.Fs } {
+    while s.order.len() > 1 && s.segments[s.order[1].to_u64()].base <= s.index.first {
+        let slot = s.order[0]
+        s.release(slot)
+        s.order.drop_front(1)
+        if s.storage == .File { s.leftovers.push(s.segments[slot.to_u64()].number) }
+        s.segments[slot.to_u64()] = Segment { bytes: std.bytes.Bytes.new() }
+        s.free_slots.push(slot)
+    }
+    let budget = s.segment_max
+    let i: u64 = 0
+    while i + 1 < s.order.len() {
+        let end = i
+        let live: u64 = 0
+        let size: u64 = 0
+        while end + 1 < s.order.len() {
+            let g = s.order[end].to_u64()
+            let here = s.live_in(s.order[end]).bytes
+            let poor = here * 2 < s.segments[g].size || s.segments[g].size < s.segment_max / 8
+            if !poor || s.segments[g].damaged || live + here > budget { break }
+            live += here
+            size += s.segments[g].size
+            end += 1
+        }
+        if size - live >= s.segment_max / 4 || end - i >= 8 {
+            let done = try s.rewrite(i, end)
+            if done is .Err(e) { s.warn("${s.dir}: ${std.text.show(e)}") }
+            budget -= std.num.min(live, budget)
+            i = if done.is_ok() { i + 1 } else { end }
+        } else {
+            i = std.num.max(end, i + 1)
+        }
+    }
+    if s.storage == .File { s.drop_leftovers() }
+    s.sealed = 0
+    s.garbage_left = 0
+    for slot in s.order {
+        s.sealed += s.segments[slot.to_u64()].size
+        s.garbage_left += s.segments[slot.to_u64()].size - s.live_in(slot).bytes
+    }
+    s.sealed -= s.segments[s.active_slot().to_u64()].size
+}
+
+/// Closes the files and drops the windows of a segment about to go.
+priv fn Store.release(mut s: Store, slot: u32) needs { std.sys.Fs } {
+    s.windows.retain { w => w.slot != slot }
+    let i: u64 = 0
+    while i < s.readers.len_linear() {
+        if s.readers[i].slot == slot { s.close_reader(i) } else { i += 1 }
+    }
+}
+
+priv fn Store.close_reader(mut s: Store, i: u64) needs { std.sys.Fs } {
+    s.readers.swap(i, s.readers.len_linear() - 1)
+    if (try s.readers.pop_linear()) is .Ok(r) {
+        let Reader { fd, .. } = move r
+        close_file(.Some(move fd))
+    }
+}
+
+/// Puts what is still needed of segments `order[from..end]` into one new segment in their place.
+/// When it fails they stay as they are.
+priv fn Store.rewrite(mut s: Store, from: u64, end: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first = s.order[from].to_u64()
+    let last = s.order[end - 1].to_u64()
+    let g = Segment { number: s.segments[first].number, upto: s.segments[last].upto, base: s.segments[first].base, bytes: std.bytes.Bytes.new() }
+    let out = std.bytes.Bytes.new()
+    if s.storage == .File { put_head(mut out, s.salt, g, 0, 0) }
+    let places: Vec<(u64, u32)> = []
+    let dead: Vec<SeqRange> = []
+    for i in from..end {
+        let slot = s.order[i]
+        let content = if s.storage == .Memory { std.mem.take(mut s.segments[slot.to_u64()].bytes) } else { s.read_segment(slot)? }
+        let good = s.copy_live(content, slot, mut out, mut places, mut dead)
+        if s.storage == .Memory {
+            s.segments[slot.to_u64()].bytes = move content
+        } else if !good {
+            s.segments[slot.to_u64()].damaged = true
+            s.warn("${s.path_of(s.segments[slot.to_u64()].number)}: DAMAGED, found while rewriting it; left as it is")
+            return
+        }
+    }
+    join_ranges(mut dead)
+    if dead.len() > 0 { put_facts(mut out, s.salt, 0, 0, 0, 0, dead) }
+    g.size = out.len()
+    if s.storage == .File {
+        let path = s.path_of(g.number)
+        let temp = "$path.tmp"
+        let made = try create_file(temp, out)
+        match move made {
+            .Ok(fd) => { close_file(.Some(move fd)) }
+            .Err(e) => {
+                let _ = try std.sys.Fs.remove(temp)
+                fail e
+            }
+        }
+        s.release(s.order[from])
+        let renamed = try std.sys.Fs.rename(temp, path)
+        if renamed is .Err(e) {
+            // It may have happened all the same.
+            let undone = std.sys.Fs.exists(temp) catch { _ => false }
+            let _ = try std.sys.Fs.remove(temp)
+            if undone { fail e.clone() }
+            let there = try std.sys.Fs.read(path)
+            if there is .Ok(bytes) && !std.bytes.eq(bytes, out) { fail e.clone() }
+            if there.is_err() {
+                // Nobody knows where its messages lie now. The next start will.
+                s.failed = true
+                fail e.clone()
+            }
+        }
+        s.folder_dirty = true
+        // The segments it took in stay until its name is on the disk.
+        let _ = try s.sync_names()
+    } else {
+        g.bytes = move out
+    }
+    let slot = s.take_slot(move g)
+    for p in places { s.index.relocate(p.0, slot, p.1) }
+    for i in from..end {
+        let old = s.order[i]
+        s.release(old)
+        if s.storage == .File && i > from { s.leftovers.push(s.segments[old.to_u64()].number) }
+        s.segments[old.to_u64()] = Segment { bytes: std.bytes.Bytes.new() }
+        s.free_slots.push(old)
+    }
+    s.order[from] = slot
+    for _ in from + 1..end { s.order.remove_copy(from + 1) ?? 0 }
+}
+
+priv fn Store.read_segment(mut s: Store, slot: u32) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let i = s.reader_for(slot)?
+    read_whole(s.readers.view_linear()[i].fd, mut out)?
+    out
+}
+
+/// Copies the live messages of a segment to `out`, and what it says is gone to `dead`. False when
+/// some of it is damaged.
+priv fn Store.copy_live(s: Store, content: std.bytes.Bytes, slot: u32, mut out: std.bytes.Bytes, mut places: Vec<(u64, u32)>, mut dead: Vec<SeqRange>) -> bool {
+    let at: u64 = 0
+    while at < content.len() {
+        let len = whole_record(content, at, s.salt)
+        if len == 0 { return false }
+        let record = content.view_range(at, at + len)
+        let seq = std.bytes.load_u64_le(record, 10)
+        if is_message(record) {
+            if s.index.get(seq) is .Some(e) && e.segment == slot && e.at == at {
+                let to = out.len()
+                places.push((seq, to.to_u32()))
+                out.push_bytes(record)
+                if is_open(record) {
+                    out.put_u32_le(to + 28, header_len(record).to_u32())
+                    reseal_record(mut out, to, s.salt)
+                }
+            }
+        } else if !is_head(record) {
+            let ranges: Vec<SeqRange> = []
+            read_ranges(record, mut ranges)
+            for r in ranges {
+                if r.to < s.index.first || s.index.next_live(r.from) == r.from { continue }
+                // As wide as it has become since: neighbours share one range then.
+                let next = s.index.next_live(r.to)
+                push_range(mut dead, s.index.prev_live(r.from) + 1, if next == 0 { s.index.last } else { next - 1 })
+            }
+        }
+        at += len
+    }
+    true
+}
+
+// Changes
+
+/// Adds a message under the next sequence. Limits are left to `enforce`, writing to `commit`. It fails,
+/// and changes nothing, when the message is too large, has no subject, or no sequence is left.
+pub fn Store.append(mut s: Store, subject: [u8], header: [u8], payload: [u8], time: i64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.check_open()?
+    let len = MSG_HEAD + subject.len() + header.len() + payload.len()
+    let at = s.tail_at + s.tail.len()
+    if subject.len() == 0 || subject.len() > 0xffff || len >= RECORD_MAX || at + len > 0xffff_ffff {
+        fail std.sys.io(.Invalid, "message of $len bytes")
+    }
+    s.check_left()?
+    let seq = s.index.last + 1
+    put_message(mut s.tail, s.salt, seq, time, subject, header, payload)
+    let size = len.to_u32() | (if header.len() > 0 { HAS_HEADER } else { 0 })
+    let entry = Entry { time, at: at.to_u32(), size, segment: s.active_slot() }
+    let count = s.index.append(seq, subject, entry)
+    if s.per_subject > 0 && count > s.per_subject.to_u64() && s.index.get(seq) is .Some(e) { s.over.push(e.subject) }
+    seq
+}
+
+priv fn Store.check_left(s: Store) fails { std.sys.IoError } {
+    if s.index.last >= LAST_SEQ { fail std.sys.io(.Invalid, "no sequence is left") }
+}
+
+/// Uses up a sequence without a message. It fails when none is left.
+pub fn Store.skip(mut s: Store, time: i64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.check_open()?
+    s.check_left()?
+    s.index.last += 1
+    s.index.last_time = time
+    if s.index.messages == 0 { s.index.first = s.index.last + 1 }
+    s.note_unused(s.index.last, s.index.last)
+    s.index.last
+}
+
+/// Writes down at once that these sequences hold no message: when only a part of the batch
+/// gets to the disk, a gap before a later message must not look like a loss.
+priv fn Store.note_unused(mut s: Store, from: u64, to: u64) {
+    s.moved = true
+    if s.storage == .Memory { return }
+    let ranges: Vec<SeqRange> = [SeqRange { from, to }]
+    put_facts(mut s.tail, s.salt, to, s.index.last_time, 0, 0, ranges)
+}
+
+priv fn Store.check_open(s: Store) fails { std.sys.IoError } {
+    if s.failed { fail std.sys.io(.Other { code: std.os.EIO }, s.dir) }
+}
+
+/// Whether the store refuses all writes until it is opened again.
+pub fn Store.broken(s: Store) -> bool { s.failed }
+
+/// Once it returns, everything before it survives the end of the process, and a power loss too with
+/// `sync`. When it fails, all changes since the last good commit are undone. After a failed write the
+/// store goes on, after a failed sync it is `broken`.
+pub fn Store.commit(mut s: Store, sync: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.check_open()?
+    if s.storage == .File {
+        let done = try s.write_out(sync)
+        if done is .Err(e) {
+            s.roll_back()
+            fail e.clone()
+        }
+    }
+    s.accept()
+    let active = s.active_slot().to_u64()
+    let end = s.tail_at + s.tail.len()
+    s.segments[active].size = end
+    if (end >= s.segment_max || s.wasteful()) && end >= s.retry_at {
+        // Housekeeping: what is committed stays so when it fails, and a later commit tries again.
+        let kept = try s.turn_over()
+        s.retry_at = 0
+        if kept is .Err(e) {
+            s.retry_at = s.written + s.segment_max / 16
+            s.warn("${s.dir}: ${std.text.show(e)}")
+        }
+    } else if s.storage == .File && s.tail.len() >= TAIL_KEPT {
+        std.mem.swap(mut s.before, mut s.tail)
+        s.before_at = s.tail_at
+        s.tail_at = end
+        if s.tail.cap() > 8 * TAIL_KEPT { s.tail = std.bytes.Bytes.new() } else { s.tail.clear() }
+    }
+}
+
+/// Whether enough of the segments is useless to give it back at once.
+priv fn Store.wasteful(s: Store) -> bool {
+    let all = s.sealed + s.segments[s.active_slot().to_u64()].size
+    all > s.segment_max + s.garbage_left + 2 * s.index.bytes
+}
+
+priv fn Store.turn_over(mut s: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.storage == .File && s.synced < s.written { s.flush()? }
+    s.start_segment()?
+    s.tidy()
+}
+
+priv fn Store.flush(mut s: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(fd) = s.active else { return }
+    let flushed = try std.sys.Fs.sync(fd, .Stable)
+    if flushed is .Err(e) {
+        // What the system does with the data now is unknown.
+        s.failed = true
+        fail e.clone()
+    }
+    s.synced = s.written
+}
+
+priv fn Store.write_out(mut s: Store, sync: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let from = s.written - s.tail_at
+    let news = s.moved || s.dead.len() > 0
+    // The mark tells synced data that got damaged from data that never got to the disk.
+    if news || (s.tail.len() > from && s.synced > s.marked) {
+        join_ranges(mut s.dead)
+        if news { open_batch(mut s.tail, from, s.salt) }
+        put_facts(mut s.tail, s.salt, s.index.last, s.index.last_time, s.index.first, s.synced, s.dead)
+    }
+    if s.tail.len() > from {
+        let .Some(fd) = s.active else { fail std.sys.io(.Invalid, s.dir) }
+        let wrote = try std.sys.Fs.write_at(fd, s.written, s.tail.view_range(from, s.tail.len()))
+        if wrote is .Err(e) {
+            // Half a batch must not stay behind the next one.
+            if (try std.sys.Fs.truncate(fd, s.written)).is_err() { s.failed = true }
+            fail e.clone()
+        }
+        s.written += s.tail.len() - from
+        s.marked = s.synced
+    }
+    if s.synced < s.written && (sync || s.written - s.synced >= s.unsynced_max) { s.flush()? }
+    if sync {
+        let named = try s.sync_names()
+        if named is .Err(e) {
+            s.failed = true
+            fail e.clone()
+        }
+    }
+}
+
+/// The changes since the last commit are final.
+priv fn Store.accept(mut s: Store) {
+    s.saved = .None
+    s.index.settle()
+    if s.undo.cap() > 65_536 { s.undo = [] } else { s.undo.clear() }
+    s.dead.clear()
+    s.moved = false
+    join_ranges(mut s.gone_now)
+    for r in s.gone_now { push_range(mut s.gone, r.from, r.to) }
+    s.gone_now.clear()
+    s.mark = Mark { first: s.index.first, last: s.index.last, last_time: s.index.last_time }
+}
+
+/// Undoes the changes since the last commit.
+priv fn Store.roll_back(mut s: Store) {
+    if std.mem.replace(mut s.saved, .None) is .Some(old) { s.index = old }
+    let seq = s.index.next_live(s.mark.last + 1)
+    while seq != 0 {
+        let _ = s.index.remove(seq)
+        seq = s.index.next_live(seq + 1)
+    }
+    let i = s.undo.len()
+    while i > 0 {
+        i -= 1
+        if s.undo[i].seq <= s.mark.last { s.index.restore(s.undo[i].seq, s.undo[i].entry) }
+    }
+    s.undo.clear()
+    s.index.first = s.mark.first
+    s.index.last = s.mark.last
+    s.index.last_time = s.mark.last_time
+    s.index.forget_searches()
+    s.dead.clear()
+    s.moved = false
+    s.gone_now.clear()
+    let end = s.segments[s.active_slot().to_u64()].size
+    s.tail.truncate(end - s.tail_at)
+}
+
+priv fn Store.drop_message(mut s: Store, seq: u64) -> bool {
+    let .Some(entry) = s.index.remove(seq) else { return false }
+    if s.storage == .File {
+        if s.saved is .None { s.undo.push(Removed { seq, entry }) }
+        push_range(mut s.dead, seq, seq)
+    }
+    s.note_gone(seq, seq)
+    true
+}
+
+/// In memory a removal is final at once, in files once it is committed.
+priv fn Store.note_gone(mut s: Store, from: u64, to: u64) {
+    if s.storage == .Memory { push_range(mut s.gone, from, to) } else { push_range(mut s.gone_now, from, to) }
+}
+
+/// Removes everything. The next message gets sequence `next`, or a later one.
+priv fn Store.drop_all(mut s: Store, next: u64) {
+    let time = s.index.last_time
+    let last = s.index.last
+    if s.index.messages > 0 {
+        s.note_gone(s.index.first, s.index.last)
+        s.clock += 1
+        let old = std.mem.replace(mut s.index, MsgIndex.new(s.storage, std.hash.mix64(s.salt.to_u64() ^ s.clock ^ time.to_u64())))
+        if s.storage == .File && s.saved is .None { s.saved = .Some(move old) }
+    }
+    s.over.clear()
+    s.moved = true
+    s.index.last_time = time
+    if next > last + 1 { s.note_unused(last + 1, next - 1) }
+    s.index.first = next
+    s.index.last = next - 1
+}
+
+pub fn Store.remove(mut s: Store, seq: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.check_open()?
+    s.drop_message(seq)
+}
+
+/// Removes what the limits of `cfg` do not allow, oldest first. `discard: new` leaves
+/// `max_msgs` and `max_bytes` to whoever appends. Answers whether anything was removed.
+pub fn Store.enforce(mut s: Store, cfg: StreamConfig, wall: i64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.check_open()?
+    let before = s.index.messages
+    let per_subject = cfg.max_msgs_per_subject
+    if per_subject != s.per_subject {
+        if per_subject > 0 && (s.per_subject <= 0 || per_subject < s.per_subject) { s.over = s.index.matching([]) }
+        s.per_subject = per_subject
+    }
+    if per_subject > 0 {
+        for i in 0..s.over.len() {
+            let (first, count) = s.index.subject_first(s.over[i])
+            while count > per_subject.to_u64() {
+                let _ = s.drop_message(first)
+                let (f, c) = s.index.subject_first(s.over[i])
+                first = f
+                count = c
+            }
+        }
+    }
+    s.over.clear()
+    if cfg.discard == .Old {
+        if cfg.max_msgs > 0 {
+            while s.index.messages > cfg.max_msgs.to_u64() { let _ = s.drop_message(s.index.first) }
+        }
+        if cfg.max_bytes > 0 {
+            while s.index.bytes > cfg.max_bytes.to_u64() { let _ = s.drop_message(s.index.first) }
+        }
+    }
+    if cfg.max_age_ns > 0 {
+        while s.next_expiry(cfg) is .Some(at) && at <= wall { let _ = s.drop_message(s.index.first) }
+    }
+    s.index.messages < before
+}
+
+/// Removes the messages under `filter` (all when empty), only those before `before_seq` unless that
+/// is 0, and all but the last `keep` of them. As in the Go server, `keep` is ignored when `before_seq`
+/// is given without a filter, and purging all before a sequence not reached yet moves the stream there.
+pub fn Store.purge(mut s: Store, filter: str, before_seq: u64, keep: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.check_open()?
+    if before_seq == 1 { return 0 }
+    let before = s.index.messages
+    if filter.len() == 0 || filter == ">" {
+        if before_seq > s.index.last {
+            s.drop_all(before_seq)
+            return before
+        }
+        if before_seq == 0 && keep == 0 {
+            s.drop_all(s.index.last + 1)
+            return before
+        }
+        if before_seq == 0 {
+            while s.index.messages > keep { let _ = s.drop_message(s.index.first) }
+        } else {
+            while s.index.messages > 0 && s.index.first < before_seq { let _ = s.drop_message(s.index.first) }
+        }
+        return before - s.index.messages
+    }
+    let filters: Vec<str> = [filter.clone()]
+    let total = s.index.pending(filters, 0, false)
+    if keep >= total { return 0 }
+    let left = total - keep
+    let at = s.index.next_match(filters, 1)
+    while left > 0 && at != 0 && (before_seq == 0 || at < before_seq) {
+        let _ = s.drop_message(at)
+        left -= 1
+        at = s.index.next_match(filters, at + 1)
+    }
+    before - s.index.messages
+}
+
+// Reading
+
+/// Reads message `seq`. False when there is none, or when it cannot be read: then `read_errors` grew.
+pub fn Store.load(mut s: Store, seq: u64, mut msg: StoredMsg) -> bool needs { std.sys.Fs } {
+    let .Some(e) = s.index.get(seq) else { return false }
+    let at = e.at.to_u64()
+    let end = at + e.record_len()
+    if e.segment == s.active_slot() {
+        if at >= s.tail_at {
+            copy_record(s.tail.view_range(at - s.tail_at, end - s.tail_at), mut msg)
+            return true
+        }
+        if at >= s.before_at && end - s.before_at <= s.before.len() {
+            copy_record(s.before.view_range(at - s.before_at, end - s.before_at), mut msg)
+            return true
+        }
+    }
+    if s.storage == .Memory {
+        copy_record(s.segments[e.segment.to_u64()].bytes.view_range(at, end), mut msg)
+        return true
+    }
+    let found = try s.window_for(e.segment, at, end)
+    match found {
+        .Ok(w) => {
+            let from = s.windows[w].from
+            let record = s.windows[w].bytes.view_range(at - from, end - from)
+            if whole_record(record, 0, s.salt) == record.len() && is_message(record) && std.bytes.load_u64_le(record, 10) == seq {
+                copy_record(record, mut msg)
+                return true
+            }
+            s.windows.swap_remove(w) ?? { return false }
+            s.warn("${s.dir}: DAMAGED, message $seq cannot be read")
+        }
+        .Err(e) => s.warn("${s.dir}: message $seq cannot be read: ${std.text.show(e)}")
+    }
+    s.read_errors += 1
+    false
+}
+
+/// The window that holds bytes `at..end` of a segment file, read if needed.
+priv fn Store.window_for(mut s: Store, slot: u32, at: u64, end: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.clock += 1
+    let oldest: u64 = 0
+    let ahead = false
+    for i in 0..s.windows.len() {
+        let w_end = s.windows[i].from + s.windows[i].bytes.len()
+        if s.windows[i].slot == slot && at >= s.windows[i].from {
+            if end <= w_end {
+                s.windows[i].used = s.clock
+                return i
+            }
+            if at <= w_end + READ_LEAST {
+                // Somebody reads on from here.
+                oldest = i
+                ahead = true
+                break
+            }
+        }
+        if s.windows[i].used < s.windows[oldest].used { oldest = i }
+    }
+    if !ahead && s.windows.len() < WINDOWS_MAX {
+        oldest = s.windows.len()
+        s.windows.push(Window { slot, from: 0, bytes: std.bytes.Bytes.new(), used: 0 })
+    }
+    s.windows[oldest].slot = slot
+    s.windows[oldest].from = at
+    s.windows[oldest].bytes.clear()
+    s.windows[oldest].used = s.clock
+    let size = if slot == s.active_slot() { s.written } else { s.segments[slot.to_u64()].size }
+    // The start of a segment is where a reader of the one before goes on.
+    let least = if ahead || at < READ_LEAST { READ_AHEAD } else { READ_LEAST }
+    let want = std.num.min(std.num.max(end - at, least), size - at)
+    let reader = if slot == s.active_slot() { 0 } else { s.reader_for(slot)? }
+    while s.windows[oldest].bytes.len() < want {
+        let have = s.windows[oldest].bytes.len()
+        let n = if slot == s.active_slot() {
+            let .Some(fd) = s.active else { fail std.sys.io(.Invalid, s.dir) }
+            std.sys.Fs.read_at(fd, at + have, want - have, mut s.windows[oldest].bytes)?
+        } else {
+            std.sys.Fs.read_at(s.readers.view_linear()[reader].fd, at + have, want - have, mut s.windows[oldest].bytes)?
+        }
+        if n == 0 { fail std.sys.io(.UnexpectedEof, s.dir) }
+    }
+    oldest
+}
+
+/// The position in `readers` of the open file of a segment.
+priv fn Store.reader_for(mut s: Store, slot: u32) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.clock += 1
+    let oldest: u64 = 0
+    for i in 0..s.readers.len_linear() {
+        if s.readers[i].slot == slot {
+            s.readers[i].used = s.clock
+            return i
+        }
+        if s.readers[i].used < s.readers[oldest].used { oldest = i }
+    }
+    if s.readers.len_linear() >= READERS_MAX { s.close_reader(oldest) }
+    let fd = std.sys.Fs.open(s.path_of(s.segments[slot.to_u64()].number), .Read)?
+    s.readers.push_linear(Reader { slot, fd: move fd, used: s.clock })
+    s.readers.len_linear() - 1
+}
+
+/// Reads the first message at or after `from` whose subject some filter names; no filter names all.
+/// `None` also when that message cannot be read: then `read_errors` grew.
+pub fn Store.next(mut s: Store, filters: [str], from: u64, mut msg: StoredMsg) -> Option<u64> needs { std.sys.Fs } {
+    let seq = s.index.next_match(filters, from)
+    if seq != 0 && s.load(seq, mut msg) { .Some(seq) } else { .None }
+}
+
+/// As `next`, without reading the message.
+pub fn Store.next_seq(mut s: Store, filters: [str], from: u64) -> Option<u64> { some_seq(s.index.next_match(filters, from)) }
+
+priv fn some_seq(seq: u64) -> Option<u64> { if seq == 0 { .None } else { .Some(seq) } }
+
+/// The last message of a subject without wildcards.
+pub fn Store.last_seq_of(s: Store, subject: [u8]) -> Option<u64> { s.index.last_of(subject) }
+
+/// The last matching message at or before `upto`.
+pub fn Store.last_matching(s: Store, filter: str, upto: u64) -> Option<u64> { some_seq(s.index.last_matching(filter, upto)) }
+
+/// The last message at or before `upto` of each matching subject, ascending.
+pub fn Store.last_seqs(s: Store, filters: [str], upto: u64) -> Vec<u64> { s.index.last_seqs(filters, upto) }
+
+pub fn Store.count_of(s: Store, subject: [u8]) -> u64 { s.index.count_of(subject) }
+
+pub fn Store.subjects(s: Store, filter: str) -> Vec<(str, u64)> { s.index.subject_counts(filter) }
+
+/// How many messages at or after `from` match, or with `last_per_subject`, how many subjects have
+/// their last message there.
+pub fn Store.pending(s: Store, filters: [str], from: u64, last_per_subject: bool) -> u64 {
+    s.index.pending(filters, from, last_per_subject)
+}
+
+/// The first message stored at or after `time`, or the sequence after the last.
+pub fn Store.seq_at(s: Store, time: i64) -> u64 { s.index.seq_at(time) }
+
+pub fn Store.exists(s: Store, seq: u64) -> bool { s.index.get(seq).is_some() }
+
+/// The subject of message `seq`, empty if there is none.
+pub fn Store.subject_of(s: Store, seq: u64) -> [u8] { s.index.subject_of(seq) }
+
+/// When the oldest message reaches the maximum age; `None` too when the clock never gets there.
+pub fn Store.next_expiry(s: Store, cfg: StreamConfig) -> Option<i64> {
+    if cfg.max_age_ns <= 0 || s.index.messages == 0 { return .None }
+    let at = s.index.first_time().saturating_add(cfg.max_age_ns)
+    if at == std.i64.MAX { .None } else { .Some(at) }
+}
+
+pub fn Store.state(s: Store) -> StreamState { s.index.state() }
+
+/// The removed sequences between the first message and the last sequence.
+pub fn Store.deleted(s: Store) -> Vec<u64> { s.index.deleted() }
+
+/// What was removed since the last call, by any means. Call it after `commit`: files give nothing before.
+pub fn Store.take_gone(mut s: Store) -> Vec<SeqRange> {
+    let gone = std.mem.take(mut s.gone)
+    join_ranges(mut gone)
+    gone
+}
+
+/// What went wrong without stopping the store, for the log.
+pub fn Store.take_warnings(mut s: Store) -> Vec<str> { std.mem.take(mut s.warnings) }
+
+/// Adapts to new settings of the stream. `enforce` applies the limits.
+pub fn Store.reconfigure(mut s: Store, cfg: StreamConfig) { s.segment_max = segment_max_for(cfg) }
+
+/// Removes the store and its directory.
+pub fn Store.delete(move s: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = if s.storage == .File { s.dir.clone() } else { "" }
+    s.finish()
+    if dir.len() > 0 { std.sys.Fs.remove_tree(dir)? }
+}
+
+/// Writes and syncs what is waiting, and closes the files.
+pub fn Store.close(move s: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done: Result<(), std.sys.IoError> = if s.failed { .Ok(()) } else { try s.commit(true) }
+    s.finish()
+    done?
+}
+
+/// Closes the files. What was not committed is lost.
+pub fn Store.close_quiet(move s: Store) needs { std.sys.Fs } { s.finish() }
+
+priv fn Store.finish(move s: Store) needs { std.sys.Fs } {
+    let Store { active, readers, .. } = move s
+    close_file(move active)
+    let left = move readers
+    while (try left.pop_linear()) is .Ok(r) {
+        let Reader { fd, .. } = move r
+        close_file(.Some(move fd))
+    }
+    left.drain_with { move r => {
+        let Reader { fd, .. } = move r
+        close_file(.Some(move fd))
+    } }
+}

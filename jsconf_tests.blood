@@ -1,0 +1,611 @@
+/// Tests of jsconf.blood. The answers in the tables are those of the Go server to the same requests.
+namespace nats
+
+priv fn said(e: ApiError) -> str { "${e.code} ${e.err_code} ${e.description}" }
+
+priv fn stream_json(cfg: StreamConfig, dynamic: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    write_stream_config(mut out, cfg, dynamic)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn consumer_json(cfg: ConsumerConfig, dynamic: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    write_consumer_config(mut out, cfg, dynamic)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn new_stream(json: str) -> Result<StreamConfig, str> {
+    match parse_stream_config(json) {
+        .Err(e) => .Err(said(e))
+        .Ok(req) => {
+            if check_stream_create("S", mut req) is .Err(e) { return .Err(said(e)) }
+            .Ok(req.cfg)
+        }
+    }
+}
+
+priv fn new_consumer(json: str, stream: StreamConfig) -> Result<ConsumerConfig, str> {
+    match parse_consumer_request(json) {
+        .Err(e) => .Err(said(e))
+        .Ok(req) => {
+            req.cfg.name = "C"
+            if check_consumer(mut req.cfg, stream, req.pedantic) is .Err(e) { return .Err(said(e)) }
+            .Ok(req.cfg)
+        }
+    }
+}
+
+/// The tables have back quotes for quotes and `<d9>` for nine times d.
+priv fn full(cell: str) -> str {
+    let text = cell.replace("`", "\"")
+    for (short, letter, n) in [("<d4096>", "d", 4096u64), ("<d4097>", "d", 4097), ("<m131052>", "m", 131_052), ("<m131072>", "m", 131_072)] {
+        if text.contains(short) { text = text.replace(short, letter.repeat(n)) }
+    }
+    text
+}
+
+/// A body of a consumer request, from its `config` alone where the rest is usual.
+priv fn request(cell: str) -> str {
+    let text = full(cell)
+    if text.starts_with("{\"stream_name\"") { text } else { "{\"stream_name\":\"S\",\"config\":$text}" }
+}
+
+/// An answer without the members that have their usual value.
+priv fn brief(json: str) -> str {
+    let text = json.clone()
+    for (usual, mark) in [("`subjects`:[`S`],", ""), ("`retention`:`limits`,", ""), ("`max_consumers`:-1,", ""), ("`max_msgs`:-1,", ""), ("`max_bytes`:-1,", ""), ("`max_age`:0,", ""), ("`max_msgs_per_subject`:-1,", ""), ("`max_msg_size`:-1,", ""), ("`discard`:`old`,", ""), ("`storage`:`file`,", ""), ("`num_replicas`:1,", ""), ("`duplicate_window`:120000000000,", ""), ("`compression`:`none`,", ""), ("`allow_direct`:false,", ""), ("`mirror_direct`:false,", ""), ("`sealed`:false,", ""), ("`deny_delete`:false,", ""), ("`deny_purge`:false,", ""), ("`allow_rollup_hdrs`:false,", ""), ("`consumer_limits`:{},", ""), ("`allow_msg_ttl`:false,", ""), ("`deliver_policy`:`all`,", ""), ("`ack_policy`:`none`,", ""), ("`max_deliver`:-1,", ""), ("`replay_policy`:`instant`,", ""), ("`max_waiting`:512,", ""), ("`num_replicas`:0,", ""), ("`_nats.level`:`5`,`_nats.req.level`:`0`,`_nats.ver`:`2.16.0`", "~")] { text = text.replace(usual.replace("`", "\""), mark) }
+    text
+}
+
+test "a stream with defaults only" {
+    let .Ok(cfg) = new_stream("{\"name\":\"S\"}") else {
+        assert false
+        return
+    }
+    assert stream_json(cfg, true) == "{\"name\":\"S\",\"subjects\":[\"S\"],\"retention\":\"limits\",\"max_consumers\":-1,\"max_msgs\":-1,\"max_bytes\":-1,\"max_age\":0,\"max_msgs_per_subject\":-1,\"max_msg_size\":-1,\"discard\":\"old\",\"storage\":\"file\",\"num_replicas\":1,\"duplicate_window\":120000000000,\"compression\":\"none\",\"allow_direct\":false,\"mirror_direct\":false,\"sealed\":false,\"deny_delete\":false,\"deny_purge\":false,\"allow_rollup_hdrs\":false,\"consumer_limits\":{},\"allow_msg_ttl\":false,\"metadata\":{\"_nats.level\":\"5\",\"_nats.req.level\":\"0\",\"_nats.ver\":\"2.16.0\"}}"
+}
+
+test "requests to create a stream" {
+    let table: Vec<(str, str)> = [
+        ("{}", "400 10056 stream name in subject does not match request")
+        ("{`name`:`T`}", "400 10056 stream name in subject does not match request")
+        ("[]", "400 10025 invalid JSON: json: cannot unmarshal array into Go value of type server.StreamConfigRequest")
+        ("x", "400 10025 invalid JSON: invalid character 'x' looking for beginning of value at offset 1")
+        ("{`name`:`S`", "400 10025 invalid JSON: unexpected EOF")
+        ("{`NAME`:`S`} {`max_msgs`:4}", "{`name`:`S`,`max_msgs`:4,`metadata`:{~}}")
+        ("{`name`:`S`,`nam`:1}", "400 10025 invalid JSON: json: unknown field `nam`")
+        ("{`name`:`S`,`max_msgs`:`5`}", "400 10025 invalid JSON: json: cannot unmarshal string into Go struct field StreamConfigRequest.max_msgs of type int64")
+        ("{`name`:`S`,`max_msgs`:1.0}", "400 10025 invalid JSON: json: cannot unmarshal number 1.0 into Go struct field StreamConfigRequest.max_msgs of type int64")
+        ("{`name`:`S`,`max_msg_size`:2147483648}", "400 10025 invalid JSON: json: cannot unmarshal number 2147483648 into Go struct field StreamConfigRequest.max_msg_size of type int32")
+        ("{`name`:`S`,`first_seq`:-1}", "400 10025 invalid JSON: json: cannot unmarshal number -1 into Go struct field StreamConfigRequest.first_seq of type uint64")
+        ("{`name`:`S`,`first_seq`:18446744073709551615}", "{`name`:`S`,`first_seq`:18446744073709551615,`metadata`:{~}}")
+        ("{`name`:`S`,`subjects`:[`a`,5]}", "400 10025 invalid JSON: json: cannot unmarshal number into StreamConfigRequest.subjects.1 of type string")
+        ("{`name`:`S`,`subjects`:`a`}", "400 10025 invalid JSON: json: cannot unmarshal string into Go struct field StreamConfigRequest.subjects of type []string")
+        ("{`name`:`S`,`retention`:`Limits`}", "400 10025 invalid JSON: can not unmarshal `\\`Limits\\``")
+        ("{`name`:`S`,`retention`:null}", "400 10025 invalid JSON: can not unmarshal `null`")
+        ("{`name`:`S`,`discard`:`NEW`}", "{`name`:`S`,`discard`:`new`,`metadata`:{~}}")
+        ("{`name`:`S`,`discard`:`x`}", "400 10025 invalid JSON: can not unmarshal `\\`x\\``")
+        ("{`name`:`S`,`storage`:`disk`}", "400 10025 invalid JSON: can not unmarshal `\\`disk\\``")
+        ("{`name`:`S`,`metadata`:{`a`:1}}", "400 10025 invalid JSON: json: cannot unmarshal number into Go struct field StreamConfigRequest.metadata.a of type string")
+        ("{`name`:`S`,`consumer_limits`:{`x`:1}}", "400 10025 invalid JSON: json: unknown field `x`")
+        ("{`name`:`S`,`num_replicas`:-1}", "400 10133 replicas count cannot be negative")
+        ("{`name`:`S`,`sealed`:true}", "500 10052 stream configuration for create can not be sealed")
+        ("{`name`:`S`,`mirror_direct`:true}", "500 10052 stream has no mirror but does have mirror direct")
+        ("{`name`:`S`,`description`:`<d4096>`}", "{`name`:`S`,`description`:`<d4096>`,`metadata`:{~}}")
+        ("{`name`:`S`,`description`:`<d4097>`}", "500 10052 stream description is too long, maximum allowed is 4096")
+        ("{`name`:`S`,`metadata`:{`a`:`<m131052>`}}", "{`name`:`S`,`metadata`:{~,`a`:`<m131052>`}}")
+        ("{`name`:`S`,`metadata`:{`a`:`<m131072>`}}", "500 10052 stream metadata exceeds maximum size of 131072 bytes")
+        ("{`name`:`S`,`max_msgs`:-5}", "{`name`:`S`,`metadata`:{~}}")
+        ("{`name`:`S`,`max_msgs`:0,`max_bytes`:0,`max_consumers`:0,`max_msg_size`:0,`max_msgs_per_subject`:0}", "{`name`:`S`,`metadata`:{~}}")
+        ("{`name`:`S`,`pedantic`:true,`max_msgs`:-2}", "400 10157 pedantic mode: max_msgs must be set to -1")
+        ("{`name`:`S`,`pedantic`:true,`max_msgs_per_subject`:-2}", "400 10157 pedantic mode: max_msgs_per_subject must be set to -1")
+        ("{`name`:`S`,`pedantic`:true,`max_bytes`:-2}", "400 10157 pedantic mode: max_bytes must be set to -1")
+        ("{`name`:`S`,`pedantic`:true,`max_msg_size`:-2}", "400 10157 pedantic mode: max_msg_size must be set to -1")
+        ("{`name`:`S`,`pedantic`:true,`max_consumers`:-2}", "400 10157 pedantic mode: max_consumers must be set to -1")
+        ("{`name`:`S`,`pedantic`:true,`max_msgs`:-1}", "{`name`:`S`,`metadata`:{~}}")
+        ("{`name`:`S`,`max_age`:-1}", "500 10052 max age can not be negative")
+        ("{`name`:`S`,`max_age`:99999999}", "500 10052 max age needs to be >= 100ms")
+        ("{`name`:`S`,`max_age`:100000000}", "{`name`:`S`,`max_age`:100000000,`duplicate_window`:100000000,`metadata`:{~}}")
+        ("{`name`:`S`,`max_age`:60000000000}", "{`name`:`S`,`max_age`:60000000000,`duplicate_window`:60000000000,`metadata`:{~}}")
+        ("{`name`:`S`,`pedantic`:true,`max_age`:60000000000}", "400 10157 pedantic mode: duplicate window cannot be bigger than max age")
+        ("{`name`:`S`,`duplicate_window`:-1}", "500 10052 duplicates window can not be negative")
+        ("{`name`:`S`,`max_age`:1000000000,`duplicate_window`:1000000001}", "500 10052 duplicates window can not be larger then max age")
+        ("{`name`:`S`,`duplicate_window`:99999999}", "500 10052 duplicates window needs to be >= 100ms")
+        ("{`name`:`S`,`duplicate_window`:100000000}", "{`name`:`S`,`duplicate_window`:100000000,`metadata`:{~}}")
+        ("{`name`:`S`,`deny_purge`:true,`allow_rollup_hdrs`:true}", "500 10052 roll-ups require the purge permission")
+        ("{`name`:`S`,`discard_new_per_subject`:true}", "500 10052 discard new per subject requires discard new policy to be set")
+        ("{`name`:`S`,`discard_new_per_subject`:true,`discard`:`new`}", "500 10052 discard new per subject requires max msgs per subject > 0")
+        ("{`name`:`S`,`discard_new_per_subject`:true,`discard`:`new`,`max_msgs_per_subject`:1}", "{`name`:`S`,`max_msgs_per_subject`:1,`discard`:`new`,`discard_new_per_subject`:true,`metadata`:{~}}")
+        ("{`name`:`S`,`subjects`:[]}", "{`name`:`S`,`metadata`:{~}}")
+        ("{`name`:`S`,`subjects`:[`a..b`]}", "500 10052 invalid subject")
+        ("{`name`:`S`,`subjects`:[``]}", "500 10052 invalid subject")
+        ("{`name`:`S`,`subjects`:[`a b`]}", "500 10052 invalid subject")
+        ("{`name`:`S`,`subjects`:[`a`,`a`]}", "500 10052 subject `a` overlaps with `a`")
+        ("{`name`:`S`,`subjects`:[`a.*`,`b`,`a.b`]}", "500 10052 subject `a.*` overlaps with `a.b`")
+        ("{`name`:`S`,`subjects`:[`a.*.c`,`a.b.>`]}", "500 10052 subject `a.*.c` overlaps with `a.b.>`")
+        ("{`name`:`S`,`subjects`:[`a.*`,`a.b.c`,`x>`]}", "{`name`:`S`,`subjects`:[`a.*`,`a.b.c`,`x\\u003e`],`metadata`:{~}}")
+        ("{`name`:`S`,`subjects`:[`>`]}", "500 10052 capturing all subjects requires no-ack to be true")
+        ("{`name`:`S`,`subjects`:[`>`],`no_ack`:true}", "{`name`:`S`,`subjects`:[`\\u003e`],`no_ack`:true,`metadata`:{~}}")
+        ("{`name`:`S`,`subjects`:[`$$JS.API.x`]}", "500 10052 subjects that overlap with jetstream api require no-ack to be true")
+        ("{`name`:`S`,`subjects`:[`$$JS.EVENT.x`]}", "{`name`:`S`,`subjects`:[`$$JS.EVENT.x`],`metadata`:{~}}")
+        ("{`name`:`S`,`subjects`:[`$$JS.EVENT.>`]}", "{`name`:`S`,`subjects`:[`$$JS.EVENT.\\u003e`],`metadata`:{~}}")
+        ("{`name`:`S`,`subjects`:[`$$JS.API.x`],`no_ack`:true}", "{`name`:`S`,`subjects`:[`$$JS.API.x`],`no_ack`:true,`metadata`:{~}}")
+        ("{`name`:`S`,`subjects`:[`*.x`]}", "500 10052 subjects that overlap with jetstream api require no-ack to be true")
+        ("{`name`:`S`,`subjects`:[`$$SYS.x`]}", "500 10052 subjects that overlap with system api require no-ack to be true")
+        ("{`name`:`S`,`subjects`:[`$$SYS.ACCOUNT.x`]}", "{`name`:`S`,`subjects`:[`$$SYS.ACCOUNT.x`],`metadata`:{~}}")
+        ("{`name`:`S`,`subjects`:[`$$NRG.x`]}", "500 10052 subjects that overlap with jetstream api require no-ack to be true")
+        ("{`name`:`S`,`subjects`:[`$$JSC.x`]}", "500 10052 subjects that overlap with jetstream api require no-ack to be true")
+        ("{`name`:`S`,`subjects`:[`$$KV.b.>`],`allow_rollup_hdrs`:true,`deny_delete`:true,`allow_direct`:true,`discard`:`new`}", "{`name`:`S`,`subjects`:[`$$KV.b.\\u003e`],`discard`:`new`,`allow_direct`:true,`deny_delete`:true,`allow_rollup_hdrs`:true,`metadata`:{~}}")
+        ("{`name`:`S`,`subjects`:[`b`,`a.*`,`c`,`a.x`,`b`]}", "500 10052 subject `b` overlaps with `b`")
+        ("{`name`:`S`,`metadata`:{`z`:`1`,`_nats.ver`:`x`,`_nats.level`:`9`,`_nats.req.level`:`7`,`a`:`\\u003c`}}", "{`name`:`S`,`metadata`:{~,`a`:`\\u003c`,`z`:`1`}}")
+        ("{`name`:`a/b`}", "400 10056 stream name in subject does not match request")
+        ("{`name`:`S`,`num_replicas`:6}", "500 10052 maximum replicas is 5")
+        ("{`name`:`S`,`subjects`:[`a.x`,`a.x`,`a.*`]}", "500 10052 subject `a.x` overlaps with `a.x`")
+        ("{`name`:`S`,`subjects`:[`a.x`,`a.*`,`a.x`]}", "500 10052 subject `a.x` overlaps with `a.*`")
+    ]
+    for (json, want) in table {
+        let got = match new_stream(full(json)) {
+            .Ok(cfg) => brief(stream_json(cfg, true))
+            .Err(why) => why
+        }
+        assert got == full(want)
+    }
+}
+
+test "metadata about the server is shown, never stored" {
+    let .Ok(cfg) = new_stream(full("{`name`:`S`,`metadata`:{`_nats.ver`:`1`,`_nats.level`:`2`,`_nats.req.level`:`3`,`a`:`b`}}")) else {
+        assert false
+        return
+    }
+    assert stream_json(cfg, false).ends_with(full("`metadata`:{`_nats.req.level`:`0`,`a`:`b`}}"))
+    assert stream_json(cfg, true).ends_with(full("`metadata`:{`_nats.level`:`5`,`_nats.req.level`:`0`,`_nats.ver`:`2.16.0`,`a`:`b`}}"))
+}
+
+test "requests to update a stream" {
+    let table: Vec<(str, str, str)> = [
+        ("{`name`:`S`}", "{`name`:`S`}", "{`name`:`S`,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`name`:`T`}", "400 10056 stream name in subject does not match request")
+        ("{`name`:`S`}", "{`name`:`S`,`storage`:`memory`}", "500 10052 stream configuration update can not change storage type")
+        ("{`name`:`S`}", "{`name`:`S`,`retention`:`interest`}", "{`name`:`S`,`retention`:`interest`,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`name`:`S`,`retention`:`workqueue`}", "500 10052 stream configuration update can not change retention policy to/from workqueue")
+        ("{`name`:`S`,`retention`:`workqueue`}", "{`name`:`S`}", "500 10052 stream configuration update can not change retention policy to/from workqueue")
+        ("{`name`:`S`,`deny_delete`:true}", "{`name`:`S`}", "500 10052 stream configuration update can not cancel deny message deletes")
+        ("{`name`:`S`,`deny_purge`:true}", "{`name`:`S`}", "500 10052 stream configuration update can not cancel deny purge")
+        ("{`name`:`S`}", "{`name`:`S`,`sealed`:true,`max_age`:1000000000,`allow_rollup_hdrs`:true}", "{`name`:`S`,`discard`:`new`,`duplicate_window`:1000000000,`sealed`:true,`deny_delete`:true,`deny_purge`:true,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`name`:`S`,`max_age`:5}", "500 10052 max age needs to be >= 100ms")
+        ("{`name`:`S`}", "{`name`:`S`,`max_age`:5,`name`:`T`}", "500 10052 max age needs to be >= 100ms")
+        ("{`name`:`S`,`subjects`:[`a`]}", "{`name`:`S`,`subjects`:[`b.>`],`max_msgs`:7}", "{`name`:`S`,`subjects`:[`b.\\u003e`],`max_msgs`:7,`metadata`:{~}}")
+    ]
+    for (first, second, want) in table {
+        let .Ok(old) = new_stream(full(first)) else {
+            assert false
+            return
+        }
+        let got = match parse_stream_config(full(second)) {
+            .Err(e) => said(e)
+            .Ok(req) => match check_stream_update(old, mut req) {
+                .Err(e) => said(e)
+                .Ok(_) => brief(stream_json(req.cfg, true))
+            }
+        }
+        assert got == full(want)
+    }
+}
+
+test "requests to create a consumer" {
+    let table: Vec<(str, str, str)> = [
+        ("{`name`:`S`}", "{}", "{`name`:`C`,`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`ack_policy`:`explicit`}", "{`name`:`C`,`ack_policy`:`explicit`,`ack_wait`:30000000000,`max_ack_pending`:1000,`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`ack_policy`:`all`}", "{`durable_name`:`C`,`name`:`C`,`ack_policy`:`all`,`ack_wait`:30000000000,`max_ack_pending`:1000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`deliver_subject`:`d`}", "{`name`:`C`,`deliver_subject`:`d`,`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`deliver_subject`:`d`,`ack_policy`:`explicit`}", "{`name`:`C`,`ack_policy`:`explicit`,`ack_wait`:30000000000,`max_ack_pending`:1000,`deliver_subject`:`d`,`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`max_deliver`:-2},`pedantic`:true", "400 10157 pedantic mode: max_deliver must be set to -1")
+        ("{`name`:`S`}", "{`max_deliver`:-2}", "{`name`:`C`,`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`max_waiting`:-2},`pedantic`:true", "400 10157 pedantic mode: max_waiting must not be negative")
+        ("{`name`:`S`}", "{`max_waiting`:-2}", "{`name`:`C`,`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`max_ack_pending`:-2},`pedantic`:true", "400 10157 pedantic mode: max_ack_pending must be set to -1")
+        ("{`name`:`S`}", "{`max_ack_pending`:-2}", "{`name`:`C`,`max_ack_pending`:-1,`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`max_batch`:-2},`pedantic`:true", "400 10157 pedantic mode: max_batch must not be negative")
+        ("{`name`:`S`}", "{`max_batch`:-2}", "{`name`:`C`,`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`max_expires`:-2},`pedantic`:true", "400 10157 pedantic mode: max_expires must not be negative")
+        ("{`name`:`S`}", "{`max_expires`:-2}", "{`name`:`C`,`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`max_bytes`:-2},`pedantic`:true", "400 10157 pedantic mode: max_bytes must not be negative")
+        ("{`name`:`S`}", "{`max_bytes`:-2}", "{`name`:`C`,`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`idle_heartbeat`:-2},`pedantic`:true", "400 10157 pedantic mode: idle_heartbeat must not be negative")
+        ("{`name`:`S`}", "{`idle_heartbeat`:-2}", "{`name`:`C`,`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`inactive_threshold`:-2},`pedantic`:true", "400 10157 pedantic mode: inactive_threshold must not be negative")
+        ("{`name`:`S`}", "{`inactive_threshold`:-2}", "{`name`:`C`,`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`backoff`:[1000000000]},`pedantic`:true", "400 10157 pedantic mode: first backoff value has to equal batch AckWait")
+        ("{`name`:`S`}", "{`ack_wait`:1000000000,`backoff`:[1000000000]},`pedantic`:true", "{`name`:`C`,`ack_wait`:1000000000,`backoff`:[1000000000],`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`ack_policy`:`explicit`,`ack_wait`:5,`backoff`:[7,8]}", "{`name`:`C`,`ack_policy`:`explicit`,`ack_wait`:7,`backoff`:[7,8],`max_ack_pending`:1000,`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`,`consumer_limits`:{`inactive_threshold`:60000000000,`max_ack_pending`:5}}", "{`ack_policy`:`explicit`}", "{`name`:`C`,`ack_policy`:`explicit`,`ack_wait`:30000000000,`max_ack_pending`:5,`inactive_threshold`:60000000000,`metadata`:{~}}")
+        ("{`name`:`S`,`consumer_limits`:{`inactive_threshold`:60000000000,`max_ack_pending`:5}}", "{`ack_policy`:`explicit`},`pedantic`:true", "400 10157 pedantic mode: max_ack_pending must be set if it's configured in stream limits")
+        ("{`name`:`S`,`consumer_limits`:{`inactive_threshold`:60000000000,`max_ack_pending`:5}}", "{`ack_policy`:`explicit`,`max_ack_pending`:5},`pedantic`:true", "400 10157 pedantic mode: inactive_threshold must be set if it's configured in stream limits")
+        ("{`name`:`S`,`consumer_limits`:{`inactive_threshold`:60000000000,`max_ack_pending`:5}}", "{`ack_policy`:`explicit`,`max_ack_pending`:6}", "400 10121 consumer max ack pending exceeds system limit of 5")
+        ("{`name`:`S`,`consumer_limits`:{`inactive_threshold`:60000000000,`max_ack_pending`:5}}", "{`ack_policy`:`explicit`,`inactive_threshold`:60000000001}", "400 10153 consumer inactive threshold exceeds system limit of 1m0s")
+        ("{`name`:`S`}", "{`backoff`:[-1]}", "400 10184 consumer backoff needs to be positive")
+        ("{`name`:`S`}", "{`ack_wait`:-1,`ack_policy`:`explicit`}", "400 10183 consumer ack wait needs to be positive")
+        ("{`name`:`S`}", "{`max_deliver`:1,`backoff`:[1,2]}", "400 10116 max deliver is required to be > length of backoff values")
+        ("{`name`:`S`}", "{`max_deliver`:2,`backoff`:[1,2]}", "{`name`:`C`,`ack_wait`:1,`max_deliver`:2,`backoff`:[1,2],`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`description`:`<d4097>`}", "400 10107 consumer description is too long, maximum allowed is 4096")
+        ("{`name`:`S`}", "{`deliver_subject`:`d.*`}", "400 10079 consumer deliver subject has wildcards")
+        ("{`name`:`S`}", "{`deliver_subject`:`d..x`}", "400 10112 invalid push consumer deliver subject")
+        ("{`name`:`S`}", "{`deliver_subject`:`$$JS.API.x`}", "400 10112 invalid push consumer deliver subject")
+        ("{`name`:`S`}", "{`deliver_subject`:`$$JS.x.API`}", "400 10112 invalid push consumer deliver subject")
+        ("{`name`:`S`}", "{`deliver_subject`:`$$JS.x.y`}", "{`name`:`C`,`deliver_subject`:`$$JS.x.y`,`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`deliver_subject`:`_R_.x`}", "400 10112 invalid push consumer deliver subject")
+        ("{`name`:`S`}", "{`deliver_subject`:`_GR_.x`}", "400 10112 invalid push consumer deliver subject")
+        ("{`name`:`S`}", "{`deliver_subject`:`$$GR.x`}", "400 10112 invalid push consumer deliver subject")
+        ("{`name`:`S`}", "{`deliver_subject`:`S`}", "400 10081 consumer deliver subject forms a cycle")
+        ("{`name`:`S`}", "{`deliver_subject`:`d`,`max_waiting`:5}", "400 10080 consumer in push mode can not set max waiting")
+        ("{`name`:`S`}", "{`deliver_subject`:`d`,`max_ack_pending`:5}", "400 10082 consumer requires ack policy for max ack pending")
+        ("{`name`:`S`}", "{`deliver_subject`:`d`,`idle_heartbeat`:99999999}", "400 10083 consumer idle heartbeat needs to be >= 100ms")
+        ("{`name`:`S`}", "{`deliver_subject`:`d`,`idle_heartbeat`:100000000}", "{`name`:`C`,`deliver_subject`:`d`,`idle_heartbeat`:100000000,`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`rate_limit_bps`:5}", "400 10086 consumer in pull mode can not have rate limit set")
+        ("{`name`:`S`}", "{`idle_heartbeat`:5000000000}", "400 10088 consumer idle heartbeat requires a push based consumer")
+        ("{`name`:`S`}", "{`flow_control`:true}", "400 10089 consumer flow control requires a push based consumer")
+        ("{`name`:`S`}", "{`max_expires`:999999}", "400 10115 consumer max request expires needs to be >= 1ms")
+        ("{`name`:`S`}", "{`max_expires`:1000000}", "{`name`:`C`,`max_expires`:1000000,`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`filter_subject`:`S`,`filter_subjects`:[`S`]}", "400 10136 consumer cannot have both FilterSubject and FilterSubjects specified")
+        ("{`name`:`S`}", "{`filter_subjects`:[``]}", "400 10139 consumer filter in FilterSubjects cannot be empty")
+        ("{`name`:`S`}", "{`deliver_policy`:`all`,`opt_start_seq`:1}", "400 10094 consumer delivery policy is deliver all, but optional start sequence is also set")
+        ("{`name`:`S`}", "{`deliver_policy`:`all`,`opt_start_time`:`2024-01-02T03:04:05Z`}", "400 10094 consumer delivery policy is deliver all, but optional start time is also set")
+        ("{`name`:`S`}", "{`deliver_policy`:`last`,`opt_start_seq`:1}", "400 10094 consumer delivery policy is deliver last, but optional start sequence is also set")
+        ("{`name`:`S`}", "{`deliver_policy`:`last`,`opt_start_time`:`2024-01-02T03:04:05Z`}", "400 10094 consumer delivery policy is deliver last, but optional start time is also set")
+        ("{`name`:`S`}", "{`deliver_policy`:`new`,`opt_start_seq`:1}", "400 10094 consumer delivery policy is deliver new, but optional start sequence is also set")
+        ("{`name`:`S`}", "{`deliver_policy`:`new`,`opt_start_time`:`2024-01-02T03:04:05Z`}", "400 10094 consumer delivery policy is deliver new, but optional start time is also set")
+        ("{`name`:`S`}", "{`deliver_policy`:`by_start_sequence`}", "400 10094 consumer delivery policy is deliver by start sequence, but optional start sequence is not set")
+        ("{`name`:`S`}", "{`deliver_policy`:`by_start_sequence`,`opt_start_seq`:1}", "{`name`:`C`,`deliver_policy`:`by_start_sequence`,`opt_start_seq`:1,`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`deliver_policy`:`by_start_sequence`,`opt_start_seq`:1,`opt_start_time`:`2024-01-02T03:04:05Z`}", "400 10094 consumer delivery policy is deliver by start sequence, but optional start time is also set")
+        ("{`name`:`S`}", "{`deliver_policy`:`by_start_time`}", "400 10094 consumer delivery policy is deliver by start time, but optional start time is not set")
+        ("{`name`:`S`}", "{`deliver_policy`:`by_start_time`,`opt_start_time`:`2024-01-02T03:04:05.120Z`}", "{`name`:`C`,`deliver_policy`:`by_start_time`,`opt_start_time`:`2024-01-02T03:04:05.12Z`,`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`deliver_policy`:`by_start_time`,`opt_start_seq`:1,`opt_start_time`:`2024-01-02T03:04:05Z`}", "400 10094 consumer delivery policy is deliver by start time, but optional start start sequence is also set")
+        ("{`name`:`S`}", "{`deliver_policy`:`last_per_subject`}", "400 10094 consumer delivery policy is deliver last per subject, but optional filter subject is not set")
+        ("{`name`:`S`}", "{`deliver_policy`:`last_per_subject`,`opt_start_seq`:1}", "400 10094 consumer delivery policy is deliver last per subject, but optional start sequence is also set")
+        ("{`name`:`S`}", "{`deliver_policy`:`last_per_subject`,`filter_subject`:`S`}", "{`name`:`C`,`deliver_policy`:`last_per_subject`,`filter_subject`:`S`,`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`sample_freq`:`50%`}", "{`name`:`C`,`sample_freq`:`50%`,`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`sample_freq`:`x`}", "400 10095 failed to parse consumer sampling configuration: strconv.Atoi: parsing `x`: invalid syntax")
+        ("{`name`:`S`}", "{`sample_freq`:`-1`}", "400 10095 failed to parse consumer sampling configuration: <nil>")
+        ("{`name`:`S`}", "{`sample_freq`:`99999999999999999999`}", "400 10095 failed to parse consumer sampling configuration: strconv.Atoi: parsing `99999999999999999999`: value out of range")
+        ("{`name`:`S`}", "{`flow_control`:true,`deliver_subject`:`d`}", "400 10108 consumer with flow control also needs heartbeats")
+        ("{`name`:`S`}", "{`flow_control`:true,`deliver_subject`:`d`,`idle_heartbeat`:1000000000}", "{`name`:`C`,`flow_control`:true,`deliver_subject`:`d`,`idle_heartbeat`:1000000000,`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`name`:`C`,`durable_name`:`C`}", "{`durable_name`:`C`,`name`:`C`,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`metadata`:{`a`:`<m131072>`}}", "400 10135 consumer metadata exceeds maximum size of 128KB")
+        ("{`name`:`S`}", "{`num_replicas`:-1}", "400 10133 replicas count cannot be negative")
+        ("{`name`:`S`}", "{`pause_until`:`2100-01-02T03:04:05Z`}", "{`name`:`C`,`inactive_threshold`:5000000000,`metadata`:{`_nats.level`:`5`,`_nats.req.level`:`1`,`_nats.ver`:`2.16.0`},`pause_until`:`2100-01-02T03:04:05Z`}")
+        ("{`name`:`S`}", "{`pause_until`:`x`}", "400 10025 invalid JSON: parsing time `x` as `2006-01-02T15:04:05Z07:00`: cannot parse `x` as `2006`")
+        ("{`name`:`S`}", "{`opt_start_time`:`2024-13-02T03:04:05Z`}", "400 10025 invalid JSON: parsing time `2024-13-02T03:04:05Z`: month out of range")
+        ("{`name`:`S`}", "{`ack_policy`:`flow`}", "400 10025 invalid JSON: can not unmarshal `\\`flow\\``")
+        ("{`name`:`S`}", "{`nam`:1}", "400 10025 invalid JSON: json: unknown field `nam`")
+        ("{`name`:`S`}", "{`backoff`:[`1s`]}", "400 10025 invalid JSON: json: cannot unmarshal string into CreateConsumerRequest.config.backoff.0 of type time.Duration")
+        ("{`name`:`S`}", "{`max_ack_pending`:-1,`ack_policy`:`explicit`,`headers_only`:true,`mem_storage`:true,`replay_policy`:`original`}", "{`name`:`C`,`ack_policy`:`explicit`,`ack_wait`:30000000000,`replay_policy`:`original`,`max_ack_pending`:-1,`headers_only`:true,`inactive_threshold`:5000000000,`mem_storage`:true,`metadata`:{~}}")
+        ("{`name`:`S`,`subjects`:[`foo.*`,`bar.>`]}", "{`filter_subject`:`a..b`}", "500 10052 invalid subject")
+        ("{`name`:`S`,`subjects`:[`foo.*`,`bar.>`]}", "{`filter_subjects`:[`foo.a`,`foo.*`]}", "400 10138 consumer subject filters cannot overlap")
+        ("{`name`:`S`,`subjects`:[`foo.*`,`bar.>`]}", "{`filter_subjects`:[`foo.a`,`foo.b`,`bar.x`]}", "{`name`:`C`,`filter_subjects`:[`foo.a`,`foo.b`,`bar.x`],`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`,`subjects`:[`foo.*`,`bar.>`]}", "{`filter_subjects`:[`foo.a`,`foo.a`]}", "400 10138 consumer subject filters cannot overlap")
+        ("{`name`:`S`,`subjects`:[`foo.*`,`bar.>`]}", "{`filter_subjects`:[`foo.a`,`a b`]}", "500 10052 invalid subject")
+        ("{`name`:`S`,`subjects`:[`foo.*`,`bar.>`]}", "{`filter_subjects`:[`bar.*.x`,`bar.y.*`]}", "{`name`:`C`,`filter_subjects`:[`bar.*.x`,`bar.y.*`],`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`,`retention`:`workqueue`}", "{}", "400 10084 consumer in pull mode requires explicit ack policy on workqueue stream")
+        ("{`name`:`S`}", "{`num_replicas`:1}", "{`name`:`C`,`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`,`retention`:`workqueue`}", "{`num_replicas`:1,`ack_policy`:`explicit`}", "{`name`:`C`,`ack_policy`:`explicit`,`ack_wait`:30000000000,`max_ack_pending`:1000,`inactive_threshold`:5000000000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`pause_until`:`0001-01-01T00:00:00Z`}", "{`name`:`C`,`inactive_threshold`:5000000000,`metadata`:{~},`pause_until`:`0001-01-01T00:00:00Z`}")
+        ("{`name`:`S`}", "{`pause_until`:`1700-01-01T00:00:00Z`}", "{`name`:`C`,`inactive_threshold`:5000000000,`metadata`:{`_nats.level`:`5`,`_nats.req.level`:`1`,`_nats.ver`:`2.16.0`},`pause_until`:`1700-01-01T00:00:00Z`}")
+    ]
+    for (first, json, want) in table {
+        let .Ok(stream) = new_stream(full(first)) else {
+            assert false
+            return
+        }
+        let got = match new_consumer(request(json), stream) {
+            .Ok(cfg) => brief(consumer_json(cfg, true))
+            .Err(why) => why
+        }
+        assert got == full(want)
+    }
+}
+
+test "requests to update a consumer" {
+    let table: Vec<(str, str, str, str)> = [
+        ("{`name`:`S`}", "{`durable_name`:`C`,`ack_policy`:`explicit`}", "{`durable_name`:`C`,`ack_policy`:`explicit`}", "{`durable_name`:`C`,`name`:`C`,`ack_policy`:`explicit`,`ack_wait`:30000000000,`max_ack_pending`:1000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`ack_policy`:`explicit`}", "{`durable_name`:`C`,`ack_policy`:`explicit`,`deliver_policy`:`new`}", "500 10012 deliver policy can not be updated")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`ack_policy`:`explicit`}", "{`durable_name`:`C`,`ack_policy`:`explicit`,`mem_storage`:true}", "500 10012 storage type can not be updated")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`ack_policy`:`explicit`}", "{`durable_name`:`C`,`ack_policy`:`explicit`,`replay_policy`:`original`}", "500 10012 replay policy can not be updated")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`ack_policy`:`explicit`}", "{`durable_name`:`C`,`ack_policy`:`explicit`,`max_waiting`:5}", "500 10012 max waiting can not be updated")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`ack_policy`:`explicit`}", "{`durable_name`:`C`,`ack_policy`:`explicit`,`deliver_subject`:`d`}", "500 10012 can not update pull consumer to push based")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`ack_policy`:`explicit`}", "{`durable_name`:`C`,`ack_policy`:`explicit`,`max_deliver`:5,`description`:`x`,`ack_wait`:5000000000,`max_ack_pending`:7,`headers_only`:true,`sample_freq`:`5`,`filter_subject`:`S`,`max_batch`:4,`max_expires`:5000000,`max_bytes`:9,`inactive_threshold`:4,`backoff`:[4]}", "{`durable_name`:`C`,`name`:`C`,`description`:`x`,`ack_policy`:`explicit`,`ack_wait`:4,`max_deliver`:5,`backoff`:[4],`filter_subject`:`S`,`sample_freq`:`5`,`max_ack_pending`:7,`headers_only`:true,`max_batch`:4,`max_expires`:5000000,`max_bytes`:9,`inactive_threshold`:4,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`ack_policy`:`explicit`}", "{`durable_name`:`C`,`ack_policy`:`explicit`,`metadata`:{`a`:`b`}}", "{`durable_name`:`C`,`name`:`C`,`ack_policy`:`explicit`,`ack_wait`:30000000000,`max_ack_pending`:1000,`metadata`:{~,`a`:`b`}}")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`ack_policy`:`explicit`}", "{`durable_name`:`C`,`ack_policy`:`all`}", "500 10012 ack policy can not be updated")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`deliver_subject`:`d`}", "{`durable_name`:`C`,`deliver_subject`:`d`,`idle_heartbeat`:1000000000}", "500 10012 heart beats can not be updated")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`deliver_subject`:`d`}", "{`durable_name`:`C`,`deliver_subject`:`d`,`idle_heartbeat`:1000000000,`flow_control`:true}", "500 10012 heart beats can not be updated")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`deliver_subject`:`d`}", "{`durable_name`:`C`,`deliver_subject`:`d`,`deliver_group`:`g`}", "{`durable_name`:`C`,`name`:`C`,`deliver_subject`:`d`,`deliver_group`:`g`,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`deliver_subject`:`d`}", "{`durable_name`:`C`,`deliver_subject`:`d`,`rate_limit_bps`:5}", "{`durable_name`:`C`,`name`:`C`,`rate_limit_bps`:5,`deliver_subject`:`d`,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`deliver_subject`:`d`}", "{`durable_name`:`C`}", "500 10012 can not update push consumer to pull based")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`deliver_subject`:`d`}", "{`durable_name`:`C`,`deliver_subject`:`e`}", "{`durable_name`:`C`,`name`:`C`,`deliver_subject`:`e`,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`deliver_policy`:`by_start_sequence`,`opt_start_seq`:1}", "{`durable_name`:`C`,`deliver_policy`:`by_start_sequence`,`opt_start_seq`:2}", "500 10012 start sequence can not be updated")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`deliver_policy`:`by_start_time`,`opt_start_time`:`2024-01-02T03:04:05Z`}", "{`durable_name`:`C`,`deliver_policy`:`by_start_time`,`opt_start_time`:`2024-01-02T03:04:06Z`}", "500 10012 start time can not be updated")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`idle_heartbeat`:1000000000,`deliver_subject`:`d`}", "{`durable_name`:`C`,`idle_heartbeat`:1000000000,`flow_control`:true,`deliver_subject`:`d`}", "500 10012 flow control can not be updated")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`ack_policy`:`explicit`,`num_replicas`:0},`action`:`create`", "{`durable_name`:`C`,`ack_policy`:`explicit`,`num_replicas`:1}", "{`durable_name`:`C`,`name`:`C`,`ack_policy`:`explicit`,`ack_wait`:30000000000,`max_ack_pending`:1000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`ack_policy`:`explicit`,`num_replicas`:1},`action`:`create`", "{`durable_name`:`C`,`ack_policy`:`explicit`,`num_replicas`:0}", "{`durable_name`:`C`,`name`:`C`,`ack_policy`:`explicit`,`ack_wait`:30000000000,`max_ack_pending`:1000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`ack_policy`:`explicit`,`num_replicas`:1},`action`:`create`", "{`durable_name`:`C`,`ack_policy`:`explicit`,`num_replicas`:1}", "{`durable_name`:`C`,`name`:`C`,`ack_policy`:`explicit`,`ack_wait`:30000000000,`max_ack_pending`:1000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`ack_policy`:`explicit`},`action`:`create`", "{`durable_name`:`C`,`ack_policy`:`explicit`,`num_replicas`:0}", "{`durable_name`:`C`,`name`:`C`,`ack_policy`:`explicit`,`ack_wait`:30000000000,`max_ack_pending`:1000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`ack_policy`:`explicit`,`num_replicas`:0},`action`:`create`", "{`durable_name`:`C`,`ack_policy`:`explicit`,`num_replicas`:1},`action`:`create`", "400 10148 consumer already exists")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`ack_policy`:`explicit`,`num_replicas`:1},`action`:`create`", "{`durable_name`:`C`,`ack_policy`:`explicit`,`num_replicas`:0},`action`:`create`", "400 10148 consumer already exists")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`ack_policy`:`explicit`,`num_replicas`:1},`action`:`create`", "{`durable_name`:`C`,`ack_policy`:`explicit`,`num_replicas`:1},`action`:`create`", "{`durable_name`:`C`,`name`:`C`,`ack_policy`:`explicit`,`ack_wait`:30000000000,`max_ack_pending`:1000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`ack_policy`:`explicit`},`action`:`create`", "{`durable_name`:`C`,`ack_policy`:`explicit`,`num_replicas`:0},`action`:`create`", "{`durable_name`:`C`,`name`:`C`,`ack_policy`:`explicit`,`ack_wait`:30000000000,`max_ack_pending`:1000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`ack_policy`:`explicit`,`num_replicas`:0},`action`:`create`", "{`durable_name`:`C`,`ack_policy`:`explicit`,`num_replicas`:1},`action`:`update`", "{`durable_name`:`C`,`name`:`C`,`ack_policy`:`explicit`,`ack_wait`:30000000000,`max_ack_pending`:1000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`ack_policy`:`explicit`,`num_replicas`:1},`action`:`create`", "{`durable_name`:`C`,`ack_policy`:`explicit`,`num_replicas`:0},`action`:`update`", "{`durable_name`:`C`,`name`:`C`,`ack_policy`:`explicit`,`ack_wait`:30000000000,`max_ack_pending`:1000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`ack_policy`:`explicit`,`num_replicas`:1},`action`:`create`", "{`durable_name`:`C`,`ack_policy`:`explicit`,`num_replicas`:1},`action`:`update`", "{`durable_name`:`C`,`name`:`C`,`ack_policy`:`explicit`,`ack_wait`:30000000000,`max_ack_pending`:1000,`metadata`:{~}}")
+        ("{`name`:`S`}", "{`durable_name`:`C`,`ack_policy`:`explicit`},`action`:`create`", "{`durable_name`:`C`,`ack_policy`:`explicit`,`num_replicas`:0},`action`:`update`", "{`durable_name`:`C`,`name`:`C`,`ack_policy`:`explicit`,`ack_wait`:30000000000,`max_ack_pending`:1000,`metadata`:{~}}")
+    ]
+    for (first, before, after, want) in table {
+        let .Ok(stream) = new_stream(full(first)) else {
+            assert false
+            return
+        }
+        let .Ok(old) = new_consumer(request(before), stream) else {
+            assert false
+            return
+        }
+        let got = match new_consumer(request(after), stream) {
+            .Err(why) => why
+            .Ok(cfg) => if after.contains("`action`:`create`") && !same_consumer_config(old, cfg) {
+                said(api_error(JS_CONSUMER_ALREADY_EXISTS))
+            } else {
+            match check_consumer_update(old, cfg, false) {
+                .Err(e) => said(e)
+                .Ok(_) => brief(consumer_json(cfg, true))
+            } }
+        }
+        assert got == full(want)
+    }
+    let push = ConsumerConfig { deliver_subject: "a" }
+    assert check_consumer_update(push, ConsumerConfig { deliver_subject: "b" }, true) is .Err(e) && e.err_code == JS_CONSUMER_NAME_EXIST
+}
+
+test "what this server lacks is refused by name, unless it asks for nothing" {
+    for (field, on, off) in [("placement", "{`cluster`:`c`}", "{}"), ("mirror", "{`name`:`T`}", "null"), ("sources", "[{`name`:`T`}]", "[]"), ("compression", "`s2`", "`none`"), ("subject_transform", "{`src`:`a`,`dest`:`b`}", "null"), ("republish", "{`src`:`a`,`dest`:`b`}", "null"), ("allow_msg_ttl", "true", "false"), ("subject_delete_marker_ttl", "5", "0"), ("allow_msg_counter", "true", "false"), ("allow_atomic", "true", "false"), ("allow_msg_schedules", "true", "false"), ("allow_batched", "true", "null"), ("persist_mode", "`async`", "`default`")] {
+        assert new_stream(full("{`name`:`S`,`$field`:$on}")) is .Err(why) && why.starts_with("500 10052 ") && why.contains(field)
+        assert new_stream(full("{`name`:`S`,`$field`:$off}")) is .Ok(_)
+    }
+    let stream = StreamConfig { name: "S", subjects: ["S"] }
+    for (field, on, off) in [("direct", "true", "false"), ("sourcing", "true", "false"), ("priority_groups", "[`a`]", "[]"), ("priority_policy", "`overflow`", "`none`"), ("priority_timeout", "5", "0"), ("ack_policy", "`flow_control`", "`all`")] {
+        assert new_consumer(request("{`$field`:$on}"), stream) is .Err(why) && why.starts_with("500 10012 ") && why.contains(field)
+        assert new_consumer(request("{`$field`:$off}"), stream) is .Ok(_)
+    }
+    assert new_stream("{\"name\":\"S\",\"num_replicas\":3}") is .Err(why) && why.starts_with("500 10074 ")
+    assert new_stream("{\"name\":\"S\",\"num_replicas\":6}") is .Err(why) && why == "500 10052 maximum replicas is 5"
+    assert new_consumer(request("{`num_replicas`:3}"), stream) is .Err(why) && why.starts_with("500 10074 ")
+}
+
+test "names of consumers have at most 255 bytes, durable or not" {
+    let stream = StreamConfig { name: "S", subjects: ["S"] }
+    for n in [255u64, 256] {
+        let name = "n".repeat(n)
+        for cfg in [ConsumerConfig { name: name.clone() }, ConsumerConfig { durable: name.clone() }, ConsumerConfig { name: name.clone(), durable: name.clone() }] {
+            let checked = cfg.clone()
+            let result = check_consumer(mut checked, stream, false)
+            if n == 255 { assert result is .Ok(_) } else { assert result is .Err(e) && said(e) == "400 10102 consumer name is too long, maximum allowed is 255" }
+        }
+    }
+}
+
+test "the small requests" {
+    assert parse_offset_request("{\"offset\":5,\"subject\":\"a.>\"}") is .Ok(q) && q.offset == 5 && q.subject == "a.>"
+    assert parse_offset_request("") is .Ok(q) && q.offset == 0 && q.subject == ""
+    assert parse_offset_request("{\"subject\":\"a\"}", "JSApiConsumersRequest", false) is .Err(e) && said(e) == "400 10025 invalid JSON: json: unknown field \"subject\""
+    assert parse_stream_info_request("{\"offset\":5,\"deleted_details\":true,\"subjects_filter\":\">\"}") is .Ok(q) && q.offset == 5 && q.deleted_details && q.subjects_filter == ">"
+    assert parse_purge("{\"seq\":18446744073709551615,\"keep\":2,\"filter\":\"a\"}") is .Ok(q) && q.seq == 18_446_744_073_709_551_615 && q.keep == 2 && q.filter == "a"
+    assert parse_purge("{\"keep\":-2}") is .Err(e) && said(e) == "400 10025 invalid JSON: json: cannot unmarshal number -2 into Go struct field JSApiStreamPurgeRequest.keep of type uint64"
+    assert parse_msg_delete("{\"seq\":4,\"no_erase\":true}") is .Ok(q) && q.seq == 4 && q.no_erase
+    let .Ok(get) = parse_msg_get("{\"seq\":4,\"last_by_subj\":\"a\",\"next_by_subj\":\"b\",\"batch\":3,\"max_bytes\":2,\"start_time\":\"1970-01-01T00:00:01Z\",\"multi_last\":[\"c\",\"d\"],\"up_to_seq\":9,\"up_to_time\":\"1970-01-01T01:00:00+01:00\",\"no_hdr\":true}") else {
+        assert false
+        return
+    }
+    assert get.seq == 4 && get.last_by_subj == "a" && get.next_by_subj == "b" && get.batch == 3 && get.max_bytes == 2 && get.start_time == .Some(1_000_000_000)
+    assert get.multi_last.len() == 2 && get.up_to_seq == 9 && get.up_to_time == .Some(0) && get.no_hdr
+    assert parse_direct_get("{\"seq\":4,\"other\":[{}]}") is .Ok(q) && q.seq == 4
+    assert parse_direct_get("{\"other\":1}") is .Ok(q) && q.seq == 0
+    for bad in ["", "{\"seq\":4", "{\"seq\":\"4\"}", "[]", "{} {}"] { assert parse_direct_get(bad) is .Err(_) }
+    assert parse_pause("{\"pause_until\":\"1970-01-01T00:00:00.5Z\"}") is .Ok(q) && q.pause_until == .Some(500_000_000)
+    for none in ["", "{}", "{\"pause_until\":null}", "{\"pause_until\":\"0001-01-01T00:00:00Z\"}"] { assert parse_pause(none) is .Ok(q) && q.pause_until is .None }
+    for (json, empty) in [("", true), ("{}", true), (" { } ", true), ("{\"a\":1}", false), ("[]", false), ("null", false), ("x", false), ("{}{}", false)] { assert is_empty_request(json) == empty }
+    for (json, body) in [("", false), (" {", true), ("[", true), ("5", false)] { assert has_json_body(json) == body }
+}
+
+test "the request for the next messages" {
+    for json in ["{\"expires\":29000000000,\"batch\":100,\"idle_heartbeat\":5000000000,\"max_bytes\":7,\"no_wait\":true}", " { \"EXPIRES\" : 29000000000 , \"batch\" : 100 , \"idle_heartbeat\" : 5000000000, \"max_bytes\":7,\"no_wait\":true,\"x\":[1] } "] {
+        assert parse_next_request(json) is .Ok(q) && q.expires == 29_000_000_000 && q.batch == 100 && q.idle_heartbeat == 5_000_000_000 && q.max_bytes == 7 && q.no_wait
+    }
+    assert parse_next_request("{\"group\":\"g\",\"min_pending\":1,\"min_ack_pending\":2,\"id\":\"i\",\"priority\":3}") is .Ok(q) && q.group == "g" && q.min_pending == 1 && q.min_ack_pending == 2 && q.id == "i" && q.priority == 3
+    assert parse_next_request("{\"expires\":9223372036854775807,\"batch\":-0}") is .Ok(q) && q.expires == i64.MAX && q.batch == 0
+    for (json, want) in [
+        ("{`batch`:9999999999999999999}", "json: cannot unmarshal number 9999999999999999999 into Go struct field .batch of type int")
+        ("{`batch`:`5`}", "json: cannot unmarshal string into Go struct field .batch of type int")
+        ("{`batch`:1.5}", "json: cannot unmarshal number 1.5 into Go struct field .batch of type int")
+        ("{`no_wait`:1}", "json: cannot unmarshal number into Go struct field .no_wait of type bool")
+        ("{`batch`:1", "unexpected end of JSON input"), ("{`batch`:01}", "invalid character '1' after object key:value pair")
+        ("{`batch`:1} {}", "invalid character '{' after top-level value"), ("{x}", "invalid character 'x' looking for beginning of object key string")
+    ] { assert parse_next_request(full(json)) is .Err(why) && why == want }
+}
+
+test "times as Go reads and writes them" {
+    let table: Vec<(str, i64, str)> = [
+        ("1970-01-01T00:00:00Z", 0, ""), ("2024-02-29T12:30:45.123456789Z", 1_709_209_845_123_456_789, ""), ("1969-12-31T23:59:59.5Z", -500_000_000, "")
+        ("2000-03-01T00:00:00Z", 951_868_800_000_000_000, ""), ("1900-02-28T23:59:59Z", -2_203_891_201_000_000_000, ""), ("2262-04-11T23:47:16.854775807Z", 9_223_372_036_854_775_807, "")
+        ("1677-09-21T00:12:43.145224193Z", -9_223_372_036_854_775_807, ""), ("0001-01-01T00:00:00Z", -9_223_372_036_854_775_808, "")
+        ("2024-01-01T01:30:00+01:30", 1_704_067_200_000_000_000, "2024-01-01T00:00:00Z"), ("2023-12-31T16:00:00.500-08:00", 1_704_067_200_500_000_000, "2024-01-01T00:00:00.5Z")
+        ("2024-01-01T0:00:00,25Z", 1_704_067_200_250_000_000, "2024-01-01T00:00:00.25Z")
+    ]
+    for (text, ns, shown) in table {
+        assert parse_time(text) == .Some(ns)
+        let out = std.bytes.Bytes.new()
+        write_time(mut out, ns)
+        assert std.bytes.Bytes.into_str_lossy(move out) == (if shown.len() > 0 { shown } else { text })
+    }
+    for text in ["", "x", "2024-02-30T00:00:00Z", "2023-02-29T00:00:00Z", "1900-02-29T00:00:00Z", "2024-13-01T00:00:00Z", "2024-01-01T24:00:00Z", "2024-01-01T00:60:00Z", "2024-01-01 00:00:00Z", "2024-01-01T00:00:00", "2024-01-01T00:00:00Zx", "2024-01-01T00:00:00+0100", "2024-01-01T00:00:00.Z"] { assert parse_time(text) is .None }
+}
+
+test "every day of eight centuries, written and read back" {
+    let day: i64 = -100_000
+    while day < 106_000 {
+        let out = std.bytes.Bytes.new()
+        write_time(mut out, day * 86_400_000_000_000 + 1)
+        assert parse_time(out.view_of()) == .Some(day * 86_400_000_000_000 + 1)
+        day += 13
+    }
+}
+
+test "lengths of time as Go prints them" {
+    for (ns, text) in [(0i64, "0s"), (1, "1ns"), (1500, "1.5µs"), (2_000_000, "2ms"), (1_000_000_000, "1s"), (90_000_000_000, "1m30s"), (3_600_000_000_000, "1h0m0s"), (5_400_500_000_000, "1h30m0.5s"), (-1_500_000_000, "-1.5s")] { assert go_duration(ns) == text }
+}
+
+test "subjects: within and colliding" {
+    // inner, outer, within, colliding
+    for (a, b, within, collide) in [("a", "a", true, true), ("a", "b", false, false), ("a.b", "a.*", true, true), ("a.*", "a.b", false, true), ("a.*", "*.b", false, true), ("a.>", "a.*", false, true), ("a.*", "a.>", true, true), ("a", "a.>", false, false), ("a.>", "a", false, false), ("a.b.c", ">", true, true), (">", "a.b", false, true), ("a.*.c", "a.b.*", false, true), ("a.*.c", "a.b.d", false, false), ("*", "a.b", false, false), ("a.b", "a", false, false), ("a.*x", "a.b", false, false), ("*.*", "a.>", false, true)] {
+        assert subject_within(a, b) == within && subjects_collide(a, b) == collide && subjects_collide(b, a) == collide
+    }
+    for bad in ["", "a..b", ".a", "a.", "a b", "a\tb", ">.a", "a.>.b"] { assert !valid_js_subject(bad) }
+    for good in ["a", "*", ">", "a.*.>", "a*", "a>.b"] { assert valid_js_subject(good) }
+}
+
+test "many subjects are compared in little time" {
+    let cfg = StreamConfig { name: "S", subjects: [] }
+    for i in 0..20_000u64 { cfg.subjects.push("a.b.$i") }
+    cfg.subjects.push("c.*")
+    assert check_stream(mut cfg, false) is .Ok(_)
+    cfg.subjects.push("a.b.7")
+    assert check_stream(mut cfg, false) is .Err(e) && e.description == "subject \"a.b.7\" overlaps with \"a.b.7\""
+    for i in 0..300u64 { cfg.subjects.push("d.$i.*") }
+    assert check_stream(mut cfg, false) is .Err(e) && e.description == "too many subjects with wildcards"
+}
+
+test "the state of a stream" {
+    let out = std.bytes.Bytes.new()
+    write_stream_state(mut out, StreamState {}, 0, .None, .None)
+    assert std.bytes.Bytes.into_str_lossy(move out) == "{\"messages\":0,\"bytes\":0,\"first_seq\":0,\"first_ts\":\"0001-01-01T00:00:00Z\",\"last_seq\":0,\"last_ts\":\"0001-01-01T00:00:00Z\",\"consumer_count\":0}"
+    out = std.bytes.Bytes.new()
+    let state = StreamState { messages: 2, bytes: 9, first_seq: 1, first_time: 1_000_000_000, last_seq: 4, last_time: 2_000_000_000, num_subjects: 2, num_deleted: 2 }
+    write_stream_state(mut out, state, 3, .Some([2, 3]), .Some([("b", 1), ("a>", 1)]))
+    assert std.bytes.Bytes.into_str_lossy(move out) == "{\"messages\":2,\"bytes\":9,\"first_seq\":1,\"first_ts\":\"1970-01-01T00:00:01Z\",\"last_seq\":4,\"last_ts\":\"1970-01-01T00:00:02Z\",\"num_subjects\":2,\"subjects\":{\"a\\u003e\":1,\"b\":1},\"num_deleted\":2,\"deleted\":[2,3],\"consumer_count\":3}"
+}
+
+test "errors as they are sent" {
+    let out = std.bytes.Bytes.new()
+    write_error(mut out, api_error(JS_STREAM_NOT_FOUND))
+    assert std.bytes.Bytes.into_str_lossy(move out) == "{\"code\":404,\"err_code\":10059,\"description\":\"stream not found\"}"
+    assert api_error_with(JS_CONSUMER_NAME_TOO_LONG, "255").description == "consumer name is too long, maximum allowed is 255"
+}
+
+/// All fields, so that one that is neither written nor read shows.
+priv fn same_stream(a: StreamConfig, b: StreamConfig) -> bool {
+    a.name == b.name && a.description == b.description && a.subjects == b.subjects && a.retention == b.retention
+        && a.max_consumers == b.max_consumers && a.max_msgs == b.max_msgs && a.max_bytes == b.max_bytes && a.max_age_ns == b.max_age_ns
+        && a.max_msgs_per_subject == b.max_msgs_per_subject && a.max_msg_size == b.max_msg_size && a.discard == b.discard && a.discard_new_per_subject == b.discard_new_per_subject
+        && a.storage == b.storage && a.no_ack == b.no_ack && a.duplicate_window_ns == b.duplicate_window_ns && a.first_seq == b.first_seq
+        && a.allow_direct == b.allow_direct && a.sealed == b.sealed && a.deny_delete == b.deny_delete && a.deny_purge == b.deny_purge
+        && a.allow_rollup == b.allow_rollup && a.consumer_inactive_threshold_ns == b.consumer_inactive_threshold_ns && a.consumer_max_ack_pending == b.consumer_max_ack_pending && a.metadata == b.metadata
+}
+
+priv fn same_consumer(a: ConsumerConfig, b: ConsumerConfig) -> bool {
+    a.durable == b.durable && a.name == b.name && a.description == b.description && a.deliver_policy == b.deliver_policy
+        && a.opt_start_seq == b.opt_start_seq && a.opt_start_time == b.opt_start_time && a.ack_policy == b.ack_policy && a.ack_wait_ns == b.ack_wait_ns
+        && a.max_deliver == b.max_deliver && a.backoff_ns == b.backoff_ns && a.filter_subject == b.filter_subject && a.filter_subjects == b.filter_subjects
+        && a.replay_policy == b.replay_policy && a.rate_limit_bps == b.rate_limit_bps && a.sample_freq == b.sample_freq && a.max_waiting == b.max_waiting
+        && a.max_ack_pending == b.max_ack_pending && a.flow_control == b.flow_control && a.headers_only == b.headers_only && a.max_batch == b.max_batch
+        && a.max_expires_ns == b.max_expires_ns && a.max_bytes == b.max_bytes && a.deliver_subject == b.deliver_subject && a.deliver_group == b.deliver_group
+        && a.idle_heartbeat_ns == b.idle_heartbeat_ns && a.inactive_threshold_ns == b.inactive_threshold_ns && a.num_replicas == b.num_replicas && a.mem_storage == b.mem_storage && a.pause_until == b.pause_until
+        && a.metadata == b.metadata
+}
+
+priv fn random_text(mut t: std.Tape) -> str {
+    let parts: Vec<str> = ["a", "b.c", " ", "\"", "\\", "\n", "<&>", "\u{e9}", "\u{1f600}", "\u{2028}", "\u{1}", "\u{7f}", "*", ">", "$$JS"]
+    let text = ""
+    for _ in 0..t.pick(5) { text.push(parts[t.pick(parts.len())]) }
+    text
+}
+
+priv fn random_int(mut t: std.Tape) -> i64 {
+    match t.pick(6) {
+        0 => 0
+        1 => -1
+        2 => i64.MIN
+        3 => i64.MAX
+        4 => t.pick(1000).to_i64()
+        _ => t.pick(4_000_000_000).to_i64() * 1_000_003
+    }
+}
+
+priv fn random_metadata(mut t: std.Tape) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    for _ in 0..t.pick(4) { pairs.push((random_text(mut t), random_text(mut t))) }
+    sorted_pairs(pairs)
+}
+
+priv fn random_texts(mut t: std.Tape) -> Vec<str> {
+    let texts: Vec<str> = []
+    for _ in 0..t.pick(4) { texts.push(random_text(mut t)) }
+    texts
+}
+
+test "stored settings come back as they were" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let s = StreamConfig {
+        name: random_text(mut t), description: random_text(mut t), subjects: random_texts(mut t)
+        retention: [Retention.Limits, .Interest, .WorkQueue][t.pick(3)], max_consumers: random_int(mut t), max_msgs: random_int(mut t), max_bytes: random_int(mut t)
+        max_age_ns: random_int(mut t), max_msgs_per_subject: random_int(mut t), max_msg_size: t.pick(5000).to_i64() - 1
+        discard: if t.pick(2) == 0 { .Old } else { .New }, discard_new_per_subject: t.pick(2) == 0, storage: if t.pick(2) == 0 { .File } else { .Memory }
+        no_ack: t.pick(2) == 0, duplicate_window_ns: random_int(mut t), first_seq: t.pick(3) * 9_000_000_000_000_000_000, allow_direct: t.pick(2) == 0
+        sealed: t.pick(2) == 0, deny_delete: t.pick(2) == 0, deny_purge: t.pick(2) == 0, allow_rollup: t.pick(2) == 0
+        consumer_inactive_threshold_ns: random_int(mut t), consumer_max_ack_pending: random_int(mut t), metadata: random_metadata(mut t)
+    }
+    assert parse_stream_config(stream_json(s, false)) is .Ok(back) && same_stream(back.cfg, s)
+    let c = ConsumerConfig {
+        durable: random_text(mut t), name: random_text(mut t), description: random_text(mut t)
+        deliver_policy: [DeliverPolicy.All, .Last, .New, .ByStartSequence, .ByStartTime, .LastPerSubject][t.pick(6)], opt_start_seq: t.pick(3) * 9_000_000_000_000_000_000
+        opt_start_time: if t.pick(2) == 0 { .None } else { .Some(random_int(mut t)) }, ack_policy: [AckPolicy.None, .All, .Explicit][t.pick(3)]
+        ack_wait_ns: random_int(mut t), max_deliver: random_int(mut t), backoff_ns: if t.pick(2) == 0 { [] } else { [random_int(mut t), random_int(mut t)] }
+        filter_subject: random_text(mut t), filter_subjects: random_texts(mut t), replay_policy: if t.pick(2) == 0 { .Instant } else { .Original }
+        rate_limit_bps: t.pick(3), sample_freq: random_text(mut t), max_waiting: random_int(mut t), max_ack_pending: random_int(mut t), flow_control: t.pick(2) == 0
+        headers_only: t.pick(2) == 0, max_batch: random_int(mut t), max_expires_ns: random_int(mut t), max_bytes: random_int(mut t), deliver_subject: random_text(mut t)
+        deliver_group: random_text(mut t), idle_heartbeat_ns: random_int(mut t), inactive_threshold_ns: random_int(mut t), num_replicas: t.pick(2).to_i64(), mem_storage: t.pick(2) == 0
+        pause_until: if t.pick(2) == 0 { .None } else { .Some(random_int(mut t)) }, metadata: random_metadata(mut t)
+    }
+    assert parse_consumer_config(consumer_json(c, false)) is .Ok(back) && same_consumer(back, c)
+    // As stored before the field was written.
+    let older = consumer_json(c, false).replace("\"num_replicas\":${c.num_replicas},", "").replace(",\"num_replicas\":${c.num_replicas}", "")
+    assert !older.contains("num_replicas") && parse_consumer_config(older) is .Ok(old) && old.num_replicas == 0 && old.name == c.name
+}
+
+test "damaged requests never crash the readers" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let parts: Vec<str> = ["{", "}", "[", "]", ",", ":", "\"", "\\", "\\u", "\\ud800", "null", "true", "1", "-", "e", ".", " ", "\n", "\u{e9}", "\u{1}", "9999999999999999999", "2024-01-02T03:04:05Z", "[[[[", "{\"a\":"]
+    let texts: Vec<str> = [
+        "{\"name\":\"S\",\"subjects\":[\"a.*\",\"b\"],\"max_age\":5000000000,\"metadata\":{\"a\":\"b\"},\"consumer_limits\":{\"max_ack_pending\":5},\"placement\":null,\"compression\":\"none\"}"
+        "{\"stream_name\":\"S\",\"config\":{\"durable_name\":\"C\",\"opt_start_time\":\"2024-01-02T03:04:05.5+01:00\",\"backoff\":[1,2],\"filter_subjects\":[\"a.b\",\"b\"],\"sample_freq\":\"5%\"},\"action\":\"create\"}"
+        "{\"seq\":5,\"start_time\":\"2024-01-02T03:04:05Z\",\"multi_last\":[\"a\"],\"batch\":7,\"no_hdr\":true}"
+    ]
+    let text = texts[t.pick(3)].clone()
+    for _ in 0..t.pick(4) {
+        let at = t.pick(text.len() + 1)
+        if !text.is_char_boundary(at) { continue }
+        let skip = if at < text.len() && text.byte(at) < 128 { t.pick(2) } else { 0 }
+        text = "${text[0..at]}${parts[t.pick(parts.len())]}${text[at + skip..]}"
+    }
+    let stream = StreamConfig { name: "S", subjects: ["a.*", "b"] }
+    if parse_stream_config(text) is .Ok(req) {
+        let changed = req.clone()
+        if check_stream(mut changed.cfg, changed.pedantic) is .Ok(_) { assert parse_stream_config(stream_json(changed.cfg, false)) is .Ok(back) && same_stream(back.cfg, changed.cfg) }
+        let _ = check_update(stream, mut changed.cfg, false)
+    }
+    if parse_consumer_request(text) is .Ok(req) {
+        let cfg = req.cfg.clone()
+        let _ = check_consumer(mut cfg, stream, req.pedantic)
+    }
+    let _ = parse_msg_get(text)
+    let _ = parse_stream_info_request(text)
+    let _ = parse_pause(text)
+    let _ = parse_next_request(text)
+    let _ = is_empty_request(text)
+    let _ = parse_time(text)
+}

@@ -1,0 +1,2416 @@
+namespace nats
+
+priv const WALL: i64 = 1_800_000_000_000_000_000
+
+/// A server without sockets: a broker, JetStream, one client and a clock. Every test gives the store
+/// a folder of the file system it provides.
+priv linear struct JsRig {
+    b: Broker
+    /// One, unless the server is down.
+    js: Vec<JetStream>
+    c: u64
+    now: u64
+    wall: i64
+    inboxes: u64
+    warnings: Vec<str>
+}
+
+priv struct NoStart { why: str }
+
+priv fn JsRig.blank(now: u64, wall: i64) -> JsRig {
+    let b = Broker.new(Config { jetstream: .Some(JetStreamSettings {}) }, "NID", std.crypto.SipKey.from_bytes([7; 16]), 42, "nonce secret for the tests only")
+    JsRig { b, js: Vec.new_linear(), c: 0, now, wall, inboxes: 0, warnings: [] }
+}
+
+priv fn rig_open(settings: JetStreamSettings) -> JsRig needs { std.sys.Fs, std.sys.Random } fails { NoStart } {
+    let r = JsRig.blank(SECOND, WALL)
+    if r.start(settings) is .Some(why) {
+        r.close()
+        fail NoStart { why }
+    }
+    r.c = r.client()
+    r
+}
+
+/// Opens JetStream; answers why that failed.
+priv fn JsRig.start(mut r: JsRig, settings: JetStreamSettings) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    match move JetStream.open(settings, mut r.b, r.now, r.wall, mut r.warnings) {
+        .Ok(js) => {
+            r.js.push_linear(move js)
+            .None
+        }
+        .Err(why) => .Some(why)
+    }
+}
+
+/// Answers what could not be written.
+priv fn JsRig.stop(mut r: JsRig) -> Vec<str> needs { std.sys.Fs } {
+    match move (try r.js.pop_linear()) {
+        .Ok(js) => js.close(mut r.b)
+        .Err(_) => []
+    }
+}
+
+/// A new client that listens on `_INBOX.<slot>.*`.
+priv fn JsRig.client(mut r: JsRig) -> u64 {
+    let c = r.b.open("", r.now)
+    r.b.clients[c].rx.push_str("CONNECT {\"verbose\":false,\"pedantic\":false,\"headers\":true,\"no_responders\":true,\"protocol\":1}\r\n")
+    let _ = r.b.process(c, r.now)
+    let _ = r.take(c)
+    c
+}
+
+priv fn JsRig.take(mut r: JsRig, c: u64) -> str {
+    let out = r.b.clients[c].tx.to_str_range(r.b.clients[c].tx_off, r.b.clients[c].tx.len()) ?? "<not utf-8>"
+    r.b.sent(c, r.b.clients[c].tx.len() - r.b.clients[c].tx_off, r.now)
+    out
+}
+
+/// Runs turns until there is nothing more to do now.
+priv fn JsRig.settle(mut r: JsRig) needs { std.sys.Fs } {
+    while r.js[0].turn(mut r.b, r.now, r.wall) { r.b.queued = 0 }
+}
+
+/// Sends protocol text from client `c`, lets the server work, and answers what `c` then received.
+priv fn JsRig.say(mut r: JsRig, c: u64, text: str) -> str needs { std.sys.Fs } {
+    r.b.clients[c].rx.push_str(text)
+    while r.b.process(c, r.now) {
+        r.b.queued = 0
+        r.settle()
+    }
+    r.settle()
+    r.take(c)
+}
+
+priv fn JsRig.pass(mut r: JsRig, ns: u64) needs { std.sys.Fs } {
+    r.now += ns
+    r.wall += ns.to_i64()
+    r.settle()
+}
+
+/// The bodies of the messages in what a client received, headers cut, one per line.
+priv fn bodies(received: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < received.len() {
+        let end = received.find_from("\r\n", at) ?? received.len()
+        let line = received[at..end].clone()
+        let words = line.split(" ")
+        at = end + 2
+        if words[0] != "MSG" && words[0] != "HMSG" { continue }
+        let size = std.num.parse_u64(words[words.len() - 1]) ?? 0
+        let skip = if words[0] == "HMSG" { std.num.parse_u64(words[words.len() - 2]) ?? 0 } else { 0 }
+        if out.len() > 0 { out.push("\n") }
+        out.push(received[at + skip..at + size])
+        at += size + 2
+    }
+    out
+}
+
+/// A request with an optional header block; answers the body of the reply.
+priv fn JsRig.ask_with(mut r: JsRig, subject: str, header: str, body: str) -> str needs { std.sys.Fs } { bodies(r.ask_raw(subject, header, body)) }
+
+priv fn JsRig.ask_raw(mut r: JsRig, subject: str, header: str, body: str) -> str needs { std.sys.Fs } {
+    r.inboxes += 1
+    let inbox = "_INBOX.${r.c}.${r.inboxes}"
+    let c = r.c
+    let sub = "SUB $inbox r${r.inboxes}\r\n"
+    let msg = if header.len() == 0 { "PUB $subject $inbox ${body.len()}\r\n$body\r\n" } else {
+        let h = "NATS/1.0\r\n$header\r\n\r\n"
+        "HPUB $subject $inbox ${h.len()} ${h.len() + body.len()}\r\n$h$body\r\n"
+    }
+    let answer = r.say(c, "$sub$msg")
+    let _ = r.say(c, "UNSUB r${r.inboxes}\r\n")
+    answer
+}
+
+priv fn JsRig.ask(mut r: JsRig, subject: str, body: str) -> str needs { std.sys.Fs } { r.ask_with(subject, "", body) }
+
+priv fn JsRig.close(move r: JsRig) needs { std.sys.Fs } {
+    let JsRig { b, js, .. } = move r
+    for one in move js { let _ = one.close(mut b) }
+}
+
+priv fn expect_has(text: str, part: str) needs { std.sys.Stdio } {
+    if !text.contains(part) {
+        std.sys.Stdio.eprintln("got:  $text")
+        std.sys.Stdio.eprintln("want: $part")
+    }
+    assert text.contains(part)
+}
+
+test "a message is stored and acknowledged" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        for storage in ["file", "memory"] {
+            let r = rig_open(JetStreamSettings { store_dir: "/s" })?
+            defer JsRig.close(move r)
+            let made = r.ask("$$JS.API.STREAM.CREATE.S", "{\"name\":\"S\",\"subjects\":[\"a.*\"],\"storage\":\"$storage\"}")
+            expect_has(made, "{\"type\":\"io.nats.jetstream.api.v1.stream_create_response\",\"config\":{\"name\":\"S\"")
+            assert made.ends_with(",\"did_create\":true}")
+            assert r.ask("a.x", "hi") == "{\"stream\":\"S\",\"seq\":1}"
+            assert r.ask("a.y", "ho") == "{\"stream\":\"S\",\"seq\":2}"
+            expect_has(r.ask("$$JS.API.STREAM.INFO.S", ""), "\"messages\":2")
+            expect_has(r.ask("$$JS.API.STREAM.MSG.GET.S", "{\"seq\":2}"), "\"message\":{\"subject\":\"a.y\",\"seq\":2,\"data\":\"aG8=\",\"time\":\"")
+            assert r.ask("$$JS.API.STREAM.DELETE.S", "") == "{\"type\":\"io.nats.jetstream.api.v1.stream_delete_response\",\"success\":true}"
+            expect_has(r.ask("$$JS.API.STREAM.INFO.S", ""), "\"err_code\":10059")
+            expect_has(r.ask_raw("a.x", "", "hi"), "NATS/1.0 503")
+        }
+    }
+}
+
+/// A stream `S` on `s.>` with extra settings, which start with a comma if there are any.
+priv fn JsRig.stream(mut r: JsRig, more: str) needs { std.sys.Fs, std.sys.Stdio } {
+    expect_has(r.ask("$$JS.API.STREAM.CREATE.S", "{\"name\":\"S\",\"subjects\":[\"s.>\"]$more}"), "\"did_create\":true")
+}
+
+priv fn JsRig.consumer(mut r: JsRig, name: str, more: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let body = "{\"stream_name\":\"S\",\"config\":{\"durable_name\":\"$name\",\"ack_policy\":\"explicit\"$more}}"
+    expect_has(r.ask("$$JS.API.CONSUMER.CREATE.S.$name", body), "\"name\":\"$name\"")
+}
+
+/// Ack subjects of the messages in what a client received.
+priv fn replies(received: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in received.split("\r\n") {
+        if !line.starts_with("MSG ") && !line.starts_with("HMSG ") { continue }
+        for word in line.split(" ") { if word.starts_with("$$JS.ACK.") { out.push(word.clone()) } }
+    }
+    out
+}
+
+/// Pulls up to `n` messages that are there now, and answers what came.
+priv fn JsRig.pull(mut r: JsRig, name: str, n: u64) -> str needs { std.sys.Fs } {
+    r.ask_raw("$$JS.API.CONSUMER.MSG.NEXT.S.$name", "", "{\"batch\":$n,\"no_wait\":true}")
+}
+
+priv fn JsRig.publish(mut r: JsRig, subject: str, body: str) needs { std.sys.Fs, std.sys.Stdio } {
+    expect_has(r.ask(subject, body), "{\"stream\":\"S\",\"seq\":")
+}
+
+priv fn JsRig.state(mut r: JsRig) -> str needs { std.sys.Fs } {
+    let info = r.ask("$$JS.API.STREAM.INFO.S", "")
+    let from = info.find("\"state\":") ?? 0
+    info[from..].clone()
+}
+
+test "a consumer delivers, and an ack is confirmed" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = rig_open(JetStreamSettings { store_dir: "/s" })?
+        defer JsRig.close(move r)
+        r.stream("")
+        r.consumer("C", "")
+        r.publish("s.a", "one")
+        r.publish("s.b", "two")
+        let got = r.pull("C", 5)
+        assert bodies(got) == "one\ntwo\n"
+        let acks = replies(got)
+        assert acks.len() == 2
+        expect_has(acks[0], "$$JS.ACK._.szMpdrwD.S.C.1.1.1.")
+        assert r.ask_raw(acks[0], "", "").starts_with("MSG ")
+        // The old form of the subject is accepted too.
+        let old = "$$JS.ACK.S.C.${acks[1]["$$JS.ACK._.szMpdrwD.S.C.".len()..]}"
+        assert r.ask_raw(old, "", "+ACK").starts_with("MSG ")
+        let info = r.ask("$$JS.API.CONSUMER.INFO.S.C", "")
+        expect_has(info, "{\"type\":\"io.nats.jetstream.api.v1.consumer_info_response\",\"stream_name\":\"S\",\"name\":\"C\",\"created\":\"")
+        expect_has(info, "\"ack_floor\":{\"consumer_seq\":2,\"stream_seq\":2,\"last_active\":\"")
+        expect_has(info, "\"num_ack_pending\":0,\"num_redelivered\":0,\"num_waiting\":0,\"num_pending\":0,\"ts\":\"")
+        expect_has(r.ask("$$JS.API.CONSUMER.NAMES.S", ""), "\"total\":1,\"offset\":0,\"limit\":1024,\"consumers\":[\"C\"]}")
+        expect_has(r.ask("$$JS.API.CONSUMER.LIST.S", ""), "\"limit\":256,\"consumers\":[{\"stream_name\":\"S\",\"name\":\"C\"")
+        assert r.ask("$$JS.API.CONSUMER.DELETE.S.C", "") == "{\"type\":\"io.nats.jetstream.api.v1.consumer_delete_response\",\"success\":true}"
+        expect_has(r.ask("$$JS.API.CONSUMER.INFO.S.C", ""), "\"err_code\":10014")
+        expect_has(r.pull("C", 1), "NATS/1.0 503")
+    }
+}
+
+test "work queue and interest streams drop what is acknowledged" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        for retention in ["workqueue", "interest"] {
+            let r = rig_open(JetStreamSettings { store_dir: "/s" })?
+            defer JsRig.close(move r)
+            r.stream(",\"retention\":\"$retention\",\"storage\":\"memory\"")
+            r.consumer("A", ",\"filter_subject\":\"s.a\"")
+            r.consumer("B", ",\"filter_subject\":\"s.b\"")
+            r.publish("s.a", "1")
+            r.publish("s.b", "2")
+            r.publish("s.c", "3")
+            // Nobody wants the third: a work queue keeps it, an interest stream does not.
+            let rest: u64 = if retention == "workqueue" { 1 } else { 0 }
+            expect_has(r.state(), "\"messages\":${2 + rest},")
+            expect_has(r.state(), "\"last_seq\":3,")
+            for name in ["A", "B"] { for ack in replies(r.pull(name, 9)) { let _ = r.ask(ack, "") } }
+            expect_has(r.state(), "\"messages\":$rest,")
+            if retention == "workqueue" {
+                expect_has(r.ask("$$JS.API.CONSUMER.CREATE.S.X", "{\"stream_name\":\"S\",\"config\":{\"durable_name\":\"X\",\"ack_policy\":\"explicit\"}}"), "\"err_code\":10099")
+                expect_has(r.ask("$$JS.API.CONSUMER.CREATE.S.X", "{\"stream_name\":\"S\",\"config\":{\"durable_name\":\"X\",\"ack_policy\":\"explicit\",\"filter_subject\":\"s.*\"}}"), "\"err_code\":10100")
+            } else {
+                // What only a deleted consumer needed goes with it.
+                r.publish("s.a", "4")
+                expect_has(r.state(), "\"messages\":1,")
+                let _ = r.ask("$$JS.API.CONSUMER.DELETE.S.A", "")
+                expect_has(r.state(), "\"messages\":0,")
+            }
+        }
+    }
+}
+
+test "a push consumer delivers while someone listens" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = rig_open(JetStreamSettings { store_dir: "/s" })?
+        defer JsRig.close(move r)
+        r.stream("")
+        r.consumer("P", ",\"deliver_subject\":\"to.me\"")
+        r.publish("s.a", "early")
+        let c = r.client()
+        let got = r.say(c, "SUB to.me 1\r\n")
+        assert bodies(got) == "early"
+        r.publish("s.a", "late")
+        r.pass(1)
+        assert bodies(r.take(c)) == "late"
+        // Nobody acknowledged: they come again after the ack wait.
+        r.pass(31 * SECOND)
+        assert bodies(r.take(c)) == "early\nlate"
+        let _ = r.say(c, "UNSUB 1\r\n")
+        r.pass(31 * SECOND)
+        assert r.take(c) == ""
+    }
+}
+
+test "an unused ephemeral consumer goes away" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = rig_open(JetStreamSettings { store_dir: "/s" })?
+        defer JsRig.close(move r)
+        r.stream("")
+        expect_has(r.ask("$$JS.API.CONSUMER.CREATE.S", "{\"stream_name\":\"S\",\"config\":{\"ack_policy\":\"explicit\"}}"), "\"inactive_threshold\":5000000000")
+        r.pass(4 * SECOND)
+        expect_has(r.ask("$$JS.API.CONSUMER.NAMES.S", ""), "\"total\":1")
+        r.pass(2 * SECOND)
+        expect_has(r.ask("$$JS.API.CONSUMER.NAMES.S", ""), "\"total\":0")
+        let files = std.sys.Fs.list("/s/nats-blood/streams/n-+s/consumers") ?? []
+        assert files.len() == 0
+    }
+}
+
+test "publishing checks what the headers expect" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = rig_open(JetStreamSettings { store_dir: "/s" })?
+        defer JsRig.close(move r)
+        r.stream(",\"max_msg_size\":200,\"allow_rollup_hdrs\":true")
+        assert r.ask_with("s.a", "Nats-Msg-Id: x", "1") == "{\"stream\":\"S\",\"seq\":1}"
+        assert r.ask_with("s.a", "Nats-Msg-Id: x", "1") == "{\"stream\":\"S\",\"seq\":1,\"duplicate\": true}"
+        assert r.ask_with("s.a", "Nats-Expected-Stream: T", "1") == "{\"error\":{\"code\":400,\"err_code\":10060,\"description\":\"expected stream does not match\"},\"stream\":\"S\",\"seq\":0}"
+        expect_has(r.ask_with("s.a", "Nats-Expected-Last-Sequence: 7", "1"), "\"err_code\":10071,\"description\":\"wrong last sequence: 1\"")
+        expect_has(r.ask_with("s.b", "Nats-Expected-Last-Subject-Sequence: 1", "1"), "\"description\":\"wrong last sequence: 0\"")
+        expect_has(r.ask_with("s.a", "Nats-Expected-Last-Msg-Id: y", "1"), "\"err_code\":10070,\"description\":\"wrong last msg ID: x\"")
+        expect_has(r.ask("s.a", "0123456789".repeat(21)), "\"err_code\":10054")
+        assert r.ask_with("s.a", "Nats-Expected-Last-Sequence: 1\r\nNats-Expected-Last-Subject-Sequence: 1", "2") == "{\"stream\":\"S\",\"seq\":2}"
+        assert r.ask_with("s.a", "Nats-Rollup: sub", "3") == "{\"stream\":\"S\",\"seq\":3}"
+        expect_has(r.state(), "\"messages\":1,")
+        let refused: Vec<(str, u32)> = [("Nats-TTL: x", 10165), ("Nats-TTL: 0", 10165), ("Nats-TTL: 5", 10166), ("Nats-TTL: 1m", 10166), ("Nats-Incr: 1", 10168), ("Nats-Incr: x", 10171), ("Nats-Batch-Id: b", 10174)
+            ("Nats-Schedule: @at x", 10188), ("Nats-Scheduler: x", 10212), ("Nats-Stream-Source: x", 10227)]
+        for bad in refused {
+            expect_has(r.ask_with("s.a", bad.0, "1"), "\"err_code\":${bad.1},")
+        }
+        // The sequence may be that of the last message on any of several subjects.
+        assert r.ask_with("s.z", "Nats-Expected-Last-Subject-Sequence: 3\r\nNats-Expected-Last-Subject-Sequence-Subject: s.*", "z") == "{\"stream\":\"S\",\"seq\":4}"
+        // The window has passed.
+        r.pass(121 * SECOND)
+        assert r.ask_with("s.a", "Nats-Msg-Id: x", "1") == "{\"stream\":\"S\",\"seq\":5}"
+    }
+}
+
+test "limits hold" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = rig_open(JetStreamSettings { store_dir: "/s" })?
+        defer JsRig.close(move r)
+        r.stream(",\"max_msgs\":3,\"max_msgs_per_subject\":2,\"max_age\":10000000000")
+        for subject in ["s.a", "s.a", "s.a", "s.b", "s.c"] { r.publish(subject, "x") }
+        expect_has(r.state(), "\"messages\":3,")
+        expect_has(r.state(), "\"first_seq\":3,")
+        r.pass(10 * SECOND)
+        expect_has(r.state(), "\"messages\":0,")
+        expect_has(r.ask("$$JS.API.STREAM.UPDATE.S", "{\"name\":\"S\",\"subjects\":[\"s.>\"],\"max_msgs\":2,\"max_msgs_per_subject\":1,\"discard\":\"new\",\"discard_new_per_subject\":true}"), "\"discard_new_per_subject\":true")
+        r.publish("s.a", "1")
+        expect_has(r.ask("s.a", "2"), "\"err_code\":10077,\"description\":\"maximum messages per subject exceeded\"")
+        r.publish("s.b", "1")
+        expect_has(r.ask("s.c", "2"), "\"description\":\"maximum messages exceeded\"")
+    }
+}
+
+test "direct gets" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = rig_open(JetStreamSettings { store_dir: "/s" })?
+        defer JsRig.close(move r)
+        r.stream(",\"allow_direct\":true")
+        for n in 1..6 { r.publish("s.${n % 2}", "$n") }
+        let one = r.ask_raw("$$JS.API.DIRECT.GET.S.s.1", "", "")
+        assert bodies(one) == "5"
+        expect_has(one, "NATS/1.0\r\nNats-Stream: S\r\nNats-Subject: s.1\r\nNats-Sequence: 5\r\nNats-Time-Stamp: 2027-01-15T")
+        assert bodies(r.ask_raw("$$JS.API.DIRECT.GET.S", "", "{\"seq\":2}")) == "2"
+        expect_has(r.ask_raw("$$JS.API.DIRECT.GET.S", "", "{\"seq\":9}"), "NATS/1.0 404 Message Not Found\r\n\r\n")
+        expect_has(r.ask_raw("$$JS.API.DIRECT.GET.S", "", ""), "NATS/1.0 408 Empty Request\r\n\r\n")
+        let batch = r.ask_raw("$$JS.API.DIRECT.GET.S", "", "{\"next_by_subj\":\"s.1\",\"batch\":2}")
+        assert bodies(batch) == "1\n3\n"
+        expect_has(batch, "NATS/1.0 204 EOB\r\nNats-Num-Pending: 1\r\nNats-Last-Sequence: 3\r\n\r\n")
+        let many = r.ask_raw("$$JS.API.DIRECT.GET.S", "", "{\"multi_last\":[\"s.*\"]}")
+        assert bodies(many) == "4\n5\n"
+        expect_has(many, "Nats-Num-Pending: 0\r\nNats-Last-Sequence: 5\r\nNats-UpTo-Sequence: 5\r\n\r\n")
+    }
+}
+
+test "the rest of the stream API" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = rig_open(JetStreamSettings { store_dir: "/s" })?
+        defer JsRig.close(move r)
+        assert r.ask("$$JS.API.STREAM.NAMES", "") == "{\"type\":\"io.nats.jetstream.api.v1.stream_names_response\",\"total\":0,\"offset\":0,\"limit\":1024,\"streams\":null}"
+        r.stream("")
+        for n in 0..5 { r.publish("s.$n", "$n") }
+        expect_has(r.ask("$$JS.API.STREAM.NAMES", "{\"subject\":\"s.1\"}"), "\"total\":1,\"offset\":0,\"limit\":1024,\"streams\":[\"S\"]}")
+        expect_has(r.ask("$$JS.API.STREAM.LIST", ""), "\"limit\":256,\"streams\":[{\"config\":{\"name\":\"S\"")
+        expect_has(r.ask("$$JS.API.STREAM.CREATE.T", "{\"name\":\"T\",\"subjects\":[\"s.1\"]}"), "\"err_code\":10065")
+        expect_has(r.ask("$$JS.API.STREAM.CREATE.S", "{\"name\":\"S\",\"subjects\":[\"t\"]}"), "\"err_code\":10058")
+        expect_has(r.ask("$$JS.API.STREAM.CREATE.S", "{"), "\"err_code\":10025")
+        assert r.ask("$$JS.API.STREAM.MSG.DELETE.S", "{\"seq\":2}") == "{\"type\":\"io.nats.jetstream.api.v1.stream_msg_delete_response\",\"success\":true}"
+        expect_has(r.ask("$$JS.API.STREAM.MSG.DELETE.S", "{\"seq\":2}"), "\"err_code\":10043,\"description\":\"sequence 2 not found\"")
+        expect_has(r.ask("$$JS.API.STREAM.INFO.S", "{\"deleted_details\":true,\"subjects_filter\":\"s.>\"}"), "\"deleted\":[2]")
+        assert r.ask("$$JS.API.STREAM.PURGE.S", "{\"filter\":\"s.3\"}") == "{\"type\":\"io.nats.jetstream.api.v1.stream_purge_response\",\"success\":true,\"purged\":1}"
+        expect_has(r.ask("$$JS.API.STREAM.PURGE.S", ""), "\"purged\":3}")
+        expect_has(r.ask("$$JS.API.INFO", ""), "\"streams\":1,\"consumers\":0,\"limits\":{")
+        expect_has(r.ask_with("$$JS.API.INFO", "Nats-Required-Api-Level: 99", ""), "\"err_code\":10185")
+        assert r.ask_raw("$$JS.API.STREAM.WHAT.S", "", "") == ""
+        expect_has(r.ask("$$JS.API.STREAM.LEADER.STEPDOWN.S", ""), "stream_leader_stepdown_response\",\"error\":{\"code\":503,\"err_code\":10010")
+    }
+}
+
+/// What clients know about one stream and its consumer `C`: only what was confirmed is certain.
+priv struct Ledger {
+    name: str
+    /// Body by sequence, as confirmed.
+    kept: Map<u64, str>
+    /// Bodies whose publish was not confirmed: stored or not.
+    maybe: Vec<str> = []
+    acked: Map<u64, bool>
+    /// Deleted or acknowledged, but nobody confirmed it.
+    maybe_gone: Map<u64, bool>
+    /// `STREAM.CREATE` and the consumer were confirmed.
+    ready: bool = false
+}
+
+priv fn Ledger.new(name: str) -> Ledger { Ledger { name: name.clone(), kept: Map.new(), acked: Map.new(), maybe_gone: Map.new() } }
+
+priv struct Trip {
+    dice: std.rand.Rng
+    limits: Ledger
+    queue: Ledger
+    next: u64 = 0
+    now: u64 = SECOND
+    wall: i64 = WALL
+    /// `T` comes and goes: whether it exists, `None` when nobody knows.
+    extra: Option<bool> = .Some(false)
+    confirmed: u64 = 0
+    refused: u64 = 0
+    opened: u64 = 0
+    checked: u64 = 0
+}
+
+priv fn number_after(text: str, mark: str) -> Option<u64> {
+    let at = text.find(mark) ?? text.len()
+    if at == text.len() { return .None }
+    let from = at + mark.len()
+    let to = from
+    while to < text.len() && text.byte(to) >= '0' && text.byte(to) <= '9' { to += 1 }
+    (try std.num.parse_u64(text[from..to])).ok()
+}
+
+/// Header, subject and body of each delivered message are reduced to `(ack subject, body)`.
+priv fn deliveries(received: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let lines = received.split("\r\n")
+    for n in 0..lines.len() {
+        if !lines[n].starts_with("MSG ") { continue }
+        let words = lines[n].split(" ")
+        if words.len() == 5 && words[3].starts_with("$$JS.ACK.") { out.push((words[3].clone(), lines[n + 1].clone())) }
+    }
+    out
+}
+
+priv fn Ledger.setup(mut l: Ledger, mut r: JsRig) needs { std.sys.Fs } {
+    if l.ready { return }
+    let more = if l.name == "W" { ",\"retention\":\"workqueue\"" } else { ",\"allow_direct\":true" }
+    let made = r.ask("$$JS.API.STREAM.CREATE.${l.name}", "{\"name\":\"${l.name}\",\"subjects\":[\"${l.name}.*\"]$more}")
+    if !made.contains("\"did_create\":true") { return }
+    let consumer = r.ask("$$JS.API.CONSUMER.CREATE.${l.name}.C", "{\"stream_name\":\"${l.name}\",\"config\":{\"durable_name\":\"C\",\"ack_policy\":\"explicit\",\"ack_wait\":5000000000}}")
+    l.ready = consumer.contains("\"name\":\"C\"") && !consumer.contains("\"error\"")
+}
+
+priv fn Ledger.publish(mut l: Ledger, mut r: JsRig, body: str, subject: u64) -> bool needs { std.sys.Fs } {
+    let answer = r.ask("${l.name}.$subject", body)
+    if answer.contains("\"error\"") || number_after(answer, "\"seq\":") is .None {
+        l.maybe.push(body.clone())
+        return false
+    }
+    let seq = number_after(answer, "\"seq\":") ?? 0
+    assert !l.kept.contains(seq) && !l.acked.contains(seq)
+    l.kept.insert(seq, body.clone())
+    true
+}
+
+/// Pulls some messages, checks that they may come, and acknowledges `acks` out of 4 of them.
+priv fn Ledger.consume(mut l: Ledger, mut r: JsRig, mut dice: std.rand.Rng, n: u64, acks: u64) -> Vec<u64> needs { std.sys.Fs } {
+    let seen: Vec<u64> = []
+    let got = r.ask_raw("$$JS.API.CONSUMER.MSG.NEXT.${l.name}.C", "", "{\"batch\":$n,\"no_wait\":true}")
+    for m in deliveries(got) {
+        let tokens = m.0.split(".")
+        let seq = std.num.parse_u64(tokens[7]) ?? 0
+        assert seq > 0 && !l.acked.contains(seq)
+        if l.kept.contains(seq) {
+            let body = l.kept.get_cloned(seq) ?? ""
+            assert body == m.1
+        } else { assert l.maybe.contains(m.1) || l.maybe_gone.contains(seq) }
+        seen.push(seq)
+        if dice.below(4) >= acks { continue }
+        if r.ask_raw(m.0, "", "+ACK").starts_with("MSG ") {
+            l.acked.insert(seq, true)
+            if l.name == "W" { let _ = l.kept.remove(seq) }
+        } else {
+            l.maybe_gone.insert(seq, true)
+        }
+    }
+    seen
+}
+
+/// Every confirmed message is there, with its bytes.
+priv fn Ledger.verify(l: Ledger, mut r: JsRig) needs { std.sys.Fs, std.sys.Stdio } {
+    let info = r.ask("$$JS.API.STREAM.INFO.${l.name}", "")
+    let count = number_after(info, "\"messages\":") ?? 0
+    let sure: u64 = 0
+    for i in 0..l.kept.len() {
+        let seq = l.kept.keys_view()[i]
+        if l.maybe_gone.contains(seq) { continue }
+        sure += 1
+        if l.name == "L" {
+            let got = bodies(r.ask_raw("$$JS.API.DIRECT.GET.L", "", "{\"seq\":$seq}"))
+            if got != l.kept.values_view()[i] { std.sys.Stdio.eprintln("lost: ${l.name} $seq; $info") }
+            assert got == l.kept.values_view()[i]
+        }
+    }
+    if count < sure || count > l.kept.len() + l.maybe.len() + l.maybe_gone.len() { std.sys.Stdio.eprintln("count $count, sure $sure, kept ${l.kept.len()}: $info") }
+    assert count >= sure
+    assert count <= l.kept.len() + l.maybe.len() + l.maybe_gone.len()
+}
+
+priv fn Trip.step(mut v: Trip, mut r: JsRig) needs { std.sys.Fs } {
+    let body = "m${v.next}"
+    v.next += 1
+    match v.dice.below(14) {
+        0 | 1 | 2 | 3 => { if v.limits.ready { if v.limits.publish(mut r, body, v.next % 3) { v.confirmed += 1 } else { v.refused += 1 } } }
+        4 | 5 | 6 => { if v.queue.ready { if v.queue.publish(mut r, body, v.next % 3) { v.confirmed += 1 } else { v.refused += 1 } } }
+        7 | 8 => { if v.limits.ready { let _ = v.limits.consume(mut r, mut v.dice, 5, 3) } }
+        9 | 10 => { if v.queue.ready { let _ = v.queue.consume(mut r, mut v.dice, 5, 3) } }
+        11 => {
+            if v.limits.kept.len() == 0 { return }
+            let seq = v.limits.kept.keys_view()[v.dice.below(v.limits.kept.len())]
+            if v.dice.below(4) > 0 {
+                let answer = r.ask("$$JS.API.STREAM.MSG.DELETE.L", "{\"seq\":$seq}")
+                if answer.contains("\"success\":true") { let _ = v.limits.kept.remove(seq) } else { v.limits.maybe_gone.insert(seq, true) }
+                return
+            }
+            let answer = r.ask("$$JS.API.STREAM.PURGE.L", "{\"seq\":$seq}")
+            let keys: Vec<u64> = []
+            for i in 0..v.limits.kept.len() { if v.limits.kept.keys_view()[i] < seq && seq > 1 { keys.push(v.limits.kept.keys_view()[i]) } }
+            for k in keys { if answer.contains("\"success\":true") { let _ = v.limits.kept.remove(k) } else { v.limits.maybe_gone.insert(k, true) } }
+        }
+        12 => {
+            let exists = v.extra
+            v.extra = .None
+            if exists == .Some(true) {
+                if r.ask("$$JS.API.STREAM.DELETE.T", "").contains("\"success\":true") { v.extra = .Some(false) }
+            } else if r.ask("$$JS.API.STREAM.CREATE.T", "{\"name\":\"T\",\"subjects\":[\"T\"]}").contains("\"did_create\":true") {
+                let _ = r.ask("T", "x")
+                v.extra = .Some(true)
+            }
+        }
+        _ => r.pass((1 + v.dice.below(6)) * SECOND)
+    }
+}
+
+/// Opens the store, checks it and works until the power is cut, or for `steps`.
+priv fn Trip.episode(mut v: Trip, steps: u64, last: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sim.Disk } {
+    let r = JsRig.blank(v.now, v.wall)
+    v.work(mut r, steps, last)
+    r.close()
+}
+
+priv fn Trip.work(mut v: Trip, mut r: JsRig, steps: u64, last: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sim.Disk } {
+    let failed = r.start(JetStreamSettings { store_dir: "/s", sync_always: true })
+    if was_cut() { return }
+    if failed is .Some(why) { std.sys.Stdio.eprintln(why) }
+    assert failed.is_none()
+    v.opened += 1
+    for w in r.warnings { if !w.contains("unfinished") && !w.contains("cut off") { std.sys.Stdio.eprintln("warning: $w") } }
+    r.c = r.client()
+    if v.limits.ready { v.limits.verify(mut r) }
+    if v.queue.ready { v.queue.verify(mut r) }
+    if v.extra is .Some(exists) { assert r.ask("$$JS.API.STREAM.INFO.T", "").contains("\"error\"") != exists }
+    v.checked += 1
+    v.limits.setup(mut r)
+    v.queue.setup(mut r)
+    for _ in 0..steps {
+        v.step(mut r)
+        if was_cut() { break }
+    }
+    if last {
+        // All that is not acknowledged comes in the end.
+        r.pass(6 * SECOND)
+        for name in ["L", "W"] {
+            let seen: Vec<u64> = []
+            loop {
+                let more = if name == "L" { v.limits.consume(mut r, mut v.dice, 100, 4) } else { v.queue.consume(mut r, mut v.dice, 100, 4) }
+                if more.len() == 0 { break }
+                for seq in more { seen.push(seq) }
+            }
+            let left = if name == "L" { v.limits.kept.clone() } else { v.queue.kept.clone() }
+            for i in 0..left.len() {
+                let seq = left.keys_view()[i]
+                assert if name == "L" { v.limits.acked.contains(seq) || v.limits.maybe_gone.contains(seq) } else { v.queue.maybe_gone.contains(seq) }
+            }
+        }
+        expect_has(r.ask("$$JS.API.STREAM.INFO.W", ""), "\"messages\":0,")
+    }
+    v.now = r.now
+    v.wall = r.wall
+}
+
+priv fn was_cut() -> bool needs { std.sim.Disk } {
+    match (try std.sim.Disk.run(.CutState)) {
+        .Ok(.Cut { hit, .. }) => hit
+        _ => false
+    }
+}
+
+test "nothing confirmed is lost when the power goes" {
+    provide { std.sim.SimDisk, std.sys.Random.Live, std.sys.SystemStdio } {
+        let opened: u64 = 0
+        let confirmed: u64 = 0
+        let refused: u64 = 0
+        for seed in 0..40 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let v = Trip { dice: std.rand.seeded(seed), limits: Ledger.new("L"), queue: Ledger.new("W") }
+            for _ in 0..6 {
+                let _ = std.sim.Disk.run(.Cut { at: 1 + v.dice.below(150), before: v.dice.below(2) == 0 })?
+                provide { std.sys.SimFs } { v.episode(60, false) }
+                let _ = std.sim.Disk.run(if was_cut() { .CutCrash { seed: v.dice.below(1_000_000) } } else { .Cut { at: 0, before: false } })?
+                v.wall += 1_000_000
+            }
+            let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+            provide { std.sys.SimFs } { v.episode(60, true) }
+            opened += v.opened
+            confirmed += v.confirmed
+            refused += v.refused
+        }
+        std.sys.Stdio.eprintln("opened $opened, confirmed $confirmed, not confirmed $refused")
+        assert confirmed > 1000 && refused > 20
+    }
+}
+
+test "a restart keeps streams, consumers and duplicates" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = rig_open(JetStreamSettings { store_dir: "/s" })?
+        defer JsRig.close(move r)
+        r.stream("")
+        expect_has(r.ask("$$JS.API.STREAM.CREATE.s", "{\"name\":\"s\",\"subjects\":[\"small\"]}"), "\"did_create\":true")
+        expect_has(r.ask("$$JS.API.STREAM.CREATE.M", "{\"name\":\"M\",\"subjects\":[\"m\"],\"storage\":\"memory\"}"), "\"did_create\":true")
+        r.consumer("C", "")
+        r.consumer("Mem", ",\"mem_storage\":true")
+        for n in 1..5 { assert r.ask_with("s.a", "Nats-Msg-Id: id$n", "$n") == "{\"stream\":\"S\",\"seq\":$n}" }
+        for ack in replies(r.pull("C", 2)) { let _ = r.ask_raw(ack, "", "") }
+        let before = r.ask("$$JS.API.CONSUMER.INFO.S.C", "")
+        assert r.stop().len() == 0
+        r.pass_down(60 * SECOND)
+        assert r.start(JetStreamSettings { store_dir: "/s" }) is .None
+        assert r.warnings.len() == 0
+        expect_has(r.ask("$$JS.API.STREAM.NAMES", ""), "\"streams\":[\"S\",\"s\"]}")
+        expect_has(r.ask("$$JS.API.CONSUMER.NAMES.S", ""), "\"consumers\":[\"C\"]}")
+        let after = r.ask("$$JS.API.CONSUMER.INFO.S.C", "")
+        let from = before.find("\"created\"") ?? 0
+        let to = before.find("\"delivered\"") ?? 0
+        expect_has(after, before[from..to])
+        expect_has(after, "\"ack_floor\":{\"consumer_seq\":2,\"stream_seq\":2}")
+        assert r.ask_with("s.a", "Nats-Msg-Id: id3", "3") == "{\"stream\":\"S\",\"seq\":3,\"duplicate\": true}"
+        assert r.ask_with("s.a", "Nats-Expected-Last-Msg-Id: id4", "5") == "{\"stream\":\"S\",\"seq\":5}"
+        assert bodies(r.pull("C", 9)) == "3\n4\n5\n"
+    }
+}
+
+/// Time passes while the server is down.
+priv fn JsRig.pass_down(mut r: JsRig, ns: u64) {
+    r.now += ns
+    r.wall += ns.to_i64()
+}
+
+test "a folder has one server, and one that is damaged is told apart" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.SystemStdio } {
+        let dir = std.test.TempDir.with_prefix("nats-blood-js")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let base = dir.path().clone()
+        let settings = JetStreamSettings { store_dir: base.clone() }
+        let r = rig_open(settings)?
+        defer JsRig.close(move r)
+        r.stream("")
+        expect_has(r.ask("$$JS.API.STREAM.CREATE.X", "{\"name\":\"X\",\"subjects\":[\"x\"]}"), "\"did_create\":true")
+        r.publish("s.a", "1")
+        let second = JsRig.blank(SECOND, WALL)
+        defer JsRig.close(move second)
+        expect_has(second.start(settings) ?? "", "in use by another server")
+        // The first one goes on undisturbed.
+        r.publish("s.a", "2")
+        assert r.stop().len() == 0
+        std.sys.Fs.write_atomic("$base/nats-blood/streams/n-+x/stream.json", b"junk")?
+        assert r.start(settings) is .None
+        assert r.warnings.len() == 1
+        expect_has(r.warnings[0], "could not be recovered")
+        assert r.js[0].problems().len() == 1
+        expect_has(r.state(), "\"messages\":2,")
+        // Its files stay, and its name is not given to a new stream over them.
+        expect_has(r.ask("$$JS.API.STREAM.CREATE.X", "{\"name\":\"X\",\"subjects\":[\"x\"]}"), "\"error\"")
+        assert std.sys.Fs.exists("$base/nats-blood/streams/n-+x/stream.json")?
+    }
+}
+
+test "a disk that fails gives errors, not confirmations" {
+    provide { std.sim.SimDisk, std.sys.Random.Live, std.sys.SystemStdio } {
+        let refused: u64 = 0
+        let broke: u64 = 0
+        for at in 1..120 {
+            let _ = std.sim.Disk.run(.Reset)?
+            provide { std.sys.SimFs } {
+                let r = rig_open(JetStreamSettings { store_dir: "/s", sync_always: true })?
+                defer JsRig.close(move r)
+                r.stream("")
+                r.consumer("C", "")
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+                let sure: Vec<str> = []
+                for n in 0..12 {
+                    let answer = r.ask("s.a", "b$n")
+                    assert answer.contains("\"seq\":")
+                    if !answer.contains("\"error\"") { sure.push("b$n") } else { refused += 1 }
+                    for ack in replies(r.pull("C", 1)) { let _ = r.ask_raw(ack, "", "") }
+                }
+                // After a failed sync the store takes nothing more until a restart.
+                assert sure.len() >= 10 || r.js[0].streams[0].store.broken()
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                // The API still answers, and what was confirmed is there after a restart.
+                expect_has(r.ask("$$JS.API.STREAM.INFO.S", ""), "\"messages\":")
+                let broken = r.js[0].streams[0].store.broken()
+                let told = r.stop()
+                if broken {
+                    broke += 1
+                    assert told.len() > 0
+                }
+                assert r.start(JetStreamSettings { store_dir: "/s", sync_always: true }) is .None
+                r.c = r.client()
+                let all = ""
+                for seq in 1..20 { all.push("${r.ask("$$JS.API.STREAM.MSG.GET.S", "{\"seq\":$seq}")}\n") }
+                for body in sure { expect_has(all, "\"data\":\"${std.enc.base64_str(body, .Standard)}\"") }
+            }
+        }
+        if refused < 5 || broke < 3 { std.sys.Stdio.eprintln("refused $refused, broken $broke") }
+        assert refused >= 5 && broke >= 3
+    }
+}
+
+priv fn stream_body(name: str, more: str) -> str { "{\"name\":\"$name\",\"subjects\":[\"$name\"]$more}" }
+
+test "limits of the server hold for all streams together" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = rig_open(JetStreamSettings { store_dir: "/s", max_memory: .Some(2000), max_file: .Some(10_000) })?
+        defer JsRig.close(move r)
+        expect_has(r.ask("$$JS.API.STREAM.CREATE.A", stream_body("A", ",\"max_bytes\":6000")), "\"did_create\":true")
+        expect_has(r.ask("$$JS.API.STREAM.CREATE.B", stream_body("B", ",\"max_bytes\":6000")), "\"err_code\":10047")
+        expect_has(r.ask("$$JS.API.STREAM.CREATE.M", stream_body("M", ",\"storage\":\"memory\",\"max_bytes\":3000")), "\"err_code\":10028")
+        expect_has(r.ask("$$JS.API.STREAM.CREATE.M", stream_body("M", ",\"storage\":\"memory\"")), "\"did_create\":true")
+        assert r.ask("M", "x".repeat(1500)) == "{\"stream\":\"M\",\"seq\":1}"
+        assert r.ask("M", "x".repeat(1500)) == "{\"stream\":\"M\",\"seq\":2}"
+        assert r.ask("M", "x") == "{\"error\":{\"code\":503,\"err_code\":10023,\"description\":\"insufficient resources\"},\"stream\":\"M\",\"seq\":0}"
+        // Another kind of storage has room, and what is purged can be used again.
+        assert r.ask("A", "x") == "{\"stream\":\"A\",\"seq\":1}"
+        expect_has(r.ask("$$JS.API.STREAM.PURGE.M", ""), "\"purged\":2")
+        assert r.ask("M", "x") == "{\"stream\":\"M\",\"seq\":3}"
+        expect_has(r.ask("$$JS.API.STREAM.DELETE.A", ""), "\"success\":true")
+        expect_has(r.ask("$$JS.API.STREAM.CREATE.B", stream_body("B", ",\"max_bytes\":6000")), "\"did_create\":true")
+        expect_has(r.ask("$$JS.API.INFO", ""), "\"storage\":0,\"reserved_memory\":0,\"reserved_storage\":6000,")
+    }
+}
+
+test "a paused consumer waits, also over a restart" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = rig_open(JetStreamSettings { store_dir: "/s" })?
+        defer JsRig.close(move r)
+        r.stream("")
+        r.consumer("C", "")
+        r.publish("s.a", "1")
+        // WALL is 2027-01-15T08:00:00Z.
+        expect_has(r.ask("$$JS.API.CONSUMER.PAUSE.S.C", "{\"pause_until\":\"2027-01-15T08:01:00Z\"}"), "\"paused\":true,\"pause_until\":\"2027-01-15T08:01:00Z\"")
+        assert bodies(r.pull("C", 1)) == ""
+        assert r.stop().len() == 0
+        r.pass_down(10 * SECOND)
+        assert r.start(JetStreamSettings { store_dir: "/s" }) is .None
+        assert bodies(r.pull("C", 1)) == ""
+        // A change of other settings leaves the pause alone.
+        r.consumer("C", ",\"max_deliver\":7")
+        expect_has(r.ask("$$JS.API.CONSUMER.INFO.S.C", ""), "\"paused\":true")
+        r.pass(60 * SECOND)
+        assert bodies(r.pull("C", 1)) == "1"
+    }
+}
+
+test "one busy consumer does not hold up another" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = rig_open(JetStreamSettings { store_dir: "/s" })?
+        defer JsRig.close(move r)
+        r.stream("")
+        r.consumer("BUSY", "")
+        expect_has(r.ask("$$JS.API.STREAM.CREATE.T", "{\"name\":\"T\",\"subjects\":[\"t\"]}"), "\"did_create\":true")
+        expect_has(r.ask("$$JS.API.CONSUMER.CREATE.T.C", "{\"stream_name\":\"T\",\"config\":{\"durable_name\":\"C\",\"ack_policy\":\"explicit\"}}"), "\"name\":\"C\"")
+        let _ = r.say(r.c, "PUB s.a 1\r\nx\r\n".repeat(5000))
+        let _ = r.ask("t", "yes")
+        let _ = r.say(r.c, "SUB busy 7\r\nSUB calm 8\r\n")
+        r.b.clients[r.c].rx.push_str("PUB $$JS.API.CONSUMER.MSG.NEXT.S.BUSY busy 14\r\n{\"batch\":5000}\r\nPUB $$JS.API.CONSUMER.MSG.NEXT.T.C calm 11\r\n{\"batch\":1}\r\n")
+        while r.b.process(r.c, r.now) {}
+        let got = ""
+        let turns: u64 = 0
+        while !got.contains("yes") && turns < 50 {
+            let _ = r.js[0].turn(mut r.b, r.now, r.wall)
+            got.push(r.take(r.c))
+            turns += 1
+        }
+        let before = bodies(got).split("\n").len()
+        if turns > 3 || before > 2000 { std.sys.Stdio.eprintln("$turns turns, $before messages") }
+        assert turns <= 3 && before <= 2000
+    }
+}
+
+test "streams and consumers may come and go within one write" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        for seed in 0..60 {
+            let dice = std.rand.seeded(seed)
+            let r = rig_open(JetStreamSettings { store_dir: "/s$seed" })?
+            defer JsRig.close(move r)
+            let _ = r.say(r.c, "SUB in 5\r\nSUB push 6\r\n")
+            let acks: Vec<str> = []
+            for _ in 0..40 {
+                let text = ""
+                for _ in 0..1 + dice.below(12) {
+                    let s = "ABC"[dice.below(3)..][..1].clone()
+                    let k = "xy"[dice.below(2)..][..1].clone()
+                    let (subject, body): (str, str) = match dice.below(12) {
+                        0 | 1 => ("$$JS.API.STREAM.CREATE.$s", stream_body(s, if dice.below(2) == 0 { ",\"retention\":\"interest\"" } else { ",\"storage\":\"memory\"" }))
+                        2 => ("$$JS.API.STREAM.DELETE.$s", "")
+                        3 | 4 => ("$$JS.API.CONSUMER.CREATE.$s.$k", "{\"stream_name\":\"$s\",\"config\":{\"durable_name\":\"$k\",\"ack_policy\":\"explicit\"${if dice.below(3) == 0 { ",\"deliver_subject\":\"push\"" } else { "" }}}}")
+                        5 => ("$$JS.API.CONSUMER.DELETE.$s.$k", "")
+                        6 => ("$$JS.API.CONSUMER.MSG.NEXT.$s.$k", "{\"batch\":3,\"expires\":5000000000}")
+                        7 => ("$$JS.API.DIRECT.GET.$s", "{\"seq\":1}")
+                        8 | 9 => if acks.len() > 0 { (acks[dice.below(acks.len())].clone(), "") } else { (s.clone(), "x") }
+                        _ => (s.clone(), "x")
+                    }
+                    text.push("PUB $subject in ${body.len()}\r\n$body\r\n")
+                }
+                // All of it reaches one turn.
+                r.b.clients[r.c].rx.push_str(text)
+                while r.b.process(r.c, r.now) {}
+                r.settle()
+                for m in deliveries(r.take(r.c)) { acks.push(m.0.clone()) }
+                if dice.below(4) == 0 { r.pass(SECOND) }
+            }
+        }
+    }
+}
+
+test "a consumer whose state is damaged or missing does not begin again" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        for missing in [false, true] {
+            let settings = JetStreamSettings { store_dir: "/s$missing" }
+            let r = rig_open(settings)?
+            defer JsRig.close(move r)
+            r.stream(",\"retention\":\"interest\"")
+            r.consumer("C", "")
+            r.consumer("D", "")
+            expect_has(r.ask("$$JS.API.STREAM.CREATE.T", stream_body("T", "")), "\"did_create\":true")
+            for n in 1..4 { r.publish("s.a", "$n") }
+            for ack in replies(r.pull("C", 2)) { let _ = r.ask_raw(ack, "", "") }
+            for ack in replies(r.pull("D", 1)) { let _ = r.ask_raw(ack, "", "") }
+            expect_has(r.state(), "\"messages\":2,")
+            assert r.stop().len() == 0
+
+            let log = "/s$missing/nats-blood/streams/n-+s/consumers/n-+c.log"
+            let bytes = std.sys.Fs.read(log)?
+            for n in 0..12 { bytes[n] = 0xFF }
+            if missing { std.sys.Fs.remove(log)? } else { std.sys.Fs.write(log, bytes)? }
+            assert r.start(settings) is .None
+            assert r.warnings.len() == 1
+            expect_has(r.warnings[0], "n-+c.json could not be recovered: $log")
+            assert r.js[0].problems().len() == 1
+            assert missing != std.sys.Fs.exists(log)?
+            if !missing { assert std.sys.Fs.read(log)? == bytes }
+
+            // It is not there, and nobody gets a new one in its place.
+            expect_has(r.ask("$$JS.API.CONSUMER.INFO.S.C", ""), "\"err_code\":10014")
+            expect_has(r.ask("$$JS.API.CONSUMER.CREATE.S.C", "{\"stream_name\":\"S\",\"config\":{\"durable_name\":\"C\",\"ack_policy\":\"explicit\"}}"), "\"err_code\":10012,\"description\":\"error creating store for consumer\"")
+            // Everything else works, and what it had not acknowledged is kept for it.
+            assert r.ask("T", "x") == "{\"stream\":\"T\",\"seq\":1}"
+            r.publish("s.a", "4")
+            let got = r.pull("D", 9)
+            assert bodies(got) == "2\n3\n4\n"
+            for ack in replies(got) { let _ = r.ask_raw(ack, "", "") }
+            expect_has(r.state(), "\"messages\":3,")
+        }
+    }
+}
+
+/// Turns bytes in the middle of the first message file of `S` around, as a bad disk would.
+priv fn damage_messages(base: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "$base/nats-blood/streams/n-+s/msgs"
+    for entry in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, entry.name)
+        let bytes = std.sys.Fs.read(path)?
+        let want = std.bytes.of_str(body)
+        let at: u64 = 0
+        while at + want.len() <= bytes.len() && !std.slice.eq(bytes.view_of()[at..at + want.len()], want) { at += 1 }
+        if at + want.len() > bytes.len() { continue }
+        bytes[at] ^= 0xFF
+        std.sys.Fs.write(path, bytes)?
+        return
+    }
+    assert false
+}
+
+test "damage found while the server runs is told" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        for how in ["get", "direct", "batch", "deliver", "rewrite"] {
+            let settings = JetStreamSettings { store_dir: "/$how" }
+            let r = rig_open(settings)?
+            defer JsRig.close(move r)
+            r.stream(",\"allow_direct\":true,\"max_bytes\":8000000")
+            r.consumer("C", "")
+            for n in 1..5 { r.publish("s.a", "body-$n") }
+            // Enough for a second file: the newest one is partly held in memory.
+            for n in 0..60 { r.publish("s.b", "x".repeat(60_000)) }
+            assert r.stop().len() == 0
+            assert r.start(settings) is .None
+            r.c = r.client()
+            assert r.warnings.len() == 0
+            damage_messages("/$how", "body-2")?
+            let want = "message 2 cannot be read"
+            match how {
+                "get" => expect_has(r.ask("$$JS.API.STREAM.MSG.GET.S", "{\"seq\":2}"), "\"err_code\":10037")
+                "direct" => expect_has(r.ask_raw("$$JS.API.DIRECT.GET.S", "", "{\"seq\":2}"), "404")
+                "batch" => { let _ = r.ask_raw("$$JS.API.DIRECT.GET.S", "", "{\"seq\":1,\"next_by_subj\":\"s.a\",\"batch\":4}") }
+                "deliver" => { assert bodies(r.pull("C", 4)) == "body-1" }
+                _ => {
+                    want = "DAMAGED, found while rewriting it"
+                    for seq in 5..60 { let _ = r.ask("$$JS.API.STREAM.MSG.DELETE.S", "{\"seq\":$seq}") }
+                }
+            }
+            let told = r.js[0].take_warnings()
+            let hits: u64 = 0
+            for w in told { if w.starts_with("stream S: ") && w.contains(want) { hits += 1 } }
+            if hits != 1 { for w in told { std.sys.Stdio.eprintln("$how: $w") } }
+            assert hits == 1
+            // Not again with every attempt.
+            for _ in 0..5 {
+                if how == "deliver" { let _ = r.pull("C", 1) }
+                r.pass(SECOND)
+            }
+            assert r.js[0].take_warnings().len() == 0
+            if how != "deliver" { continue }
+            r.pass(60 * SECOND)
+            let _ = r.pull("C", 3)
+            assert r.js[0].take_warnings().len() == 1
+            // A restart finds that the message is lost, and the consumer goes on.
+            assert r.stop().len() == 0
+            assert r.start(settings) is .None
+            r.c = r.client()
+            r.pass(31 * SECOND)
+            expect_has(bodies(r.pull("C", 3)), "body-3\nbody-4")
+        }
+    }
+}
+
+test "what cannot be written at the end is told" {
+    provide { std.sim.SimDisk, std.sys.Random.Live, std.sys.SystemStdio } {
+        let streams: u64 = 0
+        let consumers: u64 = 0
+        // The disk counts from its reset: first it is over before the end begins, then come all
+        // operations of the end, then none is left to fail.
+        let hit: u64 = 0
+        let after: u64 = 0
+        for at in 1..120 {
+            let _ = std.sim.Disk.run(.Reset)?
+            provide { std.sys.SimFs } {
+                let r = rig_open(JetStreamSettings { store_dir: "/s" })?
+                defer JsRig.close(move r)
+                r.stream("")
+                expect_has(r.ask("$$JS.API.STREAM.CREATE.T", stream_body("T", "")), "\"did_create\":true")
+                r.consumer("C", "")
+                r.publish("s.a", "1")
+                let _ = r.ask("T", "1")
+                for ack in replies(r.pull("C", 1)) { let _ = r.ask_raw(ack, "", "") }
+                assert r.js[0].take_warnings().len() == 0
+                // Nothing is synced yet: the end has to do it, for both streams and the consumer.
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+                let told = r.stop()
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                if told.len() > 0 {
+                    hit += 1
+                    assert after == 0
+                } else if hit > 0 { after += 1 }
+                for w in told {
+                    if w.starts_with("cannot write stream S: /s/") || w.starts_with("cannot write stream T: /s/") { streams += 1 }
+                    if w.starts_with("cannot write the state of consumer S > C: /s/") { consumers += 1 }
+                }
+            }
+        }
+        if streams < 2 || consumers < 1 || after == 0 { std.sys.Stdio.eprintln("hit $hit, streams $streams, consumers $consumers, after $after") }
+        assert streams >= 2 && consumers >= 1 && after > 0
+    }
+}
+
+/// Creates of consumers `<name>0`, `<name>1` ... of S, as one client sends them at once. The answers go to
+/// `<inbox>.0` and so on.
+priv fn creates(name: str, n: u64, inbox: str, more: str) -> str {
+    let text = ""
+    for i in 0..n {
+        let body = "{\"stream_name\":\"S\",\"config\":{\"name\":\"$name$i\",\"ack_policy\":\"explicit\"$more}}"
+        text.push("PUB $$JS.API.CONSUMER.CREATE.S.$name$i $inbox.$i ${body.len()}\r\n$body\r\n")
+    }
+    text
+}
+
+/// Takes in what client `c` sends, without a turn.
+priv fn JsRig.send(mut r: JsRig, c: u64, text: str) {
+    r.b.clients[c].rx.push_str(text)
+    assert !r.b.process(c, r.now)
+}
+
+priv fn JsRig.turn(mut r: JsRig) -> bool needs { std.sys.Fs } {
+    let more = r.js[0].turn(mut r.b, r.now, r.wall)
+    r.b.queued = 0
+    more
+}
+
+test "requests that wait for the disk take turns, and each client keeps its order" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = rig_open(JetStreamSettings { store_dir: "/s" })?
+        defer JsRig.close(move r)
+        r.stream("")
+        let c = r.c
+        let d = r.client()
+        r.send(c, "SUB _INBOX.x.* x\r\n${creates("e", 3, "_INBOX.x", ",\"inactive_threshold\":1000000000")}PUB s.a _INBOX.x.3 1\r\n1\r\n")
+        r.send(d, "SUB _INBOX.y.* y\r\nPUB s.b _INBOX.y.9 1\r\n1\r\n${creates("f", 1, "_INBOX.y", "")}")
+        r.js[0].lane_next = 0
+        // One of the first client; what the other one publishes does not wait at all.
+        assert r.turn()
+        let got = r.take(c)
+        expect_has(got, "MSG _INBOX.x.0 x ")
+        assert !got.contains("_INBOX.x.1 ") && !got.contains("_INBOX.x.3 ")
+        got = r.take(d)
+        expect_has(got, "MSG _INBOX.y.9 y ")
+        assert !got.contains("_INBOX.y.0 ")
+        // Then one of the other client.
+        assert r.turn()
+        assert r.take(c).len() == 0
+        expect_has(r.take(d), "MSG _INBOX.y.0 y ")
+        assert r.turn()
+        expect_has(r.take(c), "MSG _INBOX.x.1 x ")
+        // The publish comes right after the last create before it.
+        let _ = r.turn()
+        got = r.take(c)
+        assert (got.find("MSG _INBOX.x.2 x ") ?? 9999) < (got.find("MSG _INBOX.x.3 x ") ?? 0)
+        r.settle()
+        assert r.js[0].lanes.len() == 0 && r.js[0].lanes_bytes == 0 && r.js[0].lane_of.is_empty()
+        assert r.js[0].cons.len_linear() == 4
+        // Nobody uses the three: each removal waits for the disk as well.
+        r.pass_down(2 * SECOND)
+        for left in [3u64, 2, 1] {
+            let more = r.turn()
+            assert r.js[0].cons.len_linear() == left && (more || left == 1)
+        }
+        // In memory nothing waits.
+        r.send(c, creates("m", 2, "_INBOX.x", ",\"mem_storage\":true"))
+        let _ = r.turn()
+        got = r.take(c)
+        assert got.contains("MSG _INBOX.x.0 x ") && got.contains("MSG _INBOX.x.1 x ")
+    }
+}
+
+test "what a client left behind is done, and not for the next one in its place" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = rig_open(JetStreamSettings { store_dir: "/s" })?
+        defer JsRig.close(move r)
+        r.stream("")
+        let d = r.client()
+        r.send(d, "SUB _INBOX.x.* x\r\n${creates("e", 4, "_INBOX.x", "")}")
+        assert r.turn()
+        r.b.close(d)
+        let e = r.client()
+        assert e == d
+        // It is served at once, although requests of the same slot wait.
+        r.send(e, "SUB _INBOX.z.* z\r\nPUB s.a _INBOX.z.0 1\r\n1\r\n")
+        assert r.js[0].lanes.len() == 1
+        assert r.turn()
+        expect_has(r.take(e), "MSG _INBOX.z.0 z ")
+        r.settle()
+        assert r.take(e).len() == 0
+        assert r.js[0].cons.len_linear() == 4 && r.js[0].lanes.len() == 0
+    }
+}
+
+test "a request that waited is looked at again when its turn comes" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = rig_open(JetStreamSettings { store_dir: "/s" })?
+        defer JsRig.close(move r)
+        r.stream("")
+        expect_has(r.ask("$$JS.API.STREAM.CREATE.T", "{\"name\":\"T\",\"subjects\":[\"t\"]}"), "\"did_create\":true")
+        r.consumer("X0", "")
+        r.publish("s.a", "old")
+        let ack = replies(r.pull("X0", 1))[0].clone()
+        let c = r.c
+        let d = r.client()
+        let more = "{\"name\":\"S\",\"subjects\":[\"s.>\"]}"
+        r.send(d, "SUB _INBOX.y.* y\r\nPUB $$JS.API.STREAM.DELETE.S _INBOX.y.1 0\r\n\r\nPUB $$JS.API.STREAM.CREATE.S _INBOX.y.2 ${more.len()}\r\n$more\r\n${creates("X", 1, "_INBOX.y", "")}")
+        // The pull and the ack are meant for the consumer and the stream of before.
+        let others = creates("e", 6, "_INBOX.x", "").replace(".S.", ".T.").replace("\"S\"", "\"T\"")
+        r.send(c, "SUB _INBOX.x.* x\r\n${others}PUB $$JS.API.CONSUMER.MSG.NEXT.S.X0 _INBOX.x.7 0\r\n\r\nPUB $ack _INBOX.x.8 4\r\n+ACK\r\nPUB $$JS.API.CONSUMER.INFO.S.X0 _INBOX.x.6 0\r\n\r\nPUB $$JS.API.CONSUMER.DELETE.S.X0 _INBOX.x.9 0\r\n\r\n")
+        r.settle()
+        let got = r.take(c)
+        assert !got.contains("_INBOX.x.7 ") && !got.contains("_INBOX.x.8 ") && !got.contains("MSG s.a ")
+        expect_has(got, "\"num_ack_pending\":0,\"num_redelivered\":0,\"num_waiting\":0,\"num_pending\":0")
+        // By name, so as in Go it meets whatever has that name now.
+        expect_has(got, "consumer_delete_response\",\"success\":true")
+        assert r.js[0].lanes.len() == 0 && r.js[0].lanes_bytes == 0
+    }
+}
+
+test "what waits is bounded, for one client and for all" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = rig_open(JetStreamSettings { store_dir: "/s" })?
+        defer JsRig.close(move r)
+        r.stream("")
+        let c = r.c
+        let d = r.client()
+        let (mine, other) = (r.b.clients[c].cid, r.b.clients[d].cid)
+        let pad = ",\"description\":\"${"x".repeat(3000)}\""
+        r.send(c, "SUB _INBOX.x.* x\r\n${creates("e", 24, "_INBOX.x", pad)}")
+        assert r.turn()
+        assert r.js[0].is_behind(mine, r.now) && !r.js[0].is_behind(other, r.now)
+        // Its room comes back long before the lane is empty.
+        while r.js[0].is_behind(mine, r.now) { assert r.turn() }
+        assert r.js[0].lanes_bytes > LANE_MOST / 2
+        // With no room for anybody a new lane is refused, one that is there stays, and the rest goes on.
+        let real = r.js[0].lanes_bytes
+        r.js[0].lanes_bytes = LANES_MOST
+        assert r.js[0].is_behind(mine, r.now)
+        r.send(d, "SUB _INBOX.y.* y\r\n${creates("f", 1, "_INBOX.y", "")}PUB s.a _INBOX.y.1 1\r\n1\r\n")
+        let _ = r.turn()
+        let got = r.take(d)
+        expect_has(got, "\"err_code\":10023")
+        expect_has(got, "\"seq\":1")
+        r.js[0].lanes_bytes = r.js[0].lanes[0].bytes
+        assert r.js[0].lanes_bytes < real
+        r.settle()
+        assert r.js[0].cons.len_linear() == 24 && r.js[0].lanes_bytes == 0
+        // The lane stays a moment, for what the connection held back.
+        assert r.js[0].lanes.len() == 1 && r.js[0].lanes[0].paused && r.js[0].wake_at() <= r.now + LINGER
+        r.pass_down(LINGER)
+        for n in 0..LINGER_TURNS {
+            assert r.js[0].lanes.len() == 1
+            let _ = r.turn()
+        }
+        assert r.js[0].lanes.len() == 0 && r.js[0].lanes_paused == 0 && r.js[0].lanes_at == NEVER
+    }
+}
+
+test "a stop drops what waits, and leaves nothing half done" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = rig_open(JetStreamSettings { store_dir: "/s" })?
+        defer JsRig.close(move r)
+        r.stream("")
+        let c = r.c
+        r.send(c, "SUB _INBOX.x.* x\r\n${creates("e", 9, "_INBOX.x", "")}")
+        for _ in 0..4 { assert r.turn() }
+        let answered: u64 = 0
+        let got = r.take(c)
+        for n in 0..9 { if got.contains("MSG _INBOX.x.$n x ") { answered += 1 } }
+        assert answered == 4
+        assert r.stop().len() == 0
+        assert r.start(JetStreamSettings { store_dir: "/s" }) is .None
+        assert r.warnings.len() == 0 && r.js[0].cons.len_linear() == 4
+    }
+}
+
+test "an ack that waits holds back the redelivery, of its consumer only and not for ever" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = rig_open(JetStreamSettings { store_dir: "/s" })?
+        defer JsRig.close(move r)
+        r.stream("")
+        for name in ["X", "Y"] { r.consumer(name, ",\"ack_wait\":1000000000") }
+        r.publish("s.a", "job")
+        let c = r.c
+        let d = r.client()
+        let _ = r.say(c, "SUB _INBOX.q.* q\r\n")
+        let ack = ""
+        for name in ["X", "Y"] {
+            let ask = "{\"batch\":5,\"expires\":900000000000}"
+            let got = r.say(c, "PUB $$JS.API.CONSUMER.MSG.NEXT.S.$name _INBOX.q.$name ${ask.len()}\r\n$ask\r\n")
+            if name == "X" { ack = replies(got)[0].clone() }
+        }
+        // In time, but behind 60 creates of its own client.
+        r.pass_down(SECOND / 2)
+        r.send(d, "SUB _INBOX.y.* y\r\n${creates("f", 60, "_INBOX.y", "")}PUB $ack _INBOX.y.sure 4\r\n+ACK\r\n")
+        let x_at: u64 = 0
+        let y_at: u64 = 0
+        let from = r.now
+        // Each write takes a second, so 30 s are over before the ack is reached.
+        for _ in 0..45 {
+            let _ = r.turn()
+            let got = r.take(c)
+            if x_at == 0 && got.contains("MSG s.a q $$JS.ACK._.$ACCOUNT_TOKEN.S.X.2.") { x_at = r.now - from }
+            if y_at == 0 && got.contains("MSG s.a q $$JS.ACK._.$ACCOUNT_TOKEN.S.Y.2.") { y_at = r.now - from }
+            r.pass_down(SECOND)
+        }
+        assert y_at == SECOND
+        assert x_at >= HOLD_MOST && x_at <= HOLD_MOST + 2 * SECOND
+        r.settle()
+        expect_has(r.take(d), "MSG _INBOX.y.sure y ")
+        for k in 0..r.js[0].cons.len_linear() { assert r.js[0].cons[k].signs.is_empty() }
+    }
+}
+
+/// Numbers at the edges of what the API's fields hold.
+priv const API_EDGES: [str; 8] = ["0", "1", "-1", "2147483647", "9223372036854775806", "9223372036854775807", "18446744073709551614", "18446744073709551615"]
+priv const API_TIMES: [str; 5] = ["0001-01-01T00:00:00Z", "1677-09-21T00:12:43.145224193Z", "1970-01-01T00:00:00Z", "2262-04-11T23:47:16.854775806Z", "9999-12-31T23:59:59Z"]
+/// The clock may stand anywhere, and go back between two runs.
+priv const API_CLOCKS: [i64; 5] = [WALL, 0, -9_223_372_036_000_000_000, 9_223_300_000_000_000_000, WALL - 86_400_000_000_000]
+
+/// Every field with every edge, alone and with each other field and its edges. `#` in a field stands
+/// for a number, `@` for a time.
+priv fn edge_cases(fields: [str], pairs: bool) -> Vec<str> {
+    let alone: Vec<Vec<str>> = []
+    for field in fields {
+        let texts: Vec<str> = []
+        if field.contains("@") { for v in API_TIMES { texts.push(field.replace("@", v)) } } else { for v in API_EDGES { texts.push(field.replace("#", v)) } }
+        alone.push(move texts)
+    }
+    let out: Vec<str> = []
+    for n in 0..alone.len() {
+        for x in alone[n] {
+            out.push(x.clone())
+            if pairs { for m in n + 1..alone.len() { for y in alone[m] { out.push("$x,$y") } } }
+        }
+    }
+    out
+}
+
+priv fn JsRig.set_clock(mut r: JsRig, wall: i64) { r.wall = wall }
+
+/// A little of everything with the stream S, whatever its settings are. What is refused does not
+/// matter here: nothing may stop the server.
+priv fn JsRig.use_all(mut r: JsRig, later: i64) needs { std.sys.Fs, std.sys.Random } fails { NoStart } {
+    for id in ["a", "b", "a"] { let _ = r.ask_raw("s.$id", "Nats-Msg-Id: $id", "1234567890") }
+    let _ = r.ask("$$JS.API.CONSUMER.CREATE.S.X", "{\"stream_name\":\"S\",\"config\":{\"durable_name\":\"X\",\"ack_policy\":\"explicit\"}}")
+    let got = replies(r.pull("X", 2))
+    if got.len() > 0 { let _ = r.ask_raw(got[0], "", "+ACK") }
+    if got.len() > 1 { let _ = r.ask_raw(got[1], "", "-NAK {\"delay\":9223372036854775807}") }
+    r.pass(2 * SECOND)
+    let _ = r.ask("$$JS.API.STREAM.INFO.S", "{\"deleted_details\":true,\"subjects_filter\":\">\"}")
+    let _ = r.ask("$$JS.API.STREAM.LIST", "")
+    let _ = r.ask("$$JS.API.INFO", "")
+    let _ = r.stop()
+    r.wall = later
+    if r.start(JetStreamSettings { store_dir: "/s", max_file: .Some(1 << 62) }) is .Some(why) { fail NoStart { why } }
+    let _ = r.ask_raw("s.a", "Nats-Msg-Id: a", "1234567890")
+    let _ = r.pull("X", 5)
+    let _ = r.ask("$$JS.API.CONSUMER.INFO.S.X", "")
+    let _ = r.ask("$$JS.API.STREAM.MSG.DELETE.S", "{\"seq\":1}")
+    let _ = r.ask("$$JS.API.STREAM.PURGE.S", "{\"keep\":1}")
+    r.pass(3600 * SECOND)
+    let _ = r.ask_raw("s.a", "", "1")
+    let _ = r.ask("$$JS.API.STREAM.PURGE.S", "")
+    let _ = r.js[0].take_warnings()
+}
+
+priv const STREAM_NUMBERS: [str; 11] = [
+    "\"max_consumers\":#", "\"max_msgs\":#", "\"max_bytes\":#", "\"max_age\":#", "\"max_msgs_per_subject\":#", "\"max_msg_size\":#"
+    "\"duplicate_window\":#", "\"first_seq\":#", "\"num_replicas\":#", "\"consumer_limits\":{\"inactive_threshold\":#}", "\"consumer_limits\":{\"max_ack_pending\":#}"
+]
+
+/// Whether enough of the settings were taken for this to mean something.
+priv fn try_streams(more: str, pairs: bool) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { NoStart } {
+    let r = rig_open(JetStreamSettings { store_dir: "/s" })?
+    defer JsRig.close(move r)
+    let made: u64 = 0
+    let all = edge_cases(STREAM_NUMBERS, pairs)
+    for n in 0..all.len() {
+        r.set_clock(if pairs { WALL } else { API_CLOCKS[n % 5] })
+        let body = "{\"name\":\"S\",\"subjects\":[\"s.>\"],${all[n]}$more}"
+        if !r.ask("$$JS.API.STREAM.CREATE.S", body).contains("did_create") { continue }
+        made += 1
+        r.use_all(if pairs { WALL } else { API_CLOCKS[(n + n / 5) % 5] })?
+        let _ = r.ask("$$JS.API.STREAM.UPDATE.S", body)
+        let _ = r.ask("$$JS.API.STREAM.DELETE.S", "")
+    }
+    made * 4 > all.len()
+}
+
+test "no number in the settings of a stream stops the server" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } { assert try_streams("", false)? }
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } { assert try_streams(",\"storage\":\"memory\",\"discard\":\"new\"", false)? }
+}
+
+test "no two numbers in the settings of a stream stop the server" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } { assert try_streams("", true)? }
+}
+
+test "no two numbers in the settings of a memory stream stop the server" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } { assert try_streams(",\"storage\":\"memory\",\"retention\":\"interest\"", true)? }
+}
+
+priv const CONSUMER_NUMBERS: [str; 16] = [
+    "\"deliver_policy\":\"by_start_sequence\",\"opt_start_seq\":#", "\"deliver_policy\":\"by_start_time\",\"opt_start_time\":\"@\"", "\"pause_until\":\"@\""
+    "\"ack_wait\":#", "\"max_deliver\":#", "\"backoff\":[#,#]", "\"rate_limit_bps\":#", "\"max_waiting\":#", "\"max_ack_pending\":#", "\"max_batch\":#"
+    "\"max_expires\":#", "\"max_bytes\":#", "\"idle_heartbeat\":#", "\"inactive_threshold\":#", "\"num_replicas\":#", "\"priority_timeout\":#"
+]
+
+/// Takes messages of the consumer C, answers some in every way, lets time go by and opens the store again.
+priv fn JsRig.use_consumer(mut r: JsRig, body: str, later: i64) needs { std.sys.Fs, std.sys.Random } fails { NoStart } {
+    let got = replies(r.pull("C", 3))
+    for n in 0..got.len() { let _ = r.ask_raw(got[n], "", ["+ACK", "-NAK", "+WPI"][n % 3]) }
+    r.pass(SECOND)
+    let _ = r.ask_raw("s.c", "", "1234567890")
+    let _ = r.pull("C", 3)
+    r.pass(3600 * SECOND)
+    let _ = r.ask("$$JS.API.CONSUMER.INFO.S.C", "")
+    let _ = r.stop()
+    r.wall = later
+    if r.start(JetStreamSettings { store_dir: "/s" }) is .Some(why) { fail NoStart { why } }
+    r.pass(2 * SECOND)
+    let _ = r.pull("C", 3)
+    let _ = r.ask("$$JS.API.CONSUMER.CREATE.S.C", body)
+    let _ = r.ask("$$JS.API.CONSUMER.LIST.S", "")
+    let _ = r.ask("$$JS.API.CONSUMER.DELETE.S.C", "")
+    let _ = r.js[0].take_warnings()
+}
+
+priv fn try_consumers(more: str, pairs: bool) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { NoStart } {
+    let r = rig_open(JetStreamSettings { store_dir: "/s" })?
+    defer JsRig.close(move r)
+    r.stream(",\"max_msgs\":5")
+    let c = r.c
+    let _ = r.say(c, "SUB d d\r\n")
+    let made: u64 = 0
+    let all = edge_cases(CONSUMER_NUMBERS, pairs)
+    for n in 0..all.len() {
+        r.set_clock(if pairs { WALL } else { API_CLOCKS[n % 5] })
+        if n % 20 == 19 {
+            // Each restart leaves a file more.
+            let _ = r.ask("$$JS.API.STREAM.DELETE.S", "")
+            r.stream(",\"max_msgs\":5")
+        }
+        for id in ["a", "b", "a"] { let _ = r.ask_raw("s.$id", "", "1234567890") }
+        let body = "{\"stream_name\":\"S\",\"config\":{\"durable_name\":\"C\",${all[n]}$more}}"
+        if !r.ask("$$JS.API.CONSUMER.CREATE.S.C", body).contains("\"created\"") { continue }
+        made += 1
+        r.use_consumer(body, if pairs { WALL } else { API_CLOCKS[(n + n / 5) % 5] })?
+    }
+    if made * 4 <= all.len() { std.sys.Stdio.eprintln("only $made of ${all.len()} were taken") }
+    made * 4 > all.len()
+}
+
+test "no number in the settings of a consumer stops the server" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } { assert try_consumers(",\"ack_policy\":\"explicit\"", false)? }
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } { assert try_consumers(",\"ack_policy\":\"all\",\"deliver_subject\":\"d\"", false)? }
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } { let _ = try_consumers(",\"ack_policy\":\"none\",\"replay_policy\":\"original\",\"deliver_subject\":\"d\",\"flow_control\":true,\"idle_heartbeat\":100000000", false)? }
+}
+
+test "no two numbers in the settings of a pull consumer stop the server" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } { let _ = try_consumers(",\"ack_policy\":\"explicit\"", true)? }
+}
+
+test "no two numbers in the settings of a push consumer stop the server" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } { let _ = try_consumers(",\"ack_policy\":\"explicit\",\"deliver_subject\":\"d\"", true)? }
+}
+
+/// Sends every request that holds numbers to the stream S and its consumer X; with `pairs` two at a time.
+priv fn JsRig.ask_edges(mut r: JsRig, pairs: bool) needs { std.sys.Fs } {
+    let next: [str; 7] = ["\"batch\":#", "\"expires\":#", "\"max_bytes\":#", "\"idle_heartbeat\":#", "\"min_pending\":#", "\"min_ack_pending\":#", "\"priority\":#"]
+    for x in edge_cases(next, pairs) { let _ = r.ask("$$JS.API.CONSUMER.MSG.NEXT.S.X", "{$x}") }
+    for x in API_EDGES { let _ = r.ask("$$JS.API.CONSUMER.MSG.NEXT.S.X", x) }
+    r.pass(3600 * SECOND)
+    let get: [str; 6] = ["\"seq\":#", "\"batch\":#", "\"max_bytes\":#", "\"up_to_seq\":#", "\"start_time\":\"@\"", "\"up_to_time\":\"@\""]
+    for x in edge_cases(get, pairs) {
+        for more in ["", ",\"next_by_subj\":\"s.>\"", ",\"last_by_subj\":\"s.a\"", ",\"multi_last\":[\"s.>\"]"] {
+            let _ = r.ask_raw("$$JS.API.DIRECT.GET.S", "", "{$x$more}")
+            let _ = r.ask("$$JS.API.STREAM.MSG.GET.S", "{$x$more}")
+        }
+    }
+    for x in API_EDGES {
+        for call in ["STREAM.LIST", "STREAM.NAMES", "STREAM.INFO.S", "CONSUMER.LIST.S", "CONSUMER.NAMES.S"] {
+            for more in ["", ",\"subjects_filter\":\">\""] { let _ = r.ask("$$JS.API.$call", "{\"offset\":$x$more}") }
+        }
+        for key in ["Nats-Expected-Last-Sequence", "Nats-Expected-Last-Subject-Sequence", "Nats-Incr", "Nats-TTL", "Nats-Required-Api-Level"] {
+            let _ = r.ask_raw("s.e", "$key: $x", "1")
+            let _ = r.ask_raw("$$JS.API.STREAM.INFO.S", "$key: $x", "")
+        }
+        for unit in ["ns", "s", "h"] { let _ = r.ask_raw("s.e", "Nats-TTL: $x$unit", "1") }
+        for kind in ["-NAK {\"delay\":$x}", "-NAK $x", "-NAK ${x}h", "+NXT $x", "+NXT {\"batch\":$x,\"expires\":$x}", "+ACK", "+TERM"] {
+            for y in if pairs { API_EDGES[0..8] } else { API_EDGES[1..2] } {
+                let _ = r.ask_raw("$$JS.ACK.S.X.1.$x.$y.$x.$y", "", kind)
+                let _ = r.ask_raw("$$JS.ACK._.$ACCOUNT_TOKEN.S.X.$x.$y.$x.$y.$x.tail", "", kind)
+            }
+        }
+        let _ = r.ask_raw("$$JS.FC.S.X.$x", "", "")
+        let _ = r.ask("$$JS.API.STREAM.MSG.DELETE.S", "{\"seq\":$x}")
+    }
+    for x in API_TIMES {
+        let _ = r.ask("$$JS.API.CONSUMER.PAUSE.S.X", "{\"pause_until\":\"$x\"}")
+        let _ = r.ask("$$JS.API.CONSUMER.INFO.S.X", "")
+        r.pass(SECOND)
+    }
+    let _ = r.ask("$$JS.API.CONSUMER.PAUSE.S.X", "")
+    for more in ["", ",\"filter\":\"s.a\""] {
+        for x in edge_cases(["\"seq\":#", "\"keep\":#"], true) {
+            let _ = r.ask_raw("s.a", "", "1")
+            let _ = r.pull("X", 1)
+            let _ = r.ask("$$JS.API.STREAM.PURGE.S", "{$x$more}")
+        }
+    }
+}
+
+test "no number in a request, a header or an ack stops the server" {
+    for first in ["1", "9223372036854775807", "18446744073709551000"] {
+        for wall in API_CLOCKS {
+            provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+                let r = rig_open(JetStreamSettings { store_dir: "/s" })?
+                defer JsRig.close(move r)
+                r.set_clock(wall)
+                expect_has(r.ask("$$JS.API.STREAM.CREATE.S", "{\"name\":\"S\",\"subjects\":[\"s.>\"],\"allow_direct\":true,\"first_seq\":$first}"), "\"did_create\":true")
+                r.consumer("X", "")
+                for id in ["a", "b", "c"] { let _ = r.ask_raw("s.$id", "Nats-Msg-Id: $id", "1234567890") }
+                let _ = r.pull("X", 2)
+                r.ask_edges(first == "1" && wall == WALL)
+                r.use_all(wall)?
+                expect_has(r.ask("$$JS.API.STREAM.INFO.S", ""), "\"config\"")
+            }
+        }
+    }
+}
+
+test "the reservations of all streams together do not overflow" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = rig_open(JetStreamSettings { store_dir: "/s" })?
+        defer JsRig.close(move r)
+        for n in 0..4 { expect_has(r.ask("$$JS.API.STREAM.CREATE.B$n", "{\"name\":\"B$n\",\"subjects\":[\"b.$n\"],\"max_bytes\":9223372036854775807}"), "\"did_create\":true") }
+        expect_has(r.ask("$$JS.API.INFO", ""), "\"reserved_storage\":18446744073709551615")
+        // The same streams under a limit: what they hold is more than all there is.
+        assert r.stop().len() == 0
+        assert r.start(JetStreamSettings { store_dir: "/s", max_file: .Some(std.u64.MAX) }).is_none()
+        assert r.js[0].streams.len_linear() == 4
+        expect_has(r.ask("$$JS.API.STREAM.CREATE.B9", "{\"name\":\"B9\",\"subjects\":[\"b.9\"],\"max_bytes\":1}"), "\"err_code\":10047")
+    }
+}
+
+/// Consumers of S from number `from` on; answers what the last create said.
+priv fn JsRig.add_consumers(mut r: JsRig, from: u64, to: u64) -> str needs { std.sys.Fs } {
+    let text = ""
+    for n in from..to {
+        let body = "{\"stream_name\":\"S\",\"config\":{\"durable_name\":\"c$n\",\"ack_policy\":\"explicit\"}}"
+        text.push("PUB $$JS.API.CONSUMER.CREATE.S.c$n ${if n + 1 == to { "_INBOX.last$to" } else { "none" }} ${body.len()}\r\n$body\r\n")
+    }
+    let c = r.c
+    r.say(c, "SUB _INBOX.last$to last$to\r\n$text")
+}
+
+test "a stream without a limit of its own takes 1000 consumers" {
+    let full = "\"error\":{\"code\":400,\"err_code\":10026,\"description\":\"maximum consumers limit reached\"}"
+    for set in ["", ",\"max_consumers\":-1", ",\"max_consumers\":0"] {
+        provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+            let r = rig_open(JetStreamSettings { store_dir: "/s" })?
+            defer JsRig.close(move r)
+            r.stream("$set,\"storage\":\"memory\"")
+            expect_has(r.add_consumers(0, 1000), "\"name\":\"c999\"")
+            expect_has(r.add_consumers(1000, 1001), full)
+            // One that is there may come again, and change.
+            expect_has(r.add_consumers(7, 8), "\"name\":\"c7\"")
+            expect_has(r.ask("$$JS.API.CONSUMER.CREATE.S.c7", "{\"stream_name\":\"S\",\"action\":\"update\",\"config\":{\"durable_name\":\"c7\",\"ack_policy\":\"explicit\",\"description\":\"new\"}}"), "\"description\":\"new\"")
+            expect_has(r.ask("$$JS.API.CONSUMER.DELETE.S.c7", ""), "\"success\":true")
+            expect_has(r.add_consumers(1000, 1001), "\"name\":\"c1000\"")
+        }
+    }
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        // A limit of its own counts as it is, above the usual one too.
+        let r = rig_open(JetStreamSettings { store_dir: "/s" })?
+        defer JsRig.close(move r)
+        r.stream(",\"max_consumers\":1002,\"storage\":\"memory\"")
+        expect_has(r.add_consumers(0, 1002), "\"name\":\"c1001\"")
+        expect_has(r.add_consumers(1002, 1003), full)
+        // Without that limit all of them stay, but no new one comes.
+        expect_has(r.ask("$$JS.API.STREAM.UPDATE.S", "{\"name\":\"S\",\"subjects\":[\"s.>\"],\"storage\":\"memory\"}"), "\"max_consumers\":-1")
+        assert r.js[0].cons.len_linear() == 1002
+        expect_has(r.add_consumers(1003, 1004), full)
+        expect_has(r.add_consumers(1001, 1002), "\"name\":\"c1001\"")
+    }
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        // A start takes all that are stored.
+        let r = rig_open(JetStreamSettings { store_dir: "/s" })?
+        defer JsRig.close(move r)
+        r.stream("")
+        expect_has(r.add_consumers(0, 5), "\"name\":\"c4\"")
+        expect_has(r.ask("$$JS.API.STREAM.UPDATE.S", "{\"name\":\"S\",\"subjects\":[\"s.>\"],\"max_consumers\":3}"), "\"max_consumers\":3")
+        assert r.stop().len() == 0
+        assert r.start(JetStreamSettings { store_dir: "/s" }).is_none()
+        assert r.js[0].cons.len_linear() == 5
+        expect_has(r.add_consumers(5, 6), full)
+    }
+}
+
+// What an independent review found. Each of these failed before.
+
+priv fn lab() -> JetStreamSettings { JetStreamSettings { store_dir: "/s" } }
+
+/// Stops the server at once: nothing more is written. With a seed the power goes too.
+priv fn JsRig.kill(move r: JsRig, seed: Option<u64>) needs { std.sys.Fs, std.sim.Disk } fails { std.sys.IoError } {
+    let cut = try std.sim.Disk.run(.Cut { at: 1, before: true })
+    // One operation, so that the cut is hit; it fails.
+    let _ = try std.sys.Fs.write("/cut", b"1".to_vec())
+    r.close()
+    assert cut.is_ok()
+    if seed is .Some(n) { let _ = std.sim.Disk.run(.CutCrash { seed: n })? } else { let _ = std.sim.Disk.run(.Cut { at: 0, before: false })? }
+}
+
+/// A new server on what is there. The warnings of its start are in `warnings`.
+priv fn boot(settings: JetStreamSettings, wall: i64) -> JsRig needs { std.sys.Fs, std.sys.Random } fails { NoStart } {
+    let r = JsRig.blank(SECOND, wall)
+    if r.start(settings) is .Some(why) {
+        r.close()
+        fail NoStart { why }
+    }
+    r.c = r.client()
+    r
+}
+
+priv fn JsRig.count(mut r: JsRig, key: str) -> u64 needs { std.sys.Fs } { number_after(r.state(), "\"$key\":") ?? 999_999 }
+
+/// Takes and confirms all that consumer C gets; answers the bodies up to their `;`.
+priv fn JsRig.drain(mut r: JsRig) -> str needs { std.sys.Fs } {
+    let out = ""
+    for _ in 0..60 {
+        let got = r.pull("C", 1)
+        let acks = replies(got)
+        if acks.len() == 0 { break }
+        out.push("${bodies(got).split(";")[0]} ")
+        for a in acks { let _ = r.ask_raw(a, "", "") }
+    }
+    out
+}
+
+test "a pull in time keeps its consumer, however long it waits behind other requests" {
+    for before in [0u64, 1, 20] { provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = boot(lab(), WALL)?
+        defer JsRig.close(move r)
+        r.stream(",\"retention\":\"interest\"")
+        r.consumer("X", ",\"inactive_threshold\":1000000000")
+        r.publish("s.a", "wanted by X")
+        r.pass(900_000_000)
+        let c = r.c
+        let ask = "{\"batch\":1,\"expires\":5000000000}"
+        r.send(c, "SUB _INBOX.z.* z\r\n${creates("e", before, "_INBOX.z", ",\"filter_subject\":\"s.other\"")}PUB $$JS.API.CONSUMER.MSG.NEXT.S.X _INBOX.z.pull ${ask.len()}\r\n$ask\r\n")
+        // Each write takes 100 ms.
+        while r.turn() { r.pass_down(100_000_000) }
+        assert r.take(c).contains("wanted by X")
+        assert r.js[0].has_consumer("S", "X") && r.count("messages") == 1
+        // Then its time counts as always, from the end of the ack wait on.
+        for _ in 0..28 { r.pass(SECOND) }
+        assert r.js[0].has_consumer("S", "X")
+        for _ in 0..8 { r.pass(SECOND) }
+        assert !r.js[0].has_consumer("S", "X")
+    } }
+}
+
+test "an ack in time counts, however long it waits behind other requests" {
+    for before in [0u64, 20, 80] { provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = boot(lab(), WALL)?
+        defer JsRig.close(move r)
+        r.stream(",\"retention\":\"workqueue\"")
+        r.consumer("X", ",\"ack_wait\":1000000000,\"filter_subject\":\"s.a\"")
+        r.publish("s.a", "job")
+        let ack = replies(r.pull("X", 1))[0].clone()
+        let c = r.c
+        let ask = "{\"batch\":1,\"expires\":5000000000}"
+        r.pass(SECOND / 2)
+        r.send(c, "SUB _INBOX.z.* z\r\nPUB $$JS.API.CONSUMER.MSG.NEXT.S.X _INBOX.z.pull ${ask.len()}\r\n$ask\r\n${creates("e", before, "_INBOX.z", ",\"mem_storage\":false,\"filter_subject\":\"s.other\"")}PUB $ack _INBOX.z.sure 4\r\n+ACK\r\n")
+        while r.turn() { r.pass_down(10_000_000) }
+        let got = r.take(c)
+        assert !got.contains("job") && got.contains("_INBOX.z.sure ")
+        assert r.count("messages") == 0
+    } }
+}
+
+test "with a sync each time, deletes and purges take turns as well" {
+    for always in [true, false] { provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = boot(JetStreamSettings { store_dir: "/s", sync_always: always }, WALL)?
+        defer JsRig.close(move r)
+        r.stream("")
+        for _ in 0..6 { r.publish("s.a", "x") }
+        let c = r.c
+        let text = "SUB _INBOX.z.* z\r\n"
+        for n in 1..4 {
+            let body = "{\"seq\":$n}"
+            text.push("PUB $$JS.API.STREAM.MSG.DELETE.S _INBOX.z.$n ${body.len()}\r\n$body\r\n")
+        }
+        text.push("PUB $$JS.API.STREAM.PURGE.S _INBOX.z.4 0\r\n\r\nPUB $$JS.API.STREAM.PURGE.S _INBOX.z.5 0\r\n\r\n")
+        r.send(c, text)
+        let turns: u64 = 0
+        let done: u64 = 0
+        while done < 5 {
+            let _ = r.turn()
+            turns += 1
+            let got = r.take(c)
+            for n in 1..6 { if got.contains("MSG _INBOX.z.$n z ") { done += 1 } }
+            assert !got.contains("\"error\"")
+        }
+        assert turns == if always { 5 } else { 1 }
+    } }
+}
+
+/// Client `a` gets a message of X, then sends so much that nothing more is read from it. Its ack comes
+/// in time, but the server sees it only when there is room, 700 ms a turn. Whether it came again.
+priv fn JsRig.held_back(mut r: JsRig, a: u64, ack: str, others: u64, small: bool) -> bool needs { std.sys.Fs } {
+    let pad = ",\"description\":\"${"x".repeat(if small { 10 } else { 3000 })}\",\"filter_subject\":\"s.other\""
+    r.send(a, creates("e", 24, "none", pad))
+    let _ = r.turn()
+    let cid = r.b.clients[a].cid
+    let ask = "{\"batch\":1,\"no_wait\":true}"
+    for _ in 0..others {
+        let c = r.client()
+        r.send(c, "SUB _INBOX.o o\r\nPUB $$JS.API.CONSUMER.MSG.NEXT.S.X _INBOX.o ${ask.len()}\r\n$ask\r\n")
+    }
+    let again = false
+    let sent = false
+    for n in 0..60 {
+        // With `small` it is all lanes together that are full, for as long as this one holds something.
+        let real = r.js[0].lanes_bytes
+        if small { r.js[0].lanes_bytes = LANES_MOST }
+        let behind = r.js[0].is_behind(cid, r.now)
+        r.js[0].lanes_bytes = real
+        assert behind || n > 0
+        if !behind && !sent {
+            // Some turns go by until the connection is read.
+            for _ in 0..4 {
+                r.pass_down(1_000_000)
+                let _ = r.turn()
+            }
+            r.send(a, "PUB $ack _INBOX.sure 4\r\n+ACK\r\n")
+            sent = true
+        }
+        let _ = r.turn()
+        r.pass_down(if small { 100_000_000 } else { 700_000_000 })
+        for k in 0..r.js[0].cons.len_linear() {
+            if r.js[0].cons[k].c.cfg.name != "X" { continue }
+            for d in r.js[0].cons[k].c.unacked.items { if d.stream == 1 && (d.queued || d.again > 0) { again = true } }
+        }
+        for c in 0..r.b.clients.len() { r.b.clients[c].tx.clear() }
+    }
+    assert sent
+    r.settle()
+    assert r.js[0].lanes.len() == 0 && r.js[0].lanes_paused == 0
+    again
+}
+
+test "an ack held back in a connection counts, however many others use the consumer" {
+    for small in [false, true] { for others in [0u64, 7, 8, 12, 100] { provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = boot(lab(), WALL)?
+        defer JsRig.close(move r)
+        r.stream("")
+        r.consumer("X", ",\"ack_wait\":1000000000")
+        for n in 0..110 { r.publish("s.a", "job$n") }
+        let a = r.client()
+        let ask = "{\"batch\":1,\"no_wait\":true}"
+        let got = r.say(a, "SUB _INBOX.a a\r\nPUB $$JS.API.CONSUMER.MSG.NEXT.S.X _INBOX.a ${ask.len()}\r\n$ask\r\n")
+        let ack = replies(got)[0].clone()
+        assert !r.held_back(a, ack, others, small)
+    } } }
+}
+
+test "a client that listens to a push consumer is one of its users before its first ack" {
+    for more in ["", ",\"deliver_group\":\"g\""] { provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = boot(lab(), WALL)?
+        defer JsRig.close(move r)
+        r.stream("")
+        let a = r.client()
+        let _ = r.say(a, if more == "" { "SUB push.x a\r\n" } else { "SUB push.x g a\r\n" })
+        r.consumer("X", ",\"deliver_subject\":\"push.x\",\"ack_wait\":1000000000$more")
+        r.publish("s.a", "job")
+        let ack = replies(r.take(a))[0].clone()
+        assert !r.held_back(a, ack, 0, false)
+    } }
+}
+
+test "a flood holds back only the consumers its client uses" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = boot(lab(), WALL)?
+        defer JsRig.close(move r)
+        r.stream("")
+        r.consumer("X", ",\"ack_wait\":1000000000")
+        r.publish("s.a", "job")
+        let ack = replies(r.pull("X", 1))[0].clone()
+        assert ack.len() > 0
+        // Another client, that never used X.
+        let a = r.client()
+        assert r.held_back(a, "none", 0, false)
+    }
+}
+
+test "users whose connection is gone are forgotten" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = boot(lab(), WALL)?
+        defer JsRig.close(move r)
+        r.stream("")
+        r.consumer("X", "")
+        let ask = "PUB $$JS.API.CONSUMER.MSG.NEXT.S.X _INBOX.a 16\r\n{\"no_wait\":true}\r\n"
+        let stays = r.client()
+        let _ = r.say(stays, ask)
+        for _ in 0..500 {
+            let c = r.client()
+            let _ = r.say(c, ask)
+            r.b.close(c)
+        }
+        assert r.js[0].cons[0].users.len() <= USERS_LOOK && r.js[0].cons[0].users.contains(r.b.clients[stays].cid)
+    }
+}
+
+test "a delete or an update that fails did not happen, now and after a restart" {
+    provide { std.sim.SimDisk, std.sys.Random.Live, std.sys.SystemStdio } {
+        let settings = JetStreamSettings { store_dir: "/s", sync_always: true }
+        let none = std.sim.SimFsFaults { eio_at: 0, space: 0 }
+        let refused: u64 = 0
+        let told: u64 = 0
+        for what in ["STREAM.DELETE.S", "CONSUMER.DELETE.S.C", "STREAM.UPDATE.S"] { for at in 1..50 { for meta in 0..2 {
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sim.Disk.faults(none)
+            provide { std.sys.SimFs } {
+                let r = boot(settings, WALL)?
+                defer JsRig.close(move r)
+                r.stream("")
+                r.consumer("C", "")
+                for n in 0..3 { r.publish("s.a", "m$n") }
+                std.sim.Disk.faults(if meta == 0 { std.sim.SimFsFaults { eio_at: at, space: 0 } } else { std.sim.SimFsFaults { eio_at: 0, space: 0, meta_eio_at: at } })
+                let answer = r.ask("$$JS.API.$what", if what.starts_with("STREAM.UPDATE") { "{\"name\":\"S\",\"subjects\":[\"s.>\"],\"max_msgs\":1}" } else { "" })
+                std.sim.Disk.faults(none)
+                let failed = answer.contains("\"error\"")
+                if failed { refused += 1 }
+                told += r.js[0].take_warnings().len()
+                for again in 0..2 {
+                    let stream = r.ask("$$JS.API.STREAM.INFO.S", "")
+                    let there = r.ask("$$JS.API.CONSUMER.INFO.S.C", "").contains("\"config\"")
+                    if what.starts_with("STREAM.DELETE") { assert stream.contains("\"config\"") == failed && there == failed }
+                    if what.starts_with("CONSUMER") { assert there == failed }
+                    if what.starts_with("STREAM.UPDATE") { assert stream.contains("\"max_msgs\":-1") == failed }
+                    if again == 0 {
+                        let _ = r.stop()
+                        assert r.start(settings) is .None
+                        r.c = r.client()
+                    }
+                }
+            }
+        } } }
+        assert refused > 5 && told > 5
+    }
+}
+
+test "what a damaged journal says ends no message" {
+    provide { std.sim.SimDisk, std.sys.Random.Live, std.sys.SystemStdio } {
+        let settings = JetStreamSettings { store_dir: "/s", sync_always: true }
+        let (gone, went_on) = (0u64, 0u64)
+        for at in 12..140 {
+            let _ = std.sim.Disk.run(.Reset)?
+            provide { std.sys.SimFs } {
+                let r = boot(settings, WALL)?
+                r.stream(",\"retention\":\"workqueue\"")
+                r.consumer("C", "")
+                for n in 1..4 { r.publish("s.a", "open$n;") }
+                assert replies(r.pull("C", 3)).len() == 3
+                r.pass(2 * SECOND)
+                for n in 1..4 {
+                    r.publish("s.a", "done$n;")
+                    let _ = r.drain()
+                }
+                r.kill(.None)?
+                let path = "/s/nats-blood/streams/n-+s/consumers/n-+c.log"
+                let bytes = std.sys.Fs.read(path)?
+                if at >= bytes.len() { continue }
+                bytes[at] = bytes[at] ^ 32
+                std.sys.Fs.write(path, bytes)?
+                let k = boot(settings, WALL + 100_000_000_000)?
+                k.pass(40 * SECOND)
+                let told = k.js[0].problems.len() > 0
+                let kept = k.count("messages") >= 3
+                let there = !k.ask("$$JS.API.CONSUMER.INFO.S.C", "").contains("10014")
+                let got = k.drain()
+                k.close()
+                assert told && kept
+                if there {
+                    went_on += 1
+                    assert got.contains("open1") && got.contains("open3")
+                } else { gone += 1 }
+            }
+        }
+        // Only when not even the first record can be read is the consumer not found.
+        assert gone > 0 && went_on > gone
+    }
+}
+
+test "after two power losses nothing on the disk is passed over" {
+    provide { std.sim.SimDisk, std.sys.Random.Live, std.sys.SystemStdio } {
+        for kind in ["workqueue", "limits"] { for seed in 0..25 {
+            let _ = std.sim.Disk.run(.Reset)?
+            provide { std.sys.SimFs } {
+                let r = boot(lab(), WALL)?
+                r.stream(",\"retention\":\"$kind\"")
+                r.consumer("C", "")
+                for n in 1..6 { r.publish("s.a", "old$n;") }
+                let _ = r.drain()
+                r.pass(121 * SECOND)
+                for n in 6..11 { r.publish("s.a", "old$n;") }
+                let _ = r.drain()
+                r.pass_down(121 * SECOND)
+                let _ = r.turn()
+                r.kill(.Some(seed))?
+
+                let k = boot(lab(), WALL + 300_000_000_000)?
+                let first = k.count("last_seq")
+                // More than 2 MB, so that the stream goes to the disk by itself.
+                for n in 1..6 { k.publish("s.a", "new$n;${"x".repeat(600_000)}") }
+                k.kill(.Some(seed * 7 + 1))?
+
+                let l = boot(lab(), WALL + 400_000_000_000)?
+                l.settle()
+                let last = l.count("last_seq")
+                let got = l.drain()
+                l.close()
+                if last > first && last <= first + 5 { for n in 1..last - first + 1 { assert got.contains("new$n ") } }
+            }
+        } }
+    }
+}
+
+test "an interest stream keeps everything while one of its consumers cannot be read" {
+    provide { std.sim.SimDisk, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SimFs } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let r = boot(lab(), WALL)?
+        r.stream(",\"retention\":\"interest\"")
+        r.consumer("C", "")
+        r.publish("s.a", "before")
+        r.kill(.None)?
+        std.sys.Fs.write("/s/nats-blood/streams/n-+s/consumers/n-+c.json", b"junk")?
+        let k = boot(lab(), WALL + 1_000_000_000)?
+        defer JsRig.close(move k)
+        k.publish("s.a", "after")
+        assert k.count("messages") == 2
+    }
+}
+
+test "a consumer without a durable name is on the disk after the next sync" {
+    provide { std.sim.SimDisk, std.sys.Random.Live, std.sys.SystemStdio } {
+        for seed in 0..30 {
+            let _ = std.sim.Disk.run(.Reset)?
+            provide { std.sys.SimFs } {
+                let r = boot(lab(), WALL)?
+                r.stream(",\"retention\":\"interest\"")
+                expect_has(r.ask("$$JS.API.CONSUMER.CREATE.S.E", "{\"stream_name\":\"S\",\"config\":{\"name\":\"E\",\"ack_policy\":\"explicit\",\"inactive_threshold\":86400000000000}}"), "\"name\":\"E\"")
+                r.publish("s.a", "one")
+                for _ in 0..2 { r.pass(121 * SECOND) }
+                r.kill(.Some(seed))?
+                let k = boot(lab(), WALL + 2_000_000_000_000)?
+                let there = k.js[0].has_consumer("S", "E")
+                let left = k.count("messages")
+                k.close()
+                assert there && left == 1
+            }
+        }
+    }
+}
+
+test "jsz and varz show the limit that the engine sets by itself" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = rig_open(lab())?
+        defer JsRig.close(move r)
+        let m = Monitor.new(SECOND, std.time.Timestamp { ns: WALL })
+        for page in ["/jsz", "/varz"] {
+            let text = std.bytes.Bytes.into_str_lossy(m.answer(mut r.b, mut r.js, "GET $page HTTP/1.1\r\nHost: x\r\n\r\n", MON_MACHINE))
+            assert text.contains("\"limits\":{\"default_max_consumers\":1000}") || text.replace(" ", "").replace("\n", "").contains("\"limits\":{\"default_max_consumers\":1000}")
+        }
+    }
+}
+
+test "clients are not told where the store keeps its files" {
+    provide { std.sim.SimDisk, std.sys.Random.Live, std.sys.SystemStdio } {
+        let settings = JetStreamSettings { store_dir: "/s", sync_always: true }
+        let seen: u64 = 0
+        for call in ["", "STREAM.PURGE.S", "STREAM.DELETE.S", "STREAM.UPDATE.S", "STREAM.MSG.DELETE.S", "CONSUMER.DELETE.S.C", "CONSUMER.CREATE.S.C", "CONSUMER.CREATE.S.D"] { for at in 15..45 {
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            provide { std.sys.SimFs } {
+                let r = boot(settings, WALL)?
+                defer JsRig.close(move r)
+                r.stream("")
+                r.consumer("C", "")
+                for n in 0..3 { r.publish("s.a", "m$n") }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+                let body = if call.starts_with("STREAM.UPDATE") { "{\"name\":\"S\",\"subjects\":[\"s.>\"],\"max_msgs\":1}" } else if call.starts_with("STREAM.MSG") { "{\"seq\":2}" } else if call.starts_with("CONSUMER.CREATE") { "{\"stream_name\":\"S\",\"config\":{\"durable_name\":\"${call[18..19]}\",\"ack_policy\":\"explicit\",\"description\":\"new\"}}" } else { "" }
+                let answer = if call == "" { r.ask("s.a", "x") } else { r.ask("$$JS.API.$call", body) }
+                if answer.contains("\"error\"") { seen += 1 }
+                assert !answer.contains("nats-blood/") && !answer.contains(".seg") && !answer.contains("/s/")
+                for entry in r.js[0].problems() { assert !entry.1.contains("/s/") }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            }
+        } }
+        assert seen > 7
+    }
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = boot(lab(), WALL)?
+        defer JsRig.close(move r)
+        r.stream(",\"first_seq\":18446744073709551614")
+        r.publish("s.a", "the last one")
+        expect_has(r.ask("s.a", "x"), "\"description\":\"no sequence is left\"")
+        expect_has(r.ask("$$JS.API.STREAM.CREATE.B", "{\"name\":\"B\",\"subjects\":[\"b\"],\"first_seq\":18446744073709551615}"), "\"err_code\":10052")
+    }
+}
+
+/// What a direct get brings: the bodies, then the status of the end.
+priv fn JsRig.direct(mut r: JsRig, request: str) -> str needs { std.sys.Fs } {
+    let got = r.ask_raw("$$JS.API.DIRECT.GET.S", "", request)
+    let out = ""
+    for n in 1..6 { if got.contains("\r\n\r\nm$n") { out.push("m$n ") } }
+    for part in got.split("NATS/1.0 ") { if part.starts_with("204") || part.starts_with("40") { out.push(part.split("\r\n\r\n")[0].replace("\r\nNats-Num-Pending: ", " ").replace("\r\nNats-Last-Sequence: ", " ").replace("\r\nNats-UpTo-Sequence: ", " ")) } }
+    out
+}
+
+test "a direct get with a batch or a size below 0 answers as in Go" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio } {
+        let r = rig_open(lab())?
+        defer JsRig.close(move r)
+        r.stream(",\"allow_direct\":true")
+        for n in 1..6 { r.publish(if n % 2 == 1 { "s.a" } else { "s.b" }, "m$n") }
+        for least in ["-1", "-9223372036854775808"] {
+            // A batch below 0 is the end alone, with what is there.
+            assert r.direct("{\"seq\":1,\"batch\":$least}") == "204 EOB 5 0"
+            assert r.direct("{\"seq\":3,\"batch\":$least,\"max_bytes\":$least}") == "204 EOB 3 0"
+            assert r.direct("{\"seq\":99,\"batch\":$least}") == "204 EOB 0 0"
+            assert r.direct("{\"next_by_subj\":\"s.a\",\"batch\":$least}") == "204 EOB 3 0"
+            assert r.direct("{\"next_by_subj\":\"s.z\",\"batch\":$least}") == "204 EOB 0 0"
+            assert r.direct("{\"last_by_subj\":\"s.a\",\"batch\":$least}") == "204 EOB 5 0"
+            assert r.direct("{\"multi_last\":[\"s.*\"],\"batch\":$least}") == "m4 m5 204 EOB 0 5 5"
+            // With a size below 0 the first message is the last.
+            assert r.direct("{\"seq\":1,\"batch\":3,\"max_bytes\":$least}") == "m1 204 EOB 4 1"
+            assert r.direct("{\"next_by_subj\":\"s.a\",\"batch\":3,\"max_bytes\":$least}") == "m1 204 EOB 2 1"
+            assert r.direct("{\"multi_last\":[\"s.*\"],\"max_bytes\":$least}") == "m4 204 EOB 1 4 5"
+            assert r.direct("{\"seq\":99,\"batch\":3,\"max_bytes\":$least}") == "404 Message Not Found"
+            assert r.direct("{\"seq\":2,\"max_bytes\":$least}") == "m2 "
+        }
+        assert r.direct("{\"seq\":1,\"batch\":3}") == "m1 m2 m3 204 EOB 2 3"
+    }
+}
+
+test "a journal that fails again and again is told once a minute, with its consumer" {
+    provide { std.sim.SimDisk, std.sys.Random.Live, std.sys.SystemStdio } {
+        let _ = std.sim.Disk.run(.Reset)?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        provide { std.sys.SimFs } {
+            let r = boot(lab(), WALL)?
+            defer JsRig.close(move r)
+            r.stream("")
+            r.consumer("C", ",\"ack_wait\":1000000000")
+            for n in 0..3 { r.publish("s.a", "m$n") }
+            let _ = r.js[0].take_warnings()
+            let told: Vec<str> = []
+            // It fails and works in turns, for three minutes.
+            for n in 0..180 {
+                std.sim.Disk.faults(if n % 2 == 0 { std.sim.SimFsFaults { eio_at: 0, space: 1 } } else { std.sim.SimFsFaults { eio_at: 0, space: 0 } })
+                let _ = r.pull("C", 3)
+                r.pass(SECOND)
+                for w in r.js[0].take_warnings() { told.push(w.clone()) }
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            assert told.len() >= 3 && told.len() <= 4
+            for w in told { assert w.starts_with("cannot write the state of consumer S > C: ") && !w.contains(": : ") }
+        }
+    }
+}
+
+// Models from the second review.
+
+/// One client with a stream of its own. What each request must answer is known when it is sent.
+priv struct Pipe {
+    more: str = ""
+    slot: u64
+    id: u64
+    open: bool = true
+    /// Bytes not handed to the server yet, and where in them each request ends.
+    text: str = ""
+    ends: Vec<u64> = []
+    fed: u64 = 0
+    /// Per request: what the answer must have in it; `!` stands for an error.
+    want: Vec<str> = []
+    /// The state after each request; [0] is before the first.
+    states: Vec<str>
+    answered: u64 = 0
+    last: u64 = 0
+    msgs: Vec<u64> = []
+    cons: Vec<bool> = [false, false, false]
+    whole: u64 = 0
+}
+
+priv fn Pipe.state(p: Pipe) -> str {
+    let out = "last ${p.last}:"
+    for s in p.msgs { out.push(" $s") }
+    for c in p.cons { out.push(if c { " y" } else { " n" }) }
+    out
+}
+
+priv fn Pipe.add(mut p: Pipe, mut dice: std.rand.Rng, big: bool) {
+    let n = p.want.len() + 1
+    let s = "T${p.id}"
+    let subject = ""
+    let body = ""
+    let want = ""
+    match dice.below(12) {
+        0 | 1 | 2 => {
+            subject = "t${p.id}.a"
+            body = "z".repeat(if big && dice.below(2) == 0 { 400_000 } else { dice.below(200) })
+            p.last += 1
+            p.msgs.push(p.last)
+            want = "\"seq\":${p.last}}"
+        }
+        3 | 4 => {
+            let k = dice.below(3)
+            subject = "$$JS.API.CONSUMER.CREATE.$s.c$k"
+            body = "{\"stream_name\":\"$s\",\"config\":{\"durable_name\":\"c$k\",\"ack_policy\":\"explicit\"}}"
+            p.cons[k] = true
+            want = "\"name\":\"c$k\""
+        }
+        5 => {
+            let k = dice.below(3)
+            subject = "$$JS.API.CONSUMER.DELETE.$s.c$k"
+            want = if p.cons[k] { "\"success\":true" } else { "!" }
+            p.cons[k] = false
+        }
+        6 => {
+            let k = dice.below(3)
+            subject = "$$JS.API.CONSUMER.INFO.$s.c$k"
+            want = if p.cons[k] { "\"name\":\"c$k\"" } else { "!" }
+        }
+        7 => {
+            let seq = 1 + dice.below(p.last + 1)
+            subject = "$$JS.API.STREAM.MSG.DELETE.$s"
+            body = "{\"seq\":$seq}"
+            want = if p.msgs.contains(seq) { "\"success\":true" } else { "!" }
+            p.msgs.retain { x => x != seq }
+        }
+        8 => {
+            subject = "$$JS.API.STREAM.PURGE.$s"
+            let to = if dice.below(4) == 0 { p.last + 1 } else { p.last / 2 + 1 }
+            body = "{\"seq\":$to}"
+            let gone: u64 = 0
+            for x in p.msgs { if x < to { gone += 1 } }
+            p.msgs.retain { x => x >= to }
+            want = "\"purged\":$gone"
+        }
+        9 => {
+            subject = "$$JS.API.STREAM.UPDATE.$s"
+            body = "{\"name\":\"$s\",\"subjects\":[\"t${p.id}.>\"]${p.more},\"description\":\"${"d".repeat(dice.below(9))}\"}"
+            want = "\"messages\":${p.msgs.len()}"
+        }
+        10 => {
+            subject = "$$JS.API.STREAM.INFO.$s"
+            want = "\"messages\":${p.msgs.len()}"
+        }
+        _ => {
+            if p.msgs.len() > 0 {
+                let seq = p.msgs[dice.below(p.msgs.len())]
+                subject = "$$JS.API.STREAM.MSG.GET.$s"
+                body = "{\"seq\":$seq}"
+                want = "\"seq\":$seq,"
+            } else {
+                subject = "$$JS.API.STREAM.INFO.$s"
+                want = "\"messages\":0"
+            }
+        }
+    }
+    p.text.push("PUB $subject _R.${p.slot}.$n ${body.len()}\r\n$body\r\n")
+    p.ends.push(p.text.len())
+    p.want.push(move want)
+    p.states.push(p.state())
+}
+
+/// The answers in what a client received: number and body.
+priv fn answers_in(received: str) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let at: u64 = 0
+    while at < received.len() {
+        let end = received.find_from("\r\n", at) ?? received.len()
+        let line = received[at..end].clone()
+        let words = line.split(" ")
+        at = end + 2
+        if words[0] != "MSG" && words[0] != "HMSG" { continue }
+        let size = std.num.parse_u64(words[words.len() - 1]) ?? 0
+        let parts = words[1].split(".")
+        out.push((std.num.parse_u64(parts[parts.len() - 1]) ?? 0, received[at..at + size].clone()))
+        at += size + 2
+    }
+    out
+}
+
+priv struct PipeTally { behind: u64 = 0, backlog: u64 = 0, closed: u64 = 0, crashes: u64 = 0, beyond: u64 = 0 }
+
+priv fn Pipe.hear(mut p: Pipe, mut r: JsRig, name: str, mut t: PipeTally) needs { std.sys.Stdio } {
+    for (n, body) in answers_in(r.take(p.slot)) {
+        // Once each, and in the order of the requests.
+        if n != p.answered + 1 { std.sys.Stdio.eprintln("$name client ${p.id}: answer $n after ${p.answered}: ${body[..std.num.min(body.len(), 200)]}") }
+        assert n == p.answered + 1
+        let want = p.want[n - 1].clone()
+        let good = if want == "!" { body.contains("\"error\"") } else { body.contains(want) && !body.contains("\"error\"") }
+        if !good { std.sys.Stdio.eprintln("$name client ${p.id}: answer $n should have $want: ${body[..std.num.min(body.len(), 300)]}") }
+        assert good
+        p.answered = n
+    }
+}
+
+priv fn read_pipe(mut r: JsRig, id: u64) -> str needs { std.sys.Fs } {
+    let i = r.js[0].streams.len_linear()
+    for n in 0..r.js[0].streams.len_linear() { if r.js[0].streams[n].cfg.name == "T$id" { i = n } }
+    if i == r.js[0].streams.len_linear() { return "no stream" }
+    let last = r.js[0].streams[i].store.state().last_seq
+    let out = "last $last:"
+    for s in 1..last + 1 { if r.js[0].streams[i].store.exists(s) { out.push(" $s") } }
+    for k in 0..3 { out.push(if r.js[0].has_consumer("T$id", "c$k") { " y" } else { " n" }) }
+    out
+}
+
+priv fn small_segments(mut r: JsRig, seed: u64) { if seed % 2 == 1 { for i in 0..r.js[0].streams.len_linear() { r.js[0].streams[i].store.segment_max = 2000 } } }
+
+priv fn pipe_run(mut r: JsRig, seed: u64, crash: bool, more_cfg: str, mut pipes: Vec<Pipe>, mut t: PipeTally) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sim.Disk } {
+    let dice = std.rand.seeded(seed)
+    let name = "seed $seed"
+    let big = seed % 4 == 1
+    let made: u64 = 0
+    for _ in 0..4 {
+        let s = "T$made"
+        let done = r.ask("$$JS.API.STREAM.CREATE.$s", "{\"name\":\"$s\",\"subjects\":[\"t$made.>\"]$more_cfg}")
+        small_segments(mut r, seed)
+        assert !done.contains("\"error\"")
+        let slot = r.client()
+        let _ = r.say(slot, "SUB _R.$slot.* 1\r\n")
+        pipes.push(Pipe { more: more_cfg.clone(), slot, id: made, states: ["last 0: n n n"] })
+        made += 1
+    }
+    if crash { let _ = std.sim.Disk.run(.Cut { at: 1 + dice.below(400), before: dice.below(2) == 0 }) ?? .Done }
+    let rounds: u64 = 0
+    let more = true
+    while more {
+        rounds += 1
+        assert rounds < 20_000
+        if crash && was_cut() { return }
+        more = false
+        for n in 0..pipes.len() {
+            if !pipes[n].open { continue }
+            if rounds < 60 && dice.below(3) == 0 {
+                for _ in 0..1 + dice.below(if dice.below(8) == 0 { 400 } else { 12 }) { pipes[n].add(mut dice, big) }
+            }
+            let cid = r.b.clients[pipes[n].slot].cid
+            if r.js[0].is_behind(cid, r.now) {
+                t.behind += 1
+                more = true
+                continue
+            }
+            let left = pipes[n].text.len() - pipes[n].fed
+            if left > 0 {
+                let size = std.num.min(left, 1 + dice.below(65_536))
+                let part = pipes[n].text[pipes[n].fed..pipes[n].fed + size].clone()
+                pipes[n].fed += size
+                r.b.clients[pipes[n].slot].rx.push_str(part)
+                while r.b.process(pipes[n].slot, r.now) {
+                    r.b.queued = 0
+                    if r.b.inbox_bytes >= INBOX_AT { let _ = r.turn() }
+                    if crash && was_cut() { return }
+                    for m in 0..pipes.len() { if pipes[m].open { pipes[m].hear(mut r, name, mut t) } }
+                }
+                more = true
+            }
+        }
+        if r.turn() { more = true }
+        // What this turn queued never left the dead process.
+        if crash && was_cut() { return }
+        if r.js[0].backlog.len() > 0 { t.backlog += 1 }
+        for n in 0..pipes.len() { if pipes[n].open { pipes[n].hear(mut r, name, mut t) } }
+        r.now += dice.below(3) * 1_000_000
+        if !crash && rounds < 60 && dice.below(25) == 0 {
+            // It goes away in the middle; its slot gets another client.
+            let n = dice.below(pipes.len())
+            if pipes[n].open {
+                r.b.close(pipes[n].slot)
+                pipes[n].open = false
+                t.closed += 1
+                let s = "T$made"
+                let done = r.ask("$$JS.API.STREAM.CREATE.$s", "{\"name\":\"$s\",\"subjects\":[\"t$made.>\"]$more_cfg}")
+                small_segments(mut r, seed)
+                assert !done.contains("\"error\"")
+                let slot = r.client()
+                let _ = r.say(slot, "SUB _R.$slot.* 1\r\n")
+                pipes.push(Pipe { more: more_cfg.clone(), slot, id: made, states: ["last 0: n n n"] })
+                made += 1
+            }
+        }
+        if rounds < 60 { more = true }
+    }
+    r.pass(LINGER_MOST)
+    let _ = r.turn()
+    // Nothing may be left over.
+    assert r.js[0].lanes.len() == 0 && r.js[0].lanes_bytes == 0 && r.js[0].lane_of.is_empty() && r.js[0].backlog.len() == 0
+    assert r.b.inbox.len() == 0 && r.b.inbox_bytes == 0
+    for k in 0..r.js[0].cons.len_linear() { assert r.js[0].cons[k].signs.is_empty() }
+    for p in pipes {
+        if p.open { assert p.answered == p.want.len() }
+        // Of one that went away, all that got here whole was done.
+        let whole: u64 = 0
+        for e in p.ends { if e <= p.fed { whole += 1 } }
+        let has = read_pipe(mut r, p.id)
+        if has != p.states[whole] { std.sys.Stdio.eprintln("$name client ${p.id} open ${p.open}: has $has, should have ${p.states[whole]}") }
+        assert has == p.states[whole]
+    }
+}
+
+test "many clients with many requests on the way get each answer once and in order" {
+    let t = PipeTally {}
+    provide { std.sim.SimDisk, std.sys.Random.Live, std.sys.SystemStdio } {
+        for seed in 0..9 {
+            let _ = std.sim.Disk.run(.Reset)?
+            provide { std.sys.SimFs } {
+                let r = boot(JetStreamSettings { store_dir: "/s", sync_always: seed % 2 == 0 }, WALL)?
+                defer JsRig.close(move r)
+                let pipes: Vec<Pipe> = []
+                pipe_run(mut r, seed, false, if seed % 3 == 0 { ",\"storage\":\"memory\"" } else { "" }, mut pipes, mut t)
+                if seed % 3 > 0 { continue }
+                let sum: u64 = 0
+                for i in 0..r.js[0].streams.len_linear() { sum += r.js[0].streams[i].store.state().bytes }
+                assert r.js[0].used_memory == sum && r.js[0].used_file == 0
+            }
+        }
+    }
+    assert t.behind > 5 && t.backlog > 1 && t.closed > 5
+}
+
+test "a crash with many requests on the way leaves what was answered, and nothing half done" {
+    let t = PipeTally {}
+    provide { std.sim.SimDisk, std.sys.Random.Live, std.sys.SystemStdio } {
+        for seed in 0..60 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let always = seed % 3 > 0
+            let settings = JetStreamSettings { store_dir: "/s", sync_always: always }
+            let pipes: Vec<Pipe> = []
+            provide { std.sys.SimFs } {
+                let r = boot(settings, WALL)?
+                pipe_run(mut r, seed, true, "", mut pipes, mut t)
+                let hit = was_cut()
+                r.close()
+                if !hit { continue }
+            }
+            t.crashes += 1
+            // Without a sync each time only the process may end, not the power.
+            if always { let _ = std.sim.Disk.run(.CutCrash { seed })? } else { let _ = std.sim.Disk.run(.Cut { at: 0, before: false })? }
+            provide { std.sys.SimFs } {
+                let r = boot(settings, WALL + 1_000_000_000)?
+                defer JsRig.close(move r)
+                for p in pipes {
+                    let has = read_pipe(mut r, p.id)
+                    let at = p.states.len()
+                    while at > p.answered && p.states[at - 1] != has { at -= 1 }
+                    if at <= p.answered { std.sys.Stdio.eprintln("seed $seed client ${p.id}: has $has, answered ${p.answered}: ${p.states[p.answered]}") }
+                    assert at > p.answered
+                    if at - 1 > p.answered { t.beyond += 1 }
+                }
+            }
+        }
+    }
+    assert t.crashes > 20 && t.beyond > 3
+}
+
+/// A message and, for consumers A and B: 0 not wanted, 1 wanted, 2 ack sent, 3 ack confirmed.
+@derive(Copy)
+priv struct Owed { seq: u64, id: u64, a: u64, b: u64 }
+
+priv struct KeepTally { dropped: u64 = 0 }
+
+priv struct Keep {
+    seed: u64
+    always: bool
+    kind: str
+    dice: std.rand.Rng
+    owed: Vec<Owed> = []
+    /// Published without an answer.
+    maybe: Vec<u64> = []
+    next_id: u64 = 1
+    top: u64 = 0
+    made: bool = false
+    now: u64 = 1_000_000_000
+    wall: i64 = 1_800_000_000_000_000_000
+}
+
+/// Messages that came: ack subject, stream sequence, id.
+priv fn arrivals(text: str) -> Vec<(str, u64, u64)> {
+    let out: Vec<(str, u64, u64)> = []
+    let acks = replies(text)
+    let texts = bodies(text).split("\n")
+    for i in 0..acks.len() {
+        let seq = std.num.parse_u64(acks[i].split(".")[7]) ?? 0
+        out.push((acks[i].clone(), seq, std.num.parse_u64(texts[i].split(";")[0]) ?? 0))
+    }
+    out
+}
+
+priv fn Keep.take(mut v: Keep, mut r: JsRig, who: str, n: u64, acks: u64, mut t: KeepTally) -> u64 needs { std.sys.Fs, std.sim.Disk, std.sys.Stdio } {
+    let got = arrivals(r.ask_raw("$$JS.API.CONSUMER.MSG.NEXT.S.$who", "", "{\"batch\":$n,\"no_wait\":true}"))
+    for m in got {
+        let known = false
+        for i in 0..v.owed.len() {
+            if v.owed[i].seq != m.1 { continue }
+            known = true
+            let state = if who == "A" { v.owed[i].a } else { v.owed[i].b }
+            if state == 3 || state == 0 || v.owed[i].id != m.2 { std.sys.Stdio.eprintln("seed ${v.seed} ${v.kind} always ${v.always}: $who gets seq ${m.1} id ${m.2}, state $state, known id ${v.owed[i].id}") }
+            assert v.owed[i].id == m.2 && state != 3 && state != 0
+        }
+        if !known {
+            // It was stored without an answer.
+            assert v.maybe.contains(m.2)
+            v.owed.push(Owed { seq: m.1, id: m.2, a: if v.kind == "interest" || m.2 % 2 == 0 { 1 } else { 0 }, b: if m.2 % 2 == 1 { 1 } else { 0 } })
+        }
+        if v.dice.below(4) >= acks { continue }
+        let sure = r.ask_raw(m.0, "", "+ACK").starts_with("MSG ")
+        let mark: u64 = if sure { 3 } else { 2 }
+        for i in 0..v.owed.len() {
+            if v.owed[i].seq != m.1 { continue }
+            if who == "A" { v.owed[i].a = mark } else { v.owed[i].b = mark }
+        }
+    }
+    got.len()
+}
+
+/// After a power loss in default mode the newest may be gone; what is there is owed as before.
+priv fn Keep.resync(mut v: Keep, mut r: JsRig) needs { std.sys.Fs, std.sim.Disk, std.sys.Stdio } {
+    let old = std.mem.take(mut v.owed)
+    let end = r.js[0].streams[0].store.state().last_seq
+    v.top = end
+    for seq in 1..end + 1 {
+        let msg = StoredMsg.new()
+        if !r.js[0].streams[0].store.load(seq, mut msg) { continue }
+        let id = std.num.parse_u64((msg.payload.to_str() ?? "?").split(";")[0]) ?? 0
+        let odd = id % 2
+        let mine = Owed { seq, id, a: if v.kind == "interest" || odd == 0 { 1 } else { 0 }, b: odd }
+        for x in old {
+            if x.id != id { continue }
+            assert x.seq == seq
+            // A confirmed ack may be forgotten with the power, but an ack nobody sent cannot appear.
+            mine.a = if x.a == 3 { 2 } else { x.a }
+            mine.b = if x.b == 3 { 2 } else { x.b }
+        }
+        v.owed.push(mine)
+    }
+}
+
+priv fn Keep.check(mut v: Keep, mut r: JsRig, mut t: KeepTally) needs { std.sys.Fs, std.sim.Disk, std.sys.Stdio } {
+    let st = r.state()
+    if st.len() == 0 || was_cut() { return }
+    let last = (number_after(st, "\"last_seq\":") ?? 999_999)
+    assert last >= v.top
+    for x in v.owed {
+        let there = r.js[0].streams[0].store.exists(x.seq)
+        if !there && (x.a == 1 || x.b == 1) { std.sys.Stdio.eprintln("seed ${v.seed} ${v.kind} always ${v.always}: seq ${x.seq} id ${x.id} is gone, A ${x.a} B ${x.b}; $st") }
+        assert there || (x.a != 1 && x.b != 1)
+        if !there { t.dropped += 1 }
+    }
+}
+
+priv fn Keep.episode(mut v: Keep, mut r: JsRig, last: bool, mut t: KeepTally) needs { std.sys.Fs, std.sim.Disk, std.sys.Random, std.sys.Stdio } {
+    let why = r.start(JetStreamSettings { store_dir: "/s", sync_always: v.always })
+    if was_cut() { return }
+    assert why is .None
+    r.c = r.client()
+    if !v.made {
+        r.stream(",\"retention\":\"${v.kind}\"")
+        r.consumer("A", ",\"ack_wait\":5000000000,\"filter_subject\":\"${if v.kind == "interest" { "s.>" } else { "s.0" }}\"")
+        r.consumer("B", ",\"ack_wait\":5000000000,\"filter_subject\":\"s.1\"")
+        v.made = true
+    }
+    if r.js[0].streams.len_linear() == 1 { r.js[0].streams[0].store.segment_max = 1500 }
+    v.resync(mut r)
+    v.check(mut r, mut t)
+    if !last {
+        for _ in 0..70 {
+            if was_cut() { break }
+            match v.dice.below(10) {
+                0 | 1 | 2 | 3 => {
+                    let id = v.next_id
+                    v.next_id += 1
+                    let body = "$id;${"y".repeat(v.dice.below(200))}"
+                    let a = r.ask("s.${id % 2}", body)
+                    if a.contains("\"error\"") || a.len() == 0 { v.maybe.push(id) } else {
+                        let seq = (number_after(a, "\"seq\":") ?? 999_999)
+                        // Never a number that was confirmed before.
+                        assert seq > v.top
+                        v.top = seq
+                        let odd = id % 2
+                        v.owed.push(Owed { seq, id, a: if v.kind == "interest" || odd == 0 { 1 } else { 0 }, b: odd })
+                    }
+                }
+                4 | 5 => { let _ = v.take(mut r, "A", 1 + v.dice.below(5), 3, mut t) }
+                6 | 7 => { let _ = v.take(mut r, "B", 1 + v.dice.below(5), 3, mut t) }
+                8 => r.pass(if v.dice.below(6) == 0 { 121 * SECOND } else { (1 + v.dice.below(7)) * SECOND })
+                _ => { let _ = r.ask("$$JS.API.STREAM.UPDATE.S", "{\"name\":\"S\",\"subjects\":[\"s.>\"],\"retention\":\"${v.kind}\",\"max_msgs\":${1000 + v.dice.below(5)}}") }
+            }
+        }
+        v.check(mut r, mut t)
+    } else {
+        for _ in 0..4 {
+            r.pass(6 * SECOND)
+            while v.take(mut r, "A", 50, 4, mut t) > 0 {}
+            while v.take(mut r, "B", 50, 4, mut t) > 0 {}
+        }
+        for x in v.owed {
+            if x.a == 1 || x.b == 1 { std.sys.Stdio.eprintln("seed ${v.seed} ${v.kind} always ${v.always}: seq ${x.seq} id ${x.id} never came again, A ${x.a} B ${x.b}") }
+            assert x.a != 1 && x.b != 1
+        }
+        r.pass(SECOND)
+        assert (number_after(r.state(), "\"messages\":") ?? 999_999) == 0
+    }
+    v.now = r.now + SECOND
+    v.wall = r.wall + 1_000_000_000
+}
+
+test "whatever power losses do, what nobody acknowledged comes again" {
+    let t = KeepTally {}
+    provide { std.sim.SimDisk, std.sys.Random.Live, std.sys.SystemStdio } {
+        for seed in 0..60 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let v = Keep { seed, always: false, kind: if seed % 2 == 0 { "interest" } else { "workqueue" }, dice: std.rand.seeded(seed) }
+            for run in 0..9 {
+                let armed = v.made && run < 8
+                let _ = std.sim.Disk.run(.Cut { at: if armed { 1 + v.dice.below(if run % 3 == 0 { 14 } else { 160 }) } else { 0 }, before: v.dice.below(2) == 0 })?
+                provide { std.sys.SimFs } {
+                    let r = JsRig.blank(v.now, v.wall)
+                    v.episode(mut r, run == 8, mut t)
+                    r.close()
+                }
+                if v.dice.below(4) > 0 && was_cut() { let _ = std.sim.Disk.run(.CutCrash { seed: v.dice.below(1_000_000) })? } else { let _ = std.sim.Disk.run(.Cut { at: 0, before: false })? }
+            }
+        }
+    }
+    assert t.dropped > 5
+}

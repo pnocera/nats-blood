@@ -227,3 +227,16 @@ func answersTLS(addr string) bool {
 	line, _ := bufio.NewReader(c).ReadString('\n')
 	return strings.HasPrefix(line, "INFO ")
 }
+
+// Bounce stops the process the way an operator does, and starts it again on the same port.
+func (s *Server) Bounce() error {
+	if err := interrupt(s.cmd); err != nil {
+		return err
+	}
+	select {
+	case <-s.exited:
+	case <-time.After(15 * time.Second):
+		return errors.New(s.Path + " does not stop when asked to\n" + s.Log())
+	}
+	return s.Restart()
+}

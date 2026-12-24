@@ -2,14 +2,14 @@
 
 # nats-blood
 
-A core NATS server written in [Blood](https://github.com/anomalyco/blood). It speaks the client
+A NATS server written in [Blood](https://github.com/anomalyco/blood). It speaks the client
 protocol of nats-server 2.16: `INFO`, `CONNECT`, `PING`/`PONG`, `PUB`, `HPUB`, `SUB`, `UNSUB`,
 wildcards, queue groups, headers and no-responders replies.
 
-It also has TLS 1.3 for clients, nkeys, tokens, passwords, permissions by subject, configuration files,
-limits and HTTP monitoring.
+It also has JetStream on one server, TLS 1.3 for clients, nkeys, tokens, passwords, permissions by
+subject, configuration files, limits and HTTP monitoring.
 
-Not there yet: client certificates, accounts and JWT, bcrypt passwords, JetStream, clusters. A
+Not there yet: clusters and replicas, client certificates, accounts and JWT, bcrypt passwords. A
 configuration file that asks for one of these is refused.
 
 Do not rely on it to protect anything of value. Blood is a pre-release, and its authors describe its
@@ -23,6 +23,9 @@ clear text.
 
 Without `authorization` in a file, `--user` or `--auth`, anyone who can reach the port can use the
 server. `--help` lists the flags. On Windows, `BLOOD_CC` must name a `clang.exe`.
+
+The log goes to stderr. If a program starts the server through a pipe, it must read that pipe: a full one
+stops the server. `-l FILE` avoids this.
 
 ## Configure
 
@@ -73,9 +76,52 @@ tls {
 - Client certificates are not checked: `verify` and `--tlsverify` are refused.
 - The monitoring pages stay in plain HTTP.
 
+## Keep messages
+
+    ./nats-blood -a 127.0.0.1 -js -sd /var/lib/nats
+
+Or in the file:
+
+```
+jetstream {
+  store_dir: "/var/lib/nats"
+  max_file_store: 10GB
+  max_memory_store: 256MB
+}
+```
+
+Streams in files or in memory, pull and push consumers, acks and redelivery, key-value buckets and
+object stores work with the usual clients.
+
+- **Name a `store_dir`.** Without one the streams go to the temporary folder, as in nats-server, and
+  can be gone after a reboot.
+- **What a confirmation means.** A message is written to its file before the publisher gets its
+  confirmation, so it survives the death of the server process. By default the disk is flushed every
+  2 minutes, as in nats-server: a power loss or a crash of the operating system can lose the last
+  confirmed messages. `sync_interval: always` flushes before each confirmation, at the price of speed.
+- **The files are not those of nats-server.** They are in `nats-blood` below `store_dir`. Neither server
+  reads the streams of the other. One server at a time can use a folder; a second one refuses to start.
+- **Permissions.** Clients that consume must be allowed to publish to `$JS.ACK.>`. The subject of an
+  ack holds more fields than in older servers, so narrower rules written for those may not match.
+  As in nats-server, a client that may create consumers can have messages delivered to any subject, even
+  one that it may not publish to: allow `$JS.API.CONSUMER.CREATE.>` and `$JS.API.CONSUMER.DURABLE.>` only
+  to clients that you trust with that.
+- **Damage on the disk.** The server logs it and starts anyway. A consumer that reaches a damaged
+  message stops there and tries again; after a restart the message counts as lost and the consumer goes
+  on. When the state of a consumer is damaged, it goes on from the last good record, so some messages can
+  come again, and the stream removes none of its messages for having been consumed until the next start. If
+  nothing can be read, it answers "not found" and cannot be created again until you stop the server and
+  remove its `.json` and `.log`, named in the log. A damaged record of removals can bring back the messages
+  that it named.
+
+`tools/crash` kills a server again and again under load, and checks that nothing it confirmed is lost:
+
+    cd tools
+    go run ./crash -server /path/to/nats-blood
+
 ## Test
 
-    blood test
+    blood test --timeout 60
     cd conformance
     go test ./... -go /path/to/nats-server -blood /path/to/nats-blood
     go run ./cmd/bench -server Blood=/path/to/nats-blood
@@ -96,6 +142,11 @@ replies, then runs both through `nats.go`.
 | `secure.blood` | certificate, and the state of an encrypted connection |
 | `conf.blood` | syntax of configuration files |
 | `options.blood` | meaning and checks of the settings |
+| `js.blood`, `jsconf.blood` | settings of streams and consumers, and the JSON of the API |
+| `jetstream.blood` | streams, the API, and the order of writing and confirming |
+| `consumer.blood` | what one consumer delivers, waits for and sends again |
+| `store.blood`, `msgindex.blood` | the messages of a stream, in files or in memory, and their index |
+| `journal.blood` | the file with the state of a consumer |
 | `monitor.blood` | the HTTP pages |
 | `net.blood` | sockets and the event loop, one thread |
 | `main.blood` | flags, identity, logs |
@@ -118,6 +169,30 @@ replies, then runs both through `nats.go`.
 - Monitoring holds 128 connections at once, keeps no closed clients (`/connz?state=closed` is refused) and
   leaves out the fields of missing features. `/connz` lacks the client's port on Windows.
 - `0.0.0.0` listens on IPv4 only.
+- JetStream refuses by name what it does not have: replicas, mirrors, sources, placement, compression,
+  subject transforms, republishing, TTL by message, counters, batches, schedules, priority groups, snapshot
+  and restore, consumer reset, domains and encryption of the files.
+- It sends no advisories, so a stream on `>` stores fewer messages.
+- Without `max_file_store` there is no limit. The Go server takes three quarters of the free disk space.
+- An unknown call below `$JS.API` is answered with 503 at once. The Go server leaves the client waiting.
+- A pull request with `no_wait` that is held back by `max_ack_pending` waits; the Go server can end it early.
+- One thread does everything, so a long operation holds up all clients: listing 100,000 subjects of a stream
+  can take 0.4 s.
+- Sequences end at 2^64 - 2, and then publishing is refused. The Go server starts again at 0.
+- As in the Go server, a work-queue consumer whose filter gets a new subject does not receive the older
+  messages of that subject, and they are removed at the next start.
+- A client with more than 64 KiB of requests that wait for the disk is not read from until they are done. If it
+  asked for answers and closes without reading them, requests that were still unread are lost. The Go server
+  reads ahead further, and loses fewer.
+- A restart loses less: a consumer keeps a start sequence ahead of the stream, and a NAK without a delay. The
+  Go server forgets both.
+- A consumer whose state file is missing is reported and not started. The Go server starts it again from the
+  beginning.
+- `strict: false` and a negative `sync_interval` are refused.
+- `opt_start_time` of a consumer is shown in UTC, without the offset that the client wrote.
+- `/jsz` lacks `compress_ok` and the counts of raft leaders.
+- Making or deleting a stream or a durable consumer waits for the disk every time, one at a time. The Go
+  server waits only with `sync_interval: always`.
 - On Windows each wait costs time for every open connection (`WSAPoll`). Prefer Linux for thousands
   of clients.
 

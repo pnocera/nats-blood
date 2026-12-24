@@ -59,6 +59,9 @@ func monitor(t *testing.T, path, config string) *site {
 	}
 	t.Cleanup(free)
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	if *withJS { // the pages would show it, and the Go server has none without a system account
+		config += "\njetstream: false\n"
+	}
 	s := &site{Server: start(t, path, "-c", configFile(t, fmt.Sprintf("http: %q\n%s", addr, config))), http: "http://" + addr}
 	return s
 }
@@ -237,7 +240,7 @@ func (s *site) show(t *testing.T, a answer) map[string]string {
 		out["(body)"] = text
 		return out
 	}
-	// The order of subscriptions is not defined.
+	// The order of subscriptions, streams and consumers is not defined.
 	order(v)
 	s.flatten("", v, out)
 	return out
@@ -247,7 +250,7 @@ func order(v any) {
 	switch v := v.(type) {
 	case map[string]any:
 		for k, x := range v {
-			if l, ok := x.([]any); ok && strings.HasPrefix(k, "subscriptions_list") {
+			if l, ok := x.([]any); ok && (strings.HasPrefix(k, "subscriptions_list") || k == "stream_detail" || k == "consumer_detail") {
 				slices.SortFunc(l, func(a, b any) int { return strings.Compare(sortKey(a), sortKey(b)) })
 			}
 			order(x)
@@ -260,7 +263,9 @@ func order(v any) {
 }
 
 func sortKey(v any) string {
-	if m, ok := v.(map[string]any); ok {
+	if m, ok := v.(map[string]any); ok && m["name"] != nil {
+		return fmt.Sprint(m["name"])
+	} else if ok {
 		return fmt.Sprint(m["subject"], " ", m["sid"], " ", m["cid"])
 	}
 	return fmt.Sprint(v)

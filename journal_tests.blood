@@ -1,0 +1,289 @@
+namespace nats
+
+priv fn journal_text(i: u64) -> str { "record $i ${"x".repeat(i % 40)}" }
+
+priv fn journal_roll(mut state: u64, sides: u64) -> u64 {
+    state = std.hash.mix64(state ^ 0x9e37_79b9_7f4a_7c15)
+    state % sides
+}
+
+/// Opens the journal and checks that it holds records `from..` in order; answers the end.
+priv fn read_journal(path: str, from: u64, mut warnings: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let records: Vec<Vec<u8>> = []
+    let j = Journal.open(path, mut records)?
+    warnings = j.take_warnings().len()
+    j.close()?
+    let next = from
+    for r in records {
+        assert std.bytes.eq(r, journal_text(next))
+        next += 1
+    }
+    next
+}
+
+/// Appends records from `next` on, a few in each commit, until the disk fails or 40 are there.
+priv fn write_journal(path: str, mut next: u64, mut committed: u64, mut synced: u64, mut dice: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let records: Vec<Vec<u8>> = []
+    let j = Journal.open(path, mut records)?
+    let done = try {
+        while next < 40 {
+            for _ in 0..1 + journal_roll(mut dice, 3) {
+                j.append(journal_text(next))
+                next += 1
+            }
+            let sync = journal_roll(mut dice, 2) == 0
+            j.commit(sync)?
+            committed = next
+            if sync { synced = next }
+        }
+    }
+    j.close_quiet()
+    done?
+}
+
+test "a journal gives back what was committed" {
+    provide { std.sys.MemFs } {
+        let dice: u64 = 1
+        let next: u64 = 0
+        let committed: u64 = 0
+        let synced: u64 = 0
+        let warnings: u64 = 0
+        write_journal("/j", mut next, mut committed, mut synced, mut dice)?
+        assert read_journal("/j", 0, mut warnings)? == next
+        assert warnings == 0
+        let records: Vec<Vec<u8>> = []
+        let j = Journal.open("/j", mut records)?
+        let before = j.size()
+        j.append("waiting")
+        let done = try j.rewrite(journal_text(7), false)
+        let after = j.size()
+        j.append(journal_text(8))
+        let more = try j.commit(true)
+        j.close_quiet()
+        assert done.is_ok() && more.is_ok() && after < before
+        assert read_journal("/j", 7, mut warnings)? == 9
+    }
+}
+
+test "a journal survives power losses and kills" {
+    let cuts: u64 = 0
+    provide { std.sim.SimDisk } {
+        for seed in 0..600 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let dice = seed
+            let next: u64 = 0
+            let committed: u64 = 0
+            let synced: u64 = 0
+            let warnings: u64 = 0
+            let _ = std.sim.Disk.run(.Cut { at: 1 + journal_roll(mut dice, 60), before: journal_roll(mut dice, 2) == 0 })?
+            let went = provide { std.sys.SimFs } { try write_journal("/j", mut next, mut committed, mut synced, mut dice) }
+            let dark = seed % 4 != 0
+            if dark { let _ = std.sim.Disk.run(.CutCrash { seed })? } else { let _ = std.sim.Disk.run(.Cut { at: 0, before: false })? }
+            let got = provide { std.sys.SimFs } { read_journal("/j", 0, mut warnings)? }
+            if warnings > 0 { cuts += 1 }
+            assert got <= next && got >= (if dark { synced } else { committed })
+            assert went.is_err() || got == next || dark
+            // And it goes on.
+            next = got
+            provide { std.sys.SimFs } {
+                write_journal("/j", mut next, mut committed, mut synced, mut dice)?
+                assert read_journal("/j", 0, mut warnings)? == next
+            }
+            assert warnings == 0
+        }
+    }
+    assert cuts > 30
+}
+
+priv fn open_and_commit(path: str) -> Journal needs { std.sys.Fs } fails { std.sys.IoError } {
+    let records: Vec<Vec<u8>> = []
+    let j = Journal.open(path, mut records)?
+    errdefer Journal.close_quiet(move j)
+    for i in 0..5 { j.append(journal_text(i)) }
+    j.commit(true)?
+    j
+}
+
+test "a rewrite of a journal is all or nothing" {
+    let old: u64 = 0
+    let new: u64 = 0
+    provide { std.sim.SimDisk } {
+        for seed in 0..300 {
+            let _ = std.sim.Disk.run(.Reset)?
+            provide { std.sys.SimFs } {
+                let j = open_and_commit("/j")?
+                let cut = try std.sim.Disk.run(.Cut { at: 1 + seed % 12, before: seed % 2 == 0 })
+                let done = try j.rewrite(journal_text(77), seed % 5 < 3)
+                j.close_quiet()
+                assert cut.is_ok()
+                if seed % 3 == 0 { let _ = std.sim.Disk.run(.Cut { at: 0, before: false })? } else { let _ = std.sim.Disk.run(.CutCrash { seed })? }
+                let records: Vec<Vec<u8>> = []
+                let k = Journal.open("/j", mut records)?
+                k.close_quiet()
+                if records.len() == 1 {
+                    assert std.bytes.eq(records[0], journal_text(77))
+                    new += 1
+                } else {
+                    assert (done.is_err() || seed % 5 >= 3) && records.len() == 5
+                    for i in 0..5 { assert std.bytes.eq(records[i], journal_text(i)) }
+                    old += 1
+                }
+            }
+        }
+    }
+    assert old > 20 && new > 20
+}
+
+test "a journal goes on after a failed write, and after a failed sync only once rewritten" {
+    provide { std.sim.SimDisk } {
+        let writes: u64 = 0
+        let syncs: u64 = 0
+        for at in 1..40 {
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            let warnings: u64 = 0
+            provide { std.sys.SimFs } {
+                let records: Vec<Vec<u8>> = []
+                let j = Journal.open("/j", mut records)?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, short_write_at: at / 3 })
+                let whole = true
+                for i in 0..10 {
+                    j.append(journal_text(i))
+                    if (try j.commit(true)).is_err() {
+                        // Broken or not, the next commit tells.
+                        if (try j.commit(true)).is_ok() { writes += 1 } else {
+                            syncs += 1
+                            whole = (try j.rewrite(journal_text(0), true)).is_ok()
+                            break
+                        }
+                    }
+                }
+                let last = try j.commit(true)
+                j.close_quiet()
+                assert whole && last.is_ok()
+                assert read_journal("/j", 0, mut warnings)? > 0
+                assert warnings == 0
+            }
+        }
+        dbg("writes $writes, syncs $syncs")
+        assert writes > 3 && syncs > 3
+    }
+}
+
+test "a journal ends at the first damaged record, until it is rewritten" {
+    provide { std.sys.MemFs } {
+        let records: Vec<Vec<u8>> = []
+        let j = Journal.open("/j", mut records)?
+        let failed = false
+        for i in 0..10 {
+            j.append(journal_text(i))
+            if (try j.commit(true)).is_err() { failed = true }
+        }
+        j.close_quiet()
+        assert !failed
+        let good = std.sys.Fs.read("/j")?
+        for at in 0..good.len() {
+            let bytes = good.clone()
+            bytes[at] = bytes[at] ^ 32
+            std.sys.Fs.write("/j", bytes)?
+            records = []
+            match move (try Journal.open("/j", mut records)) {
+                .Ok(k) => {
+                    let told = k.take_warnings().len()
+                    let damaged = k.damaged()
+                    k.append(journal_text(50))
+                    let refused = (try k.commit(true)).is_err()
+                    let same = std.bytes.eq(std.sys.Fs.read("/j") ?? [], bytes)
+                    let mended = try k.rewrite(journal_text(77), true)
+                    k.append(journal_text(78))
+                    let goes_on = (try k.commit(true)).is_ok()
+                    let after = k.damaged()
+                    k.close_quiet()
+                    assert at >= JOURNAL_HEAD && told == 1
+                    // What it gives is what was there first. Only the last commit can pass for an unfinished one.
+                    for i in 0..records.len() { assert std.bytes.eq(records[i], journal_text(i)) }
+                    assert damaged == refused && (damaged || records.len() >= 9)
+                    assert !damaged || same
+                    assert mended.is_ok() && goes_on && !after
+                    let warnings: u64 = 0
+                    records = []
+                    let again = Journal.open("/j", mut records)?
+                    warnings = again.take_warnings().len()
+                    again.close_quiet()
+                    assert warnings == 0 && records.len() == 2 && std.bytes.eq(records[0], journal_text(77))
+                }
+                .Err(_) => { assert at < JOURNAL_HEAD }
+            }
+        }
+    }
+}
+
+test "a journal renamed before a kill keeps what is synced after it" {
+    provide { std.sim.SimDisk } {
+        for seed in 0..60 {
+            let _ = std.sim.Disk.run(.Reset)?
+            provide { std.sys.SimFs } {
+                let j = open_and_commit("/j")?
+                let renamed = try j.rewrite(journal_text(77), false)
+                j.close_quiet()
+                // Killed; the next process opens the file and goes on.
+                let records: Vec<Vec<u8>> = []
+                let k = Journal.open("/j", mut records)?
+                k.append(journal_text(78))
+                let done = try k.commit(true)
+                k.close_quiet()
+                assert renamed.is_ok() && done.is_ok()
+                let _ = std.sim.Disk.run(.CutCrash { seed })?
+                records = []
+                let l = Journal.open("/j", mut records)?
+                l.close_quiet()
+                assert records.len() == 2 && std.bytes.eq(records[1], journal_text(78))
+            }
+        }
+    }
+}
+
+/// Rewrites a journal while files cannot be opened or renamed, then goes on if it can.
+priv fn rewrite_flaky(kind: u64, from: u64, after: bool, sync: bool, mut added: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let j = open_and_commit("/j")?
+    let state = std.sync.Shared.new_mutex<Flaky>(Flaky { kinds: kind, from, upto: from, after, windows: true })
+    let done = provide { FlakyFs(state.share()) } { try j.rewrite(journal_text(77), sync) }
+    std.sync.Shared.release_mutex<Flaky>(move state)
+    j.append(journal_text(78))
+    added = (try j.commit(true)).is_ok()
+    if !added {
+        // Broken: only a rewrite helps, and it does.
+        added = (try j.rewrite(journal_text(77), true)).is_ok()
+        j.append(journal_text(78))
+        added = added && (try j.commit(true)).is_ok()
+    }
+    j.close_quiet()
+    done.is_ok()
+}
+
+test "a journal survives a rewrite that cannot open or rename its files" {
+    let failed: u64 = 0
+    provide { std.sim.SimDisk } {
+        for seed in 0..192 {
+            let _ = std.sim.Disk.run(.Reset)?
+            let kinds: [u64; 3] = [ON_OPEN, ON_RENAME, ON_FOLDER]
+            provide { std.sys.SimFs } {
+                let added = false
+                let sync = seed / 24 % 2 == 0
+                if !rewrite_flaky(kinds[seed % 3], 1 + seed / 3 % 4, seed / 12 % 2 == 0, sync, mut added)? { failed += 1 }
+                assert added
+                if seed / 48 % 2 == 0 { let _ = std.sim.Disk.run(.CutCrash { seed })? }
+                let records: Vec<Vec<u8>> = []
+                let k = Journal.open("/j", mut records)?
+                let told = k.take_warnings().len()
+                k.close_quiet()
+                // The old records or the new one, and then the last.
+                let n = records.len()
+                assert told == 0 && (n == 2 || n == 6) && std.bytes.eq(records[n - 1], journal_text(78))
+                assert std.bytes.eq(records[0], journal_text(if n == 2 { 77 } else { 0 }))
+            }
+        }
+    }
+    dbg("$failed of 192 rewrites failed")
+    assert failed > 30
+}

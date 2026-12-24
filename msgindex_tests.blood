@@ -1,0 +1,171 @@
+namespace nats
+
+// The index at the sizes where its chunks (4096 sequences) and runs (512) split and shrink, against a
+// plain array with one subject number per sequence, 0 for none.
+
+priv const INDEX_SUBJECTS: [str; 8] = ["-", "a", "a.b", "a.c", "b.x", "b.y.z", "c", "rare.one"]
+
+priv fn index_roll(mut state: u64, sides: u64) -> u64 {
+    state = std.hash.mix64(state ^ 0x9e37_79b9_7f4a_7c15)
+    state % sides
+}
+
+priv fn plain_hit(filters: [str], who: u8) -> bool {
+    if filters.len() == 0 { return true }
+    for f in filters { if subject_matches(f, INDEX_SUBJECTS[who.to_u64()]) { return true } }
+    false
+}
+
+/// All answers about `filters` from sequence `at`, and up to it.
+priv fn check_index(mut x: MsgIndex, plain: Vec<u8>, base: u64, filters: Vec<str>, at: u64) {
+    let next: u64 = 0
+    let pending: u64 = 0
+    let last: u64 = 0
+    let lasts: [u64; 8] = [0; 8]
+    let upto: [u64; 8] = [0; 8]
+    let counts: [u64; 8] = [0; 8]
+    for i in 0..plain.len() {
+        if plain[i] == 0 || !plain_hit(filters, plain[i]) { continue }
+        let seq = base + i
+        if seq >= at {
+            if next == 0 { next = seq }
+            pending += 1
+        }
+        if seq <= at {
+            last = seq
+            upto[plain[i].to_u64()] = seq
+        }
+        lasts[plain[i].to_u64()] = seq
+        counts[plain[i].to_u64()] += 1
+    }
+    assert x.next_match(filters, at) == next
+    assert x.pending(filters, at, false) == pending
+    let subjects: u64 = 0
+    let want: Vec<u64> = []
+    for k in 0..8 {
+        if lasts[k] >= at && lasts[k] > 0 { subjects += 1 }
+        if upto[k] > 0 { want.push(upto[k]) }
+    }
+    want.sort_u64()
+    assert x.pending(filters, at, true) == subjects
+    assert x.last_seqs(filters, at) == want
+    if filters.len() == 1 { assert x.last_matching(filters[0], at) == last }
+    for k in 1..8 {
+        if !plain_hit(filters, k.to_u8()) { continue }
+        assert x.count_of(INDEX_SUBJECTS[k]) == counts[k]
+        assert (x.last_of(INDEX_SUBJECTS[k]) ?? 0) == lasts[k]
+    }
+}
+
+priv fn check_random_index(seed: u64, base: u64) {
+    let dice = seed
+    let x = MsgIndex.new(.File, seed)
+    x.first = base
+    x.last = base - 1
+    let plain: Vec<u8> = []
+    let removed: Vec<(u64, Entry)> = []
+    let kinds: [Vec<str>; 7] = [[], ["a"], ["a.*"], ["rare.>"], ["b.>", "c"], ["*"], ["rare.one"]]
+    for phase in 0..40 {
+        for _ in 0..index_roll(mut dice, 900) {
+            let who = if index_roll(mut dice, 2000) == 0 { 7 } else { 1 + index_roll(mut dice, 6) }
+            let seq = base + plain.len()
+            let e = Entry { time: 5 * plain.len().to_i64(), at: 7, size: 100, segment: (plain.len() / 3000).to_u32() }
+            let _ = x.append(seq, INDEX_SUBJECTS[who], e)
+            plain.push(who.to_u8())
+        }
+        if plain.is_empty() { continue }
+        // Thin out one place, or cut off the front.
+        let from = index_roll(mut dice, plain.len())
+        let to = if index_roll(mut dice, 4) == 0 { plain.len() } else { std.num.min(plain.len(), from + 3000) }
+        let one_in = 1 + index_roll(mut dice, 4)
+        let begin = if index_roll(mut dice, 5) == 0 { 0 } else { from }
+        removed.clear()
+        for i in begin..to {
+            if index_roll(mut dice, one_in) != 0 { continue }
+            let had = x.remove(base + i)
+            assert had.is_some() == (plain[i] != 0)
+            if had is .Some(e) { removed.push((base + i, e)) }
+        }
+        if index_roll(mut dice, 3) == 0 {
+            // As after a failed commit: all come back, the last ones first.
+            let first = x.first
+            for k in 0..removed.len() {
+                let (seq, e) = removed[removed.len() - 1 - k]
+                x.restore(seq, e)
+                first = std.num.min(first, seq)
+            }
+            x.first = first
+            x.forget_searches()
+        } else {
+            for r in removed { plain[r.0 - base] = 0 }
+            x.settle()
+        }
+        let live: u64 = 0
+        let gaps: Vec<u64> = []
+        let first: u64 = 0
+        for i in 0..plain.len() {
+            if plain[i] != 0 {
+                live += 1
+                if first == 0 { first = base + i }
+            } else if first != 0 { gaps.push(base + i) }
+        }
+        assert x.messages == live && x.bytes == live * 98
+        assert x.first == (if live == 0 { base + plain.len() } else { first })
+        if live > 0 { assert x.deleted() == gaps }
+        let in_use: u64 = 0
+        for u in x.usage {
+            in_use += u.live
+            assert u.bytes == u.live * 100
+        }
+        assert in_use == live
+        for _ in 0..4 {
+            let i = index_roll(mut dice, plain.len())
+            let at = base + i
+            assert x.get(at).is_some() == (plain[i] != 0)
+            let next: u64 = 0
+            for k in i..plain.len() {
+                if plain[k] != 0 {
+                    next = base + k
+                    break
+                }
+            }
+            assert x.next_live(at) == next
+            assert x.seq_at(5 * i.to_i64()) == (if next == 0 { x.last + 1 } else { next })
+            check_index(mut x, plain, base, kinds[index_roll(mut dice, 7)], at)
+        }
+    }
+}
+
+test "the index answers as a plain array does, over many chunks" {
+    for seed in 1..13 { check_random_index(seed, if seed % 3 == 0 { 9_000_000_000_000 } else { 1 }) }
+}
+
+test "messages come back in any order" {
+    let x = MsgIndex.new(.Memory, 3)
+    let e = Entry { size: 60, time: 9 }
+    let _ = x.append(20_000, "a", e)
+    // Recovery may meet older ones later, in front of the first chunk.
+    let _ = x.append(5, "b", e)
+    let _ = x.append(12_000, "a", e)
+    x.first = 5
+    assert x.last == 20_000 && x.messages == 3 && x.num_subjects == 2
+    assert x.next_live(0) == 5 && x.next_live(6) == 12_000 && x.next_live(12_001) == 20_000
+    assert x.last_of("a") == .Some(20_000)
+    assert x.prev_live(19_999) == 12_000 && x.next_match(["a"], 1) == 12_000
+}
+
+test "filters name subjects" {
+    let yes = [("a.b", "a.b"), ("a.*", "a.b"), ("a.>", "a.b.c"), (">", "a"), ("*.b", "a.b"), ("*.*.c", "a.b.c"), ("a*", "a*")]
+    for p in yes { assert subject_matches(p.0, p.1) }
+    let no = [("a", "a.b"), ("a.b", "a"), ("a.*", "a"), ("a.*", "a.b.c"), ("a.>", "a"), ("b.>", "a.b"), ("a*", "ab"), ("a", "aa")]
+    for p in no { assert !subject_matches(p.0, p.1) }
+    assert has_wildcard("a.*") && has_wildcard(">") && has_wildcard("*.b") && !has_wildcard("a*.b>") && !has_wildcard("")
+}
+
+test "ranges that touch are one" {
+    let r: Vec<SeqRange> = []
+    push_range(mut r, 1, 2)
+    push_range(mut r, 3, 3)
+    push_range(mut r, 5, 9)
+    assert r == [SeqRange { from: 1, to: 3 }, SeqRange { from: 5, to: 9 }]
+}

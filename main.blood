@@ -29,6 +29,9 @@ priv const USAGE: str = """
             --pass PASSWORD         Password required for connections
             --auth TOKEN            Authorization token required for connections
 
+        -js, --jetstream            Keep messages in streams (JetStream)
+        -sd, --store_dir DIR        Folder for the streams (default: nats in the temporary folder)
+
             --tls                   Encrypt client connections with TLS 1.3
             --tlscert FILE          Server certificate, then those of its issuers, in PEM
             --tlskey FILE           Private key of the certificate
@@ -53,6 +56,9 @@ priv struct Options {
     tls_cert: str = ""
     tls_key: str = ""
     tls_ca: bool = false
+    /// As given; a folder alone does not turn JetStream on.
+    jetstream: Option<bool> = .None
+    store_dir: str = ""
 }
 
 priv fn number_between(text: str, low: u64, high: u64) -> Option<u64> {
@@ -75,19 +81,20 @@ priv fn read_flags(args: [str], mut cfg: Config, mut opts: Options) -> Request {
         if name == "v" || name == "version" { return .Version }
         if name == "tlsverify" && eq < body.len() && body[eq + 1..] == "false" { continue }
         if name == "tlsverify" { return .Bad("flag -tlsverify: client certificates are not supported") }
-        if name == "t" || name == "D" || name == "debug" || name == "tls" {
+        if name == "t" || name == "D" || name == "debug" || name == "tls" || name == "js" || name == "jetstream" {
             let given = if eq < body.len() { body[eq + 1..].clone() } else { "true" }
             if given != "true" && given != "false" { return .Bad("invalid value for flag -$name: want true or false") }
             match name {
                 "t" => { opts.check_only = given == "true" }
                 "tls" => { opts.tls = .Some(given == "true") }
+                "js" | "jetstream" => { opts.jetstream = .Some(given == "true") }
                 _ => { cfg.debug = given == "true" }
             }
             continue
         }
         let known: Vec<str> = [
             "a", "addr", "net", "p", "port", "n", "name", "server_name", "P", "pid", "m", "http_port", "c", "config", "l", "log",
-            "user", "pass", "auth", "tlscert", "tlskey", "tlscacert", "max_payload", "max_connections", "max_pending", "ping_interval",
+            "user", "pass", "auth", "tlscert", "tlskey", "tlscacert", "sd", "store_dir", "max_payload", "max_connections", "max_pending", "ping_interval",
         ]
         if !known.contains(name) { return .Bad("flag provided but not defined: -$name") }
 
@@ -109,6 +116,7 @@ priv fn read_flags(args: [str], mut cfg: Config, mut opts: Options) -> Request {
             "tlscert" => { opts.tls_cert = value.clone() }
             "tlskey" => { opts.tls_key = value.clone() }
             "tlscacert" => { opts.tls_ca = true }
+            "sd" | "store_dir" => { opts.store_dir = value.clone() }
             _ => { text = false }
         }
         if text { continue }
@@ -142,6 +150,15 @@ priv fn read_flags(args: [str], mut cfg: Config, mut opts: Options) -> Request {
         cfg.tls = .Some(t)
     } else if opts.tls is .Some(_) {
         cfg.tls = .None
+    }
+    if opts.jetstream ?? (cfg.jetstream is .Some(_)) {
+        let j = if cfg.jetstream is .Some(set) { set.clone() } else { JetStreamSettings {} }
+        // The file's folder counts even if JetStream is off there.
+        if j.store_dir.len() == 0 { j.store_dir = cfg.store_dir.clone() }
+        if opts.store_dir.len() > 0 { j.store_dir = opts.store_dir.clone() }
+        cfg.jetstream = .Some(j)
+    } else {
+        cfg.jetstream = .None
     }
     .Serve
 }
@@ -223,6 +240,52 @@ priv fn after_flags(mut cfg: Config, file_tls: bool, file_secrets: bool, mut war
     }
 }
 
+/// As in Go, streams go to the temporary folder when no other is named.
+priv fn default_store_dir(mut cfg: Config, mut warnings: Vec<str>) needs { std.sys.Env } {
+    let j = if cfg.jetstream is .Some(set) { set.clone() } else { return }
+    if j.store_dir.len() > 0 { return }
+    j.store_dir = std.path.join(std.sys.temp_dir_for(std.path.host_flavor()), "nats")
+    cfg.jetstream = .Some(j)
+    warnings.push("Temporary storage directory used, data could be lost on system reboot")
+}
+
+/// `1.50 GB` as Go prints sizes, `unlimited` for none.
+priv fn size_text(limit: Option<u64>) -> str {
+    let .Some(n) = limit else { return "unlimited" }
+    if n < 1_024 { return "$n B" }
+    let units: [str; 6] = ["KB", "MB", "GB", "TB", "PB", "EB"]
+    let i: u64 = 0
+    let unit: u64 = 1_024
+    while i < 5 && n / unit >= 1_024 {
+        unit *= 1_024
+        i += 1
+    }
+    let hundredths = n % unit / (unit / 1_024) * 100 / 1_024 + 100
+    "${n / unit}.${"$hundredths"[1..]} ${units[i]}"
+}
+
+/// Opens the streams. `None` when that failed, after saying why.
+priv fn open_engine(j: JetStreamSettings, mut b: Broker, log: Log) -> Option<JetStream> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let start = std.sys.Clock.now()
+    log.line("INF", "Starting JetStream")
+    log.line("INF", "  Max Memory:      ${size_text(j.max_memory)}")
+    log.line("INF", "  Max Storage:     ${size_text(j.max_file)}")
+    log.line("INF", "  Store Directory: \"${std.path.join(j.store_dir, "nats-blood")}\"")
+    let notices: Vec<str> = []
+    let opened = JetStream.open(j, mut b, start, std.sys.Clock.wall().ns, mut notices)
+    for notice in notices { log.line("WRN", notice) }
+    match move opened {
+        .Ok(js) => {
+            log.line("INF", "Took ${(std.sys.Clock.now() - start) / 1_000_000} ms to start JetStream")
+            .Some(move js)
+        }
+        .Err(why) => {
+            log.line("FTL", "Can't start JetStream: $why")
+            .None
+        }
+    }
+}
+
 priv fn write_pid(path: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, PID_MODE)?
     let written = try std.sys.Fs.write_all(fd, "${std.sys.Process.pid()}")
@@ -240,7 +303,8 @@ priv fn serve(move cfg: Config, config_file: str, warnings: Vec<str>) -> u8
         }
     }
     defer Log.close(move log)
-    try {
+    let failed = false
+    let code: u8 = try {
         let id = new_server_id()?
         let key = std.crypto.SipKey.random()?
         let seed = random_seed()?
@@ -268,42 +332,55 @@ priv fn serve(move cfg: Config, config_file: str, warnings: Vec<str>) -> u8
         } else {
             .None
         }
-        let server = Server.open(mut cfg) catch {
+        let broker = Broker.new(move cfg, id, key, seed, nonce_secret.view_of())
+        // Before the port opens too: clients come when their streams are there.
+        let engine: Option<JetStream> = if broker.cfg.jetstream is .Some(j) {
+            match move open_engine(j.clone(), mut broker, log) {
+                .Some(js) => .Some(move js)
+                .None => {
+                    if move identity is .Some(id) { id.close() }
+                    return 1
+                }
+            }
+        } else {
+            .None
+        }
+        let server = Server.open(mut broker.cfg) catch {
             e => {
                 if move identity is .Some(id) { id.close() }
-                log.line("FTL", "Error listening on ${host_port(cfg.host, cfg.port)}: $e")
+                if move engine is .Some(js) { for problem in js.close(mut broker) { log.line("ERR", problem) } }
+                log.line("FTL", "Error listening on ${host_port(broker.cfg.host, broker.cfg.port)}: $e")
                 return 1
             }
         }
-        defer Server.close(move server)
+        defer Server.close(move server, mut broker, log, mut failed)
         if move identity is .Some(id) { server.use_tls(move id) }
-        if cfg.http_port is .Some(port) {
-            server.open_monitor(mut cfg, port) catch {
+        if move engine is .Some(js) { server.use_engine(move js) }
+        if broker.cfg.http_port is .Some(port) {
+            server.open_monitor(mut broker.cfg, port) catch {
                 e => {
-                    log.line("FTL", "Can't start HTTP monitoring on ${host_port(http_host(cfg), port)}: $e")
+                    log.line("FTL", "Can't start HTTP monitoring on ${host_port(http_host(broker.cfg), port)}: $e")
                     return 1
                 }
             }
-            log.line("INF", "Starting http monitor on ${host_port(http_host(cfg), cfg.http_port ?? port)}")
+            log.line("INF", "Starting http monitor on ${host_port(http_host(broker.cfg), broker.cfg.http_port ?? port)}")
         }
-        log.line("INF", "Listening for client connections on ${host_port(cfg.host, cfg.port)}")
-        if cfg.tls is .Some(t) {
+        let at = host_port(broker.cfg.host, broker.cfg.port)
+        log.line("INF", "Listening for client connections on $at")
+        if broker.cfg.tls is .Some(t) {
             let only_first = t.handshake_first == .Some(0)
-            log.line("INF", "TLS ${if cfg.allow_non_tls && !only_first { "available" } else { "required" }} for client connections")
+            log.line("INF", "TLS ${if broker.cfg.allow_non_tls && !only_first { "available" } else { "required" }} for client connections")
             if only_first { log.line("WRN", "Clients that do not start with the TLS handshake will fail to connect") }
         }
-        if cfg.pid_file.len() > 0 {
-            write_pid(cfg.pid_file) catch {
+        if broker.cfg.pid_file.len() > 0 {
+            write_pid(broker.cfg.pid_file) catch {
                 e => {
-                    log.line("FTL", "Could not write the pid file ${cfg.pid_file}: $e")
+                    log.line("FTL", "Could not write the pid file ${broker.cfg.pid_file}: $e")
                     return 1
                 }
             }
         }
-        let at = host_port(cfg.host, cfg.port)
-        let open_to_all = !is_loopback(cfg.host)
-        let broker = Broker.new(move cfg, id, key, seed, nonce_secret.view_of())
-        if open_to_all && !broker.auth_required() {
+        if !is_loopback(broker.cfg.host) && !broker.auth_required() {
             log.line("WRN", "No authentication is configured: anyone who can reach $at can publish and subscribe")
         }
         log.line("INF", "Server is ready")
@@ -320,6 +397,7 @@ priv fn serve(move cfg: Config, config_file: str, warnings: Vec<str>) -> u8
             1
         }
     }
+    if failed { 1 } else { code }
 }
 
 priv fn complain(problems: Vec<str>) -> u8 needs { std.sys.Stdio } {
@@ -350,6 +428,8 @@ pub fn main() -> u8
     let cfg = Config {}
     let warnings: Vec<str> = []
     if opts.config.len() > 0 {
+        // A second one in the file is an error.
+        cfg.store_dir = opts.store_dir.clone()
         let problems = load_config(opts.config, mut cfg, mut warnings, opts.check_only)
         if problems.len() > 0 { return complain(problems) }
     }
@@ -359,6 +439,7 @@ pub fn main() -> u8
     let _ = read_flags(std.os.args(), mut cfg, mut opts)
     after_flags(mut cfg, file_tls, file_secrets, mut warnings)
     if opts.tls_ca { warnings.push("flag -tlscacert is ignored: this file serves to check client certificates only, which is not asked for here") }
+    default_store_dir(mut cfg, mut warnings)
     let problems = check_config(cfg)
     if problems.len() > 0 { return complain(problems) }
     if opts.check_only {
@@ -419,6 +500,33 @@ test "a certificate or a key alone turns TLS on, and --tls=false turns it off" {
     for arg in ["--tlsverify", "--tlsverify=true", "-tlsverify=optional"] {
         assert read_flags([arg.clone()], mut c, mut o) is .Bad(why) && why.contains("client certificates are not supported")
     }
+}
+
+test "JetStream by flags: a folder alone does not turn it on, and false turns it off" {
+    let file = Config { jetstream: .Some(JetStreamSettings { store_dir: "a", max_memory: .Some(5) }) }
+    let c = file.clone()
+    let o = Options {}
+    assert read_flags(["-sd", "b"], mut c, mut o) is .Serve
+    assert c.jetstream is .Some(j) && j.store_dir == "b" && j.max_memory == .Some(5)
+    c = Config {}
+    o = Options {}
+    assert read_flags(["--store_dir=b"], mut c, mut o) is .Serve && c.jetstream is .None
+    assert read_flags(["-js"], mut c, mut o) is .Serve
+    assert c.jetstream is .Some(j) && j.store_dir == "b"
+    c = Config { store_dir: "f" }
+    o = Options {}
+    assert read_flags(["-js"], mut c, mut o) is .Serve
+    assert c.jetstream is .Some(j) && j.store_dir == "f"
+    c = file.clone()
+    o = Options {}
+    assert read_flags(["--jetstream=false", "-sd", "b"], mut c, mut o) is .Serve && c.jetstream is .None
+}
+
+test "sizes as Go prints them" {
+    let sizes: Vec<Option<u64>> = [.None, .Some(0), .Some(1_023), .Some(1_024), .Some(1_610_612_736), .Some(1_099_511_627_776), .Some(std.u64.MAX)]
+    let texts = ""
+    for n in sizes { texts.push("${size_text(n)}, ") }
+    assert texts == "unlimited, 0 B, 1023 B, 1.00 KB, 1.50 GB, 1.00 TB, 15.99 EB, "
 }
 
 test "TLS by flags gives more time to log in, and allow_non_tls a warning when secrets are used" {

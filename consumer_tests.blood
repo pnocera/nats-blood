@@ -1,0 +1,1708 @@
+namespace nats
+
+/// When the first message of a test's stream is stored.
+priv const T0: i64 = 1_700_000_000_000_000_000
+priv const ONE_MS: u64 = 1_000_000
+priv const ACK_TO: str = "$$JS.ACK._.szMpdrwD.S.C"
+
+/// A consumer, and a client that hears `in.>` as 1 and `push.a` as 2.
+priv struct Rig {
+    b: Broker
+    c: Consumer
+    now: u64 = 0
+    /// The wall clock at `now` 0.
+    base: i64 = T0
+}
+
+priv fn Rig.new(move cfg: ConsumerConfig, mut s: Store) -> Rig needs { std.sys.Fs } {
+    let b = Broker.new(Config {}, "NID", std.crypto.SipKey.from_bytes([7; 16]), 42, "nonce secret for the tests only")
+    let _ = b.open("", 0)
+    let r = Rig { b, c: Consumer.new(move cfg, "S", mut s, 0, T0, 7) }
+    r.c.track_done = true
+    r.say("CONNECT {\"verbose\":false,\"pedantic\":false,\"headers\":true,\"no_responders\":true,\"protocol\":1}\r\nSUB in.> 1\r\n")
+    let _ = r.heard()
+    r
+}
+
+priv fn Rig.say(mut r: Rig, text: str) {
+    r.b.clients[0].rx.push_str(text)
+    while r.b.process(0, r.now) { r.b.queued = 0 }
+    r.c.interest(mut r.b, r.now)
+}
+
+/// What the client got since the last call.
+priv fn Rig.heard(mut r: Rig) -> str {
+    let out = r.b.clients[0].tx.to_str_range(r.b.clients[0].tx_off, r.b.clients[0].tx.len()) catch { _ => "<not utf-8>" }
+    r.b.sent(0, r.b.clients[0].tx.len() - r.b.clients[0].tx_off, 0)
+    r.b.queued = 0
+    out
+}
+
+priv fn Rig.wall(r: Rig) -> i64 { if r.base > std.i64.MAX - r.now.to_i64() { std.i64.MAX } else { r.base + r.now.to_i64() } }
+
+priv fn Rig.ask(mut r: Rig, reply: str, body: str) {
+    let wall = r.wall()
+    r.c.request(std.bytes.of_str(reply), b"", std.bytes.of_str(body), mut r.b, r.now, wall)
+}
+
+/// Delivers what can be delivered, and returns what the client got.
+priv fn Rig.run(mut r: Rig, mut s: Store) -> str needs { std.sys.Fs } {
+    let last = s.state().last_seq
+    let wall = r.wall()
+    let out = r.heard()
+    while r.c.deliver(mut s, mut r.b, r.now, wall, last) { out.push(r.heard()) }
+    out.push(r.heard())
+    out
+}
+
+/// Moves the clock to the next timer.
+priv fn Rig.wake(mut r: Rig, mut s: Store) -> str needs { std.sys.Fs } {
+    r.now = r.c.wake_at()
+    r.run(mut s)
+}
+
+/// Answers message `seq`, the consumer's delivery `count`. True when it is to be confirmed.
+priv fn Rig.answer(mut r: Rig, seq: u64, count: u64, body: str) -> bool {
+    let wall = r.wall()
+    r.c.ack(std.bytes.of_str("1.$seq.$count.0.0"), std.bytes.of_str(body), b"in.ack", mut r.b, r.now, wall).confirm
+}
+
+priv fn Rig.info(mut r: Rig, mut s: Store) -> ConsumerState needs { std.sys.Fs } {
+    let wall = r.wall()
+    r.c.info(mut s, mut r.b, r.now, wall)
+}
+
+priv fn memory_stream() -> Store needs { std.sys.Fs } fails { std.sys.IoError } { Store.open(.None, StreamConfig { storage: .Memory }, T0)? }
+
+/// Stores a message one ms after the one before it.
+priv fn store_one(mut s: Store, subject: str, payload: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.append(std.bytes.of_str(subject), b"", std.bytes.of_str(payload), T0 + (s.state().last_seq * ONE_MS).to_i64())?
+}
+
+priv fn pulling() -> ConsumerConfig {
+    ConsumerConfig { name: "C", durable: "C", ack_policy: .Explicit, ack_wait_ns: 30_000_000_000, max_deliver: -1, max_waiting: 512, max_ack_pending: 1000 }
+}
+
+/// Message `seq` as the client gets it: `tokens` are deliveries, sequence and count.
+priv fn frame(subject: str, sid: u64, tokens: str, seq: u64, pending: u64, payload: str) -> str {
+    "MSG $subject $sid $ACK_TO.$tokens.${T0 + ((seq - 1) * ONE_MS).to_i64()}.$pending ${payload.len()}\r\n$payload\r\n"
+}
+
+test "a pull consumer gives a request its batch, and each ack moves the floor" {
+    provide { std.sys.MemFs } {
+        let s = memory_stream()?
+        defer Store.close_quiet(move s)
+        for i in 1..=4 { let _ = store_one(mut s, "x.$i", "m$i")? }
+        let r = Rig.new(pulling(), mut s)
+        assert r.run(mut s) == ""
+        r.ask("in.1", "3")
+        assert r.run(mut s) == "${frame("x.1", 1, "1.1.1", 1, 3, "m1")}${frame("x.2", 1, "1.2.2", 2, 2, "m2")}${frame("x.3", 1, "1.3.3", 3, 1, "m3")}"
+        let i = r.info(mut s)
+        assert i.delivered == Position { consumer: 3, stream: 3 }
+        assert i.num_ack_pending == 3
+        assert i.num_pending == 1
+        assert i.num_waiting == 0
+        assert r.answer(2, 2, "")
+        assert r.info(mut s).ack_floor == Position { consumer: 0, stream: 0 }
+        assert r.answer(1, 1, "+ACK")
+        assert r.info(mut s).ack_floor == Position { consumer: 2, stream: 2 }
+        assert r.answer(3, 3, "+OK")
+        assert !r.answer(4, 4, "")
+        let end = r.info(mut s)
+        assert end.ack_floor == Position { consumer: 3, stream: 3 }
+        assert end.num_ack_pending == 0
+        let done: Vec<(u64, u64)> = []
+        r.c.take_done(mut done)
+        assert done.len() == 3
+        assert done[0].0 == 2
+    }
+}
+
+test "what is not acknowledged comes again, in the stream's order" {
+    provide { std.sys.MemFs } {
+        let s = memory_stream()?
+        defer Store.close_quiet(move s)
+        for i in 1..=3 { let _ = store_one(mut s, "x", "m$i")? }
+        let r = Rig.new(pulling(), mut s)
+        r.ask("in.1", "10")
+        let _ = r.run(mut s)
+        let _ = r.answer(2, 2, "")
+        assert r.c.wake_at() == 30 * SECOND + ONE_MS
+        r.now = 30 * SECOND - 1
+        assert r.run(mut s) == ""
+        assert r.wake(mut s) == "${frame("x", 1, "2.1.4", 1, 0, "m1")}${frame("x", 1, "2.3.5", 3, 0, "m3")}"
+        assert r.info(mut s).num_redelivered == 2
+    }
+}
+
+priv fn status(sid: u64, reply: str, text: str) -> str {
+    let head = "NATS/1.0 $text\r\n\r\n"
+    "HMSG $reply $sid ${head.len()} ${head.len()}\r\n$head\r\n"
+}
+
+/// `n` messages on `x.1`, `x.2`...
+priv fn stream_of(n: u64) -> Store needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = memory_stream()?
+    for i in 1..=n { let _ = try store_one(mut s, "x.$i", "m$i") }
+    s
+}
+
+/// The sequences in what a client got, with their number of deliveries when above 1: "1 2 3/2".
+priv fn seqs(text: str) -> str {
+    let out = ""
+    let first = true
+    for part in text.split("$ACK_TO.") {
+        if first {
+            first = false
+            continue
+        }
+        let fields = part.split(".")
+        if out.len() > 0 { out.push(" ") }
+        out.push(fields[1])
+        if fields[0] != "1" { out.push("/${fields[0]}") }
+    }
+    out
+}
+
+test "wrong requests are refused with Go's words" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(1)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(ConsumerConfig { max_batch: 5, max_expires_ns: 90_000_000_000, max_bytes: 100, ..pulling() }, mut s)
+        for (body, text) in [
+            ("{\"expires\":10,\"idle_heartbeat\":10}", "400 Bad Request - heartbeat value too large")
+            ("{\"batch\":1.5}", "400 Bad Request - json: cannot unmarshal number 1.5 into Go struct field .batch of type int")
+            ("{\"no_wait\":1}", "400 Bad Request - json: cannot unmarshal number into Go struct field .no_wait of type bool")
+            ("{\"min_pending\":1}", "400 Bad Request - Not a Overflow Priority consumer")
+            ("{\"id\":\"a\"}", "400 Bad Request - Not a Pinned Client Priority consumer")
+            ("{\"priority\":11}", "400 Bad Request - Priority must be between 0 and 9")
+            ("6", "409 Exceeded MaxRequestBatch of 5")
+            ("{\"batch\":1,\"expires\":90000000001}", "409 Exceeded MaxRequestExpires of 1m30s")
+            ("{\"batch\":1,\"max_bytes\":101}", "409 Exceeded MaxRequestMaxBytes of 100")
+            ("{\"expires\":-5}", "408 Request Timeout\r\nNats-Pending-Messages: 0\r\nNats-Pending-Bytes: 0")
+        ] {
+            r.ask("in.1", body)
+            assert r.run(mut s) == status(1, "in.1", text)
+        }
+        r.c.request(b"in.1", b"NATS/1.0\r\nNats-Required-Api-Level: 6\r\n\r\n", b"", mut r.b, 0, T0)
+        assert r.run(mut s) == status(1, "in.1", "412 Required Api Level")
+        assert r.info(mut s).num_waiting == 0
+    }
+}
+
+test "a request without a sensible batch gets one message" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(5)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(pulling(), mut s)
+        for (want, body) in [("1", ""), ("2", "0"), ("3", "-2"), ("4", " junk ")] {
+            r.ask("in.1", body)
+            assert seqs(r.run(mut s)) == want
+        }
+        assert r.info(mut s).num_waiting == 0
+    }
+}
+
+test "a request that does not wait ends when there is nothing more" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(2)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(pulling(), mut s)
+        r.ask("in.1", "{\"batch\":5,\"no_wait\":true}")
+        let first = r.run(mut s)
+        assert seqs(first) == "1 2"
+        assert first.ends_with(status(1, "in.1", "404 No Messages"))
+        r.ask("in.1", "{\"batch\":5,\"no_wait\":true}")
+        assert r.run(mut s) == status(1, "in.1", "404 No Messages")
+        // With an end it waits for the first message, and then takes what is there.
+        r.ask("in.1", "{\"batch\":5,\"no_wait\":true,\"expires\":1000000000}")
+        assert r.run(mut s) == ""
+        let _ = store_one(mut s, "x.3", "m3")?
+        r.c.appended(3)
+        let late = r.run(mut s)
+        assert seqs(late) == "3"
+        assert late.ends_with(status(1, "in.1", "404 No Messages"))
+        r.ask("in.1", "{\"batch\":5,\"no_wait\":true,\"expires\":1000000000}")
+        assert r.run(mut s) == ""
+        assert r.wake(mut s) == status(1, "in.1", "408 Request Timeout\r\nNats-Pending-Messages: 5\r\nNats-Pending-Bytes: 0")
+        assert r.now == SECOND
+    }
+}
+
+test "messages promised to waiting requests are not there for one that does not wait" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(2)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(ConsumerConfig { max_ack_pending: 1, ..pulling() }, mut s)
+        r.ask("in.1", "3")
+        assert seqs(r.run(mut s)) == "1"
+        r.ask("in.2", "{\"batch\":1,\"no_wait\":true}")
+        assert r.run(mut s) == status(1, "in.2", "408 Requests Pending")
+        // The limit on acks keeps this one waiting too.
+        r.say("UNSUB 1\r\nSUB in.2 1\r\n")
+        r.ask("in.2", "{\"batch\":1,\"no_wait\":true}")
+        assert r.run(mut s) == ""
+        let _ = r.answer(1, 1, "")
+        assert seqs(r.run(mut s)) == "2"
+    }
+}
+
+test "max_waiting" {
+    provide { std.sys.MemFs } {
+        let s = memory_stream()?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(ConsumerConfig { max_waiting: 1, ..pulling() }, mut s)
+        r.ask("in.1", "1")
+        r.ask("in.2", "1")
+        assert r.run(mut s) == status(1, "in.2", "409 Exceeded MaxWaiting")
+        r.ask("in.2", "{\"batch\":1,\"expires\":1000000000,\"idle_heartbeat\":100000000}")
+        assert r.run(mut s) == ""
+        assert r.info(mut s).num_waiting == 1
+        // One whose client left makes place, looked for once a second.
+        r.say("UNSUB 1\r\nSUB in.2 1\r\n")
+        r.now = 2 * SECOND
+        r.ask("in.2", "1")
+        assert r.run(mut s) == ""
+        let _ = store_one(mut s, "x", "m")?
+        r.c.appended(1)
+        assert seqs(r.run(mut s)) == "1"
+    }
+}
+
+test "max_bytes counts subject, ack subject, headers and payload" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(8)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(pulling(), mut s)
+        r.ask("in.1", "{\"batch\":4,\"max_bytes\":100}")
+        assert r.run(mut s) == "${frame("x.1", 1, "1.1.1", 1, 7, "m1")}${status(1, "in.1", "409 Message Size Exceeds MaxBytes\r\nNats-Pending-Messages: 3\r\nNats-Pending-Bytes: 45")}"
+        r.ask("in.1", "{\"batch\":2,\"max_bytes\":1000}")
+        let two = r.run(mut s)
+        assert seqs(two) == "2 3"
+        assert two.ends_with(status(1, "in.1", "409 Batch Completed\r\nNats-Pending-Messages: 0\r\nNats-Pending-Bytes: 890"))
+        r.ask("in.1", "{\"batch\":9,\"max_bytes\":55}")
+        assert seqs(r.run(mut s)) == "4"
+        assert r.info(mut s).num_waiting == 0
+    }
+}
+
+test "requests take turns, and one whose client left is skipped" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(5)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(pulling(), mut s)
+        r.say("SUB a 3\r\nSUB b 4\r\n")
+        r.ask("a", "2")
+        r.ask("gone", "2")
+        r.ask("b", "9")
+        assert r.run(mut s) == "${frame("x.1", 3, "1.1.1", 1, 4, "m1")}${frame("x.2", 4, "1.2.2", 2, 3, "m2")}${frame("x.3", 3, "1.3.3", 3, 2, "m3")}${frame("x.4", 4, "1.4.4", 4, 1, "m4")}${frame("x.5", 4, "1.5.5", 5, 0, "m5")}"
+        assert r.info(mut s).num_waiting == 1
+    }
+}
+
+test "heartbeats of a waiting request" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(1)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(pulling(), mut s)
+        r.ask("in.1", "{\"batch\":3,\"expires\":2000000000,\"idle_heartbeat\":500000000}")
+        r.now = 400 * ONE_MS
+        assert seqs(r.run(mut s)) == "1"
+        let _ = r.answer(1, 1, "")
+        // The alarm set at the start finds that a message came since.
+        assert r.wake(mut s) == ""
+        assert r.now == 500 * ONE_MS
+        let beat = status(1, "in.1", "100 Idle Heartbeat\r\nNats-Last-Consumer: 1\r\nNats-Last-Stream: 1")
+        assert r.wake(mut s) == beat
+        assert r.now == 900 * ONE_MS
+        assert r.wake(mut s) == beat
+        assert r.wake(mut s) == beat
+        assert r.wake(mut s) == status(1, "in.1", "408 Request Timeout\r\nNats-Pending-Messages: 2\r\nNats-Pending-Bytes: 0")
+        assert r.now == 2 * SECOND
+        assert r.c.wake_at() == std.u64.MAX
+    }
+}
+
+test "refusals bring a message back now or later" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(4)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(pulling(), mut s)
+        r.ask("in.1", "4")
+        let _ = r.run(mut s)
+        r.ask("in.1", "20")
+        assert r.answer(3, 3, "-NAK")
+        assert r.answer(1, 1, "-NAK")
+        assert seqs(r.run(mut s)) == "3/2 1/2"
+        for (body, wait) in [("-NAK {\"delay\": 100000000}", 100u64), ("-NAK 1.5s", 1500), ("-NAK 0m20.25s", 20_250)] {
+            let start = r.now
+            let _ = r.answer(2, 2, body)
+            assert r.run(mut s) == ""
+            assert seqs(r.wake(mut s)).starts_with("2/")
+            assert r.now == start + (wait + 1) * ONE_MS
+            for i in 1..=4 { let _ = r.answer(i, i, "+WPI") }
+        }
+        let _ = r.answer(4, 4, "-NAK soon")
+        assert seqs(r.run(mut s)) == "4/2"
+        // Not delivered yet, and already settled.
+        assert r.answer(9, 9, "-NAK")
+        assert !r.answer(9, 9, "")
+        assert r.answer(4, 4, "+TERM no good")
+        assert r.answer(4, 4, "-NAK")
+        assert r.answer(4, 4, "what?")
+        assert r.run(mut s) == ""
+        assert r.info(mut s).num_ack_pending == 3
+    }
+}
+
+test "work in progress starts the ack wait anew" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(1)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(pulling(), mut s)
+        r.ask("in.1", "2")
+        let _ = r.run(mut s)
+        r.now = 20 * SECOND
+        assert r.answer(1, 1, "+WPI")
+        assert r.c.wake_at() == 50 * SECOND + ONE_MS
+        assert seqs(r.wake(mut s)) == "1/2"
+    }
+}
+
+test "backoff, and the end after max_deliver" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(3)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(ConsumerConfig { backoff_ns: [1_000_000_000, 5_000_000_000], max_deliver: 3, ..pulling() }, mut s)
+        r.ask("in.1", "1")
+        let _ = r.run(mut s)
+        r.ask("in.1", "{\"batch\":9,\"expires\":60000000000}")
+        let _ = r.run(mut s)
+        for seq in [2u64, 3] { let _ = r.answer(seq, seq, "") }
+        assert seqs(r.wake(mut s)) == "1/2"
+        assert r.now == SECOND + ONE_MS
+        assert seqs(r.wake(mut s)) == "1/3"
+        assert r.now == 6 * SECOND + 2 * ONE_MS
+        assert r.wake(mut s) == ""
+        assert r.now == 11 * SECOND + 3 * ONE_MS
+        // As in Go, giving up does not move the floor, and an interest stream keeps the message.
+        let i = r.info(mut s)
+        assert i.num_ack_pending == 0
+        assert i.num_redelivered == 1
+        assert i.ack_floor == Position {}
+        assert r.c.needs(1)
+        assert !r.c.needs(2)
+        assert r.answer(1, 1, "")
+        assert !r.c.needs(1)
+        assert r.info(mut s).ack_floor == Position {}
+    }
+}
+
+test "max_ack_pending holds new messages back, not repeated ones" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(5)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(ConsumerConfig { max_ack_pending: 2, ..pulling() }, mut s)
+        r.ask("in.1", "20")
+        assert seqs(r.run(mut s)) == "1 2"
+        let _ = r.answer(1, 1, "")
+        assert seqs(r.run(mut s)) == "3"
+        let _ = r.answer(2, 2, "-NAK")
+        assert seqs(r.run(mut s)) == "2/2"
+    }
+}
+
+test "an ack that asks for the next message" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(5)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(pulling(), mut s)
+        r.ask("in.1", "1")
+        let _ = r.run(mut s)
+        assert !r.answer(1, 1, "+NXT")
+        assert r.run(mut s) == frame("x.2", 1, "1.2.2", 2, 3, "m2")
+        assert !r.answer(2, 2, "+NXT {\"batch\":2,\"no_wait\":true}")
+        assert seqs(r.run(mut s)) == "3 4"
+        assert r.info(mut s).ack_floor == Position { consumer: 2, stream: 2 }
+    }
+}
+
+test "one ack for all before it" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(6)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(ConsumerConfig { ack_policy: .All, ..pulling() }, mut s)
+        r.ask("in.1", "5")
+        let _ = r.run(mut s)
+        assert r.answer(3, 3, "")
+        let i = r.info(mut s)
+        assert i.ack_floor == Position { consumer: 3, stream: 3 }
+        assert i.num_ack_pending == 2
+        assert r.answer(2, 2, "")
+        assert r.c.needs(4)
+        assert !r.c.needs(3)
+        // The place of the message counts, not the count in the subject.
+        assert r.answer(5, 99, "")
+        assert r.info(mut s).ack_floor == Position { consumer: 5, stream: 5 }
+    }
+}
+
+test "without acks a message is done once delivered" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(3)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(ConsumerConfig { ack_policy: .None, ..pulling() }, mut s)
+        r.ask("in.1", "2")
+        assert seqs(r.run(mut s)) == "1 2"
+        let i = r.info(mut s)
+        assert i.ack_floor == i.delivered
+        assert i.num_ack_pending == 0
+        assert !r.c.needs(2)
+        assert r.c.needs(3)
+        let done: Vec<(u64, u64)> = []
+        r.c.take_done(mut done)
+        assert done.len() == 1
+        assert done[0] == (1, 2)
+        assert r.c.wake_at() == std.u64.MAX
+    }
+}
+
+test "where a consumer starts" {
+    provide { std.sys.MemFs } {
+        let s = memory_stream()?
+        defer Store.close_quiet(move s)
+        for subject in ["a", "b", "a", "c", "b", "a"] { let _ = store_one(mut s, subject, "m")? }
+        let _ = s.remove(1)?
+        for (cfg, want, pending) in [
+            (pulling(), "2 3 4 5 6", 5u64)
+            (ConsumerConfig { deliver_policy: .New, ..pulling() }, "", 0)
+            (ConsumerConfig { deliver_policy: .Last, ..pulling() }, "6", 1)
+            (ConsumerConfig { deliver_policy: .Last, filter_subject: "b", ..pulling() }, "5", 1)
+            (ConsumerConfig { deliver_policy: .Last, filter_subjects: ["b", "c"], ..pulling() }, "5", 1)
+            (ConsumerConfig { deliver_policy: .LastPerSubject, ..pulling() }, "4 5 6", 3)
+            (ConsumerConfig { deliver_policy: .LastPerSubject, filter_subjects: ["a", "c"], ..pulling() }, "4 6", 2)
+            (ConsumerConfig { deliver_policy: .ByStartSequence, opt_start_seq: 4, ..pulling() }, "4 5 6", 3)
+            (ConsumerConfig { deliver_policy: .ByStartSequence, opt_start_seq: 1, ..pulling() }, "2 3 4 5 6", 5)
+            (ConsumerConfig { deliver_policy: .ByStartTime, opt_start_time: .Some(T0 + 3_500_000), ..pulling() }, "5 6", 2)
+            (ConsumerConfig { deliver_policy: .ByStartTime, opt_start_time: .Some(T0 + 60_000_000), ..pulling() }, "", 0)
+            (ConsumerConfig { filter_subjects: ["a", "c"], ..pulling() }, "3 4 6", 3)
+            (ConsumerConfig { filter_subject: "none", ..pulling() }, "", 0)
+        ] {
+            let r = Rig.new(cfg.clone(), mut s)
+            assert r.info(mut s).num_pending == pending
+            r.ask("in.1", "20")
+            assert seqs(r.run(mut s)) == want
+            assert r.info(mut s).num_pending == 0
+        }
+    }
+}
+
+test "the last per subject first, then all that is new" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(6)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(ConsumerConfig { deliver_policy: .LastPerSubject, filter_subjects: ["x.2", "x.5"], ..pulling() }, mut s)
+        for subject in ["x.2", "x.5"] {
+            let seq = store_one(mut s, subject, "mm")?
+            r.c.appended(seq)
+        }
+        r.ask("in.1", "1")
+        assert r.run(mut s) == frame("x.2", 1, "1.2.1", 2, 3, "m2")
+        r.ask("in.1", "9")
+        assert seqs(r.run(mut s)) == "5 7 8"
+        assert r.info(mut s).delivered == Position { consumer: 4, stream: 8 }
+    }
+}
+
+test "nothing beyond what is committed" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(3)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(pulling(), mut s)
+        r.ask("in.1", "9")
+        assert !r.c.deliver(mut s, mut r.b, 0, T0, 2)
+        assert seqs(r.heard()) == "1 2"
+        assert !r.c.deliver(mut s, mut r.b, 0, T0, 2)
+        assert r.heard() == ""
+        assert seqs(r.run(mut s)) == "3"
+    }
+}
+
+test "a paused consumer keeps its messages and still ends requests" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(2)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(ConsumerConfig { pause_until: .Some(T0 + 5_000_000_000), ..pulling() }, mut s)
+        r.ask("in.1", "{\"batch\":4,\"no_wait\":true}")
+        assert r.run(mut s) == status(1, "in.1", "404 No Messages")
+        r.ask("in.1", "{\"batch\":4,\"expires\":1000000000}")
+        assert r.run(mut s) == ""
+        assert r.info(mut s).pause_remaining_ns == 5_000_000_000
+        assert r.wake(mut s) == status(1, "in.1", "408 Request Timeout\r\nNats-Pending-Messages: 4\r\nNats-Pending-Bytes: 0")
+        r.ask("in.1", "4")
+        assert r.run(mut s) == ""
+        assert seqs(r.wake(mut s)) == "1 2"
+        assert r.now == 5 * SECOND
+        assert !r.info(mut s).paused
+    }
+}
+
+test "messages that leave the stream are forgotten" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(6)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(pulling(), mut s)
+        r.ask("in.1", "3")
+        let _ = r.run(mut s)
+        for seq in [2u64, 5] {
+            let _ = s.remove(seq)?
+            for gone in s.take_gone() { r.c.removed(gone.from, gone.to) }
+        }
+        let i = r.info(mut s)
+        assert i.num_ack_pending == 2
+        assert i.num_pending == 2
+        r.now = 31 * SECOND
+        r.ask("in.1", "9")
+        assert seqs(r.run(mut s)) == "1/2 3/2 4 6"
+        let _ = s.purge("", 0, 0)?
+        for gone in s.take_gone() { r.c.removed(gone.from, gone.to) }
+        r.c.purged(mut s, "")
+        let end = r.info(mut s)
+        assert end.num_ack_pending == 0
+        assert end.num_pending == 0
+        assert end.ack_floor == end.delivered
+        let _ = store_one(mut s, "x.7", "m7")?
+        r.c.appended(7)
+        assert seqs(r.run(mut s)) == "7"
+    }
+}
+
+// ---- push ----
+
+priv fn pushing() -> ConsumerConfig { ConsumerConfig { deliver_subject: "push.a", ..pulling() } }
+
+test "a push consumer sends while someone listens" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(3)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(ConsumerConfig { idle_heartbeat_ns: 1_000_000_000, ..pushing() }, mut s)
+        r.now = SECOND / 2
+        assert r.run(mut s) == ""
+        assert !r.info(mut s).push_bound
+        assert r.c.idle_since(mut r.b, r.now) == .Some(0)
+        r.say("SUB push.a 2\r\n")
+        assert r.info(mut s).push_bound
+        assert r.c.idle_since(mut r.b, r.now) is .None
+        assert r.run(mut s) == "${frame("x.1", 2, "1.1.1", 1, 2, "m1")}${frame("x.2", 2, "1.2.2", 2, 1, "m2")}${frame("x.3", 2, "1.3.3", 3, 0, "m3")}"
+        r.ask("in.1", "1")
+        assert r.run(mut s) == status(1, "in.1", "409 Consumer is push based")
+        for _ in 0..2 { assert r.wake(mut s) == status(2, "push.a", "100 Idle Heartbeat\r\nNats-Last-Consumer: 3\r\nNats-Last-Stream: 3") }
+        assert r.now == 2 * SECOND + SECOND / 2
+        r.say("UNSUB 2\r\n")
+        assert r.c.idle_since(mut r.b, r.now) == .Some(r.now)
+        r.now = 60 * SECOND
+        assert r.run(mut s) == ""
+        r.say("SUB push.a 2\r\n")
+        assert seqs(r.run(mut s)) == "1/2 2/2 3/2"
+    }
+}
+
+test "a queue group shares a push consumer" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(3)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(ConsumerConfig { deliver_group: "g", ..pushing() }, mut s)
+        // Someone who listens to everything, or in another group, does not start it.
+        r.say("SUB > 9\r\nSUB push.a h 8\r\n")
+        assert r.run(mut s) == ""
+        assert !r.info(mut s).push_bound
+        r.say("UNSUB 9\r\nUNSUB 8\r\nSUB push.a g 2\r\nSUB push.a g 3\r\n")
+        assert seqs(r.run(mut s)) == "1 2 3"
+    }
+}
+
+/// The subject of the flow control question in `text`.
+priv fn question(text: str) -> str {
+    let at = text.find("$$JS.FC.") ?? text.len()
+    text[at..std.num.min(at + 26, text.len())].clone()
+}
+
+test "flow control stops a slow client and opens its window with each answer" {
+    provide { std.sys.MemFs } {
+        let s = memory_stream()?
+        defer Store.close_quiet(move s)
+        let big = "x".repeat(100_000)
+        for _ in 1..=100 { let _ = store_one(mut s, "x", big)? }
+        let r = Rig.new(ConsumerConfig { flow_control: true, idle_heartbeat_ns: 1_000_000_000, max_ack_pending: -1, ..pushing() }, mut s)
+        r.say("SUB push.a 2\r\n")
+        let first = r.run(mut s)
+        // The question comes after half of the 2 MiB, the stop after all of it.
+        assert r.info(mut s).delivered.stream == 21
+        let subject = question(first)
+        assert subject.starts_with("$$JS.FC._.szMpdrwD.S.C.")
+        assert subject.len() == "$$JS.FC._.szMpdrwD.S.C.".len() + 4
+        assert first.contains("HMSG push.a 2 $subject 36 36\r\nNATS/1.0 100 FlowControl Request\r\n\r\n\r\n")
+        assert r.wake(mut s) == status(2, "push.a", "100 Idle Heartbeat\r\nNats-Last-Consumer: 21\r\nNats-Last-Stream: 21\r\nNats-Consumer-Stalled: $subject")
+        r.c.flow(b"$$JS.FC._.szMpdrwD.S.C.zzzzz", r.now)
+        assert r.run(mut s) == ""
+        r.c.flow(std.bytes.of_str(subject), r.now)
+        let more = r.run(mut s)
+        assert r.info(mut s).delivered.stream > 40
+        assert question(more) != subject
+    }
+}
+
+test "headers only" {
+    provide { std.sys.MemFs } {
+        let s = memory_stream()?
+        defer Store.close_quiet(move s)
+        let _ = store_one(mut s, "x", "hello")?
+        let _ = s.append(b"x", b"NATS/1.0\r\nA: b\r\n\r\n", b"hello", T0 + 1_000_000)?
+        let r = Rig.new(ConsumerConfig { headers_only: true, ..pulling() }, mut s)
+        r.ask("in.1", "2")
+        assert r.run(mut s) == "HMSG x 1 $ACK_TO.1.1.1.$T0.1 30 30\r\nNATS/1.0\r\nNats-Msg-Size: 5\r\n\r\n\r\nHMSG x 1 $ACK_TO.1.2.2.${T0 + 1_000_000}.0 36 36\r\nNATS/1.0\r\nA: b\r\nNats-Msg-Size: 5\r\n\r\n\r\n"
+    }
+}
+
+test "the original pace, until the messages that were there are sent" {
+    provide { std.sys.MemFs } {
+        let s = memory_stream()?
+        defer Store.close_quiet(move s)
+        for ms in [0i64, 50, 50, 250] { let _ = s.append(b"x", b"", b"m", T0 + ms * 1_000_000)? }
+        let r = Rig.new(ConsumerConfig { replay_policy: .Original, ..pulling() }, mut s)
+        r.ask("in.1", "9")
+        assert seqs(r.run(mut s)) == "1"
+        assert seqs(r.wake(mut s)) == "2 3"
+        assert r.now == 50 * ONE_MS
+        assert seqs(r.wake(mut s)) == "4"
+        assert r.now == 250 * ONE_MS
+        let _ = s.append(b"x", b"", b"m", T0 + 9_000_000_000)?
+        r.c.appended(5)
+        assert seqs(r.run(mut s)) == "5"
+    }
+}
+
+test "the rate limit" {
+    provide { std.sys.MemFs } {
+        let s = memory_stream()?
+        defer Store.close_quiet(move s)
+        let kilo = "x".repeat(1_000)
+        for _ in 1..=100 { let _ = store_one(mut s, "x", kilo)? }
+        let r = Rig.new(ConsumerConfig { rate_limit_bps: 80_000, max_ack_pending: -1, ..pushing() }, mut s)
+        r.c.burst = 5_000
+        r.say("SUB push.a 2\r\n")
+        assert seqs(r.run(mut s)) == "1 2 3 4"
+        while r.now < 5 * SECOND { let _ = r.wake(mut s) }
+        // 10_000 bytes a second, and each message is some 1_050.
+        let n = r.info(mut s).delivered.stream
+        assert n >= 50
+        assert n <= 53
+    }
+}
+
+// ---- life ----
+
+test "how long a consumer is idle" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(3)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(pulling(), mut s)
+        assert r.c.idle_since(mut r.b, 0) == .Some(0)
+        r.now = SECOND
+        r.ask("in.1", "{\"batch\":4,\"expires\":3000000000}")
+        let _ = r.run(mut s)
+        assert r.c.idle_since(mut r.b, r.now) is .None
+        let _ = r.wake(mut s)
+        assert r.now == 4 * SECOND
+        // Its messages can be acknowledged until their wait is over.
+        assert r.c.idle_since(mut r.b, r.now) == .Some(31 * SECOND)
+        for i in 1..=3 { let _ = r.answer(i, i, "") }
+        assert r.c.idle_since(mut r.b, r.now) == .Some(4 * SECOND)
+        r.now = 5 * SECOND
+        r.ask("in.1", "1")
+        r.now = 6 * SECOND
+        r.say("UNSUB 1\r\n")
+        assert r.c.idle_since(mut r.b, r.now) == .Some(5 * SECOND)
+    }
+}
+
+test "the end of a consumer turns its requests away" {
+    provide { std.sys.MemFs } {
+        let s = memory_stream()?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(pulling(), mut s)
+        for why in [ConsumerEnd.Deleted, .Shutdown] {
+            r.ask("in.1", "3")
+            r.c.end(mut r.b, why, 0)
+            let text = if why == .Deleted { "409 Consumer Deleted" } else { "409 Server Shutdown\r\nNats-Pending-Messages: 3\r\nNats-Pending-Bytes: 0" }
+            assert r.heard() == status(1, "in.1", text)
+        }
+        assert r.info(mut s).num_waiting == 0
+    }
+}
+
+test "new settings take effect at once" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(6)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(pulling(), mut s)
+        r.ask("in.1", "2")
+        let _ = r.run(mut s)
+        r.c.update(ConsumerConfig { ack_wait_ns: 5_000_000_000, filter_subjects: ["x.4", "x.6"], ..pulling() }, mut s, 0, T0)
+        assert r.info(mut s).num_pending == 2
+        assert r.c.wake_at() == 5 * SECOND + ONE_MS
+        r.ask("in.1", "9")
+        assert seqs(r.run(mut s)) == "4 6"
+        assert seqs(r.wake(mut s)) == "1/2 2/2 4/2 6/2"
+        r.c.update(ConsumerConfig { pause_until: .Some(r.wall() + 60_000_000_000), ..pulling() }, mut s, r.now, r.wall())
+        r.now += 40 * SECOND
+        assert r.run(mut s) == ""
+    }
+}
+
+test "a new deliver subject gets what the old one did not acknowledge" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(2)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(pushing(), mut s)
+        r.say("SUB push.a 2\r\nSUB push.b 3\r\n")
+        assert seqs(r.run(mut s)) == "1 2"
+        let _ = r.answer(1, 1, "")
+        r.c.update(ConsumerConfig { deliver_subject: "push.b", ..pulling() }, mut s, 0, T0)
+        r.c.interest(mut r.b, 0)
+        assert r.run(mut s) == frame("x.2", 3, "2.2.3", 2, 0, "m2")
+    }
+}
+
+// ---- journal ----
+
+/// What is left after a restart from `records`, at the same time.
+priv fn Rig.restored(r: Rig, records: Vec<Vec<u8>>, mut s: Store) -> Consumer needs { std.sys.Fs } {
+    Consumer.restore(r.c.cfg.clone(), "S", T0, records, mut s, r.now, r.wall(), 9)
+}
+
+test "a restart goes on where the journal ends" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(8)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(ConsumerConfig { max_deliver: 2, ..pulling() }, mut s)
+        let journal: Vec<Vec<u8>> = []
+        r.ask("in.1", "5")
+        let _ = r.run(mut s)
+        r.c.take_events(mut journal)
+        r.now = 10 * SECOND
+        let _ = r.answer(2, 2, "")
+        let _ = r.answer(3, 3, "")
+        let _ = r.answer(4, 4, "-NAK")
+        let _ = r.answer(5, 5, "+WPI")
+        r.c.take_events(mut journal)
+        r.c.take_events(mut journal)
+        assert journal.len() == 2
+        // A run of deliveries takes a few bytes, not some for each.
+        assert journal[0].len() < 30
+
+        r.c = r.restored(journal, mut s)
+        let i = r.info(mut s)
+        assert i.delivered == Position { consumer: 5, stream: 5 }
+        assert i.num_ack_pending == 3
+        assert i.num_pending == 3
+        r.ask("in.1", "20")
+        assert seqs(r.run(mut s)) == "6 7 8"
+        assert seqs(r.wake(mut s)) == "4/2"
+        assert r.now == 10 * SECOND + 501 * ONE_MS
+        assert seqs(r.wake(mut s)) == "1/2"
+        assert r.now == 30 * SECOND + ONE_MS
+        assert seqs(r.wake(mut s)) == "5/2 6/2 7/2 8/2"
+        r.now = 200 * SECOND
+        assert r.run(mut s) == ""
+        assert r.info(mut s).num_redelivered == 6
+
+        let whole: Vec<Vec<u8>> = [r.c.snapshot()]
+        r.c = r.restored(whole, mut s)
+        assert r.c.needs(1)
+        assert !r.c.needs(2)
+        let end = r.info(mut s)
+        assert end.num_ack_pending == 0
+        assert end.num_redelivered == 6
+        assert end.delivered == Position { consumer: 14, stream: 8 }
+    }
+}
+
+test "a damaged record ends the replay, and the messages after it come again" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(3)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(pulling(), mut s)
+        let journal: Vec<Vec<u8>> = []
+        for i in 1..=3 {
+            r.ask("in.1", "1")
+            let _ = r.run(mut s)
+            let _ = r.answer(i, i, "")
+            r.c.take_events(mut journal)
+        }
+        journal[1] = [99, 1, 2]
+        r.c = r.restored(journal, mut s)
+        assert r.c.bad_records == 2
+        r.ask("in.1", "5")
+        assert seqs(r.run(mut s)) == "2 3"
+    }
+}
+
+test "a stream that lost its end" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(8)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(pulling(), mut s)
+        r.ask("in.1", "8")
+        let _ = r.run(mut s)
+        let _ = r.answer(1, 1, "")
+        let _ = r.answer(8, 8, "")
+        let journal: Vec<Vec<u8>> = [r.c.snapshot()]
+        let short = stream_of(5)?
+        defer Store.close_quiet(move short)
+        r.c = r.restored(journal, mut short)
+        assert r.info(mut short).num_ack_pending == 4
+        let _ = store_one(mut short, "x.6", "new")?
+        r.c.appended(6)
+        r.ask("in.1", "1")
+        assert seqs(r.run(mut short)) == "6"
+        // The new state is in the events.
+        r.c.take_events(mut journal)
+        r.c = r.restored(journal, mut short)
+        assert r.info(mut short).num_ack_pending == 5
+        assert r.c.next == 7
+    }
+}
+
+// ---- a random life against a simple model ----
+
+/// One message in the model. Numbers are of the journal record that will hold the event.
+priv struct Known {
+    wanted: bool
+    seen: bool = false
+    gone: bool = false
+    acked: Option<u64> = .None
+    deliveries: Vec<u64> = []
+}
+
+priv struct Life {
+    r: Rig
+    journal: Vec<Vec<u8>> = []
+    /// Message `seq` at `seq - 1`.
+    known: Vec<Known> = []
+    /// Deliveries the client did not answer: sequence, count.
+    open: Vec<(u64, u64)> = []
+    most: u64
+    dice: u64
+    restarts: u64 = 0
+}
+
+priv fn Life.roll(mut l: Life, sides: u64) -> u64 { (next_random(mut l.dice) >> 16) % sides }
+
+/// Takes in what the client got.
+priv fn Life.listen(mut l: Life, mut s: Store) needs { std.sys.Fs } {
+    let committed = s.state().last_seq
+    let text = l.r.run(mut s)
+    let first = true
+    for part in text.split("$ACK_TO.") {
+        if first {
+            first = false
+            continue
+        }
+        let fields = part.split(".")
+        let seq = ack_number(std.bytes.of_str(fields[1]))
+        let count = ack_number(std.bytes.of_str(fields[2]))
+        assert seq <= committed
+        let i = seq - 1
+        assert l.known[i].wanted
+        assert !l.known[i].gone
+        assert l.known[i].acked is .None
+        l.known[i].seen = true
+        l.known[i].deliveries.push(l.journal.len())
+        assert ack_number(std.bytes.of_str(fields[0])) == l.known[i].deliveries.len()
+        assert l.known[i].deliveries.len() <= l.most
+        l.open.push((seq, count))
+    }
+}
+
+priv fn Life.answer_one(mut l: Life) {
+    if l.open.len() == 0 { return }
+    let at = l.roll(l.open.len())
+    let (seq, count) = l.open[at]
+    let what = l.roll(10)
+    // Now and then an answer comes twice.
+    if l.roll(8) > 0 {
+        l.open[at] = l.open[l.open.len() - 1]
+        l.open.truncate(l.open.len() - 1)
+    }
+    if what < 6 {
+        let _ = l.r.answer(seq, count, if what == 0 { "+TERM" } else { "" })
+        if l.r.c.cfg.ack_policy == .None { return }
+        let from = if l.r.c.cfg.ack_policy == .All { 1 } else { seq }
+        for n in from..=seq {
+            if l.known[n - 1].seen && l.known[n - 1].acked is .None { l.known[n - 1].acked = .Some(l.journal.len()) }
+        }
+    } else {
+        let _ = l.r.answer(seq, count, if what < 8 { "-NAK" } else if what == 8 { "-NAK 700ms" } else { "+WPI" })
+    }
+}
+
+/// The server dies, and the journal keeps its records up to some place.
+priv fn Life.restart(mut l: Life, mut s: Store) needs { std.sys.Fs } {
+    l.restarts += 1
+    // The first record is the consumer's creation.
+    let lost = if l.roll(2) == 0 { 0 } else { l.roll(6) }
+    let keep = std.num.max(l.journal.len() - std.num.min(lost, l.journal.len()), 1)
+    l.journal.truncate(keep)
+    for i in 0..l.known.len() {
+        if l.known[i].acked is .Some(at) && at >= keep { l.known[i].acked = .None }
+        while l.known[i].deliveries.len() > 0 && l.known[i].deliveries[l.known[i].deliveries.len() - 1] >= keep {
+            l.known[i].deliveries.truncate(l.known[i].deliveries.len() - 1)
+        }
+    }
+    let wall = l.r.wall() + (l.roll(3) * SECOND).to_i64()
+    l.r.now = l.roll(100) * SECOND
+    l.r.base = wall - l.r.now.to_i64()
+    l.open.clear()
+    l.r.c = l.r.restored(l.journal, mut s)
+}
+
+/// A restored consumer is like the living one.
+priv fn Life.compare(mut l: Life, mut s: Store) needs { std.sys.Fs } {
+    l.r.c.take_events(mut l.journal)
+    let twin = l.r.restored(l.journal, mut s)
+    assert twin.bad_records == 0
+    assert twin.snapshot() == l.r.c.snapshot()
+    let copy: Vec<Vec<u8>> = [twin.snapshot()]
+    let second = l.r.restored(copy, mut s)
+    assert second.snapshot() == l.r.c.snapshot()
+}
+
+priv fn live(mut s: Store, seed: u64, move cfg: ConsumerConfig) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let most: u64 = if cfg.max_deliver > 0 { cfg.max_deliver.to_u64() } else { std.u64.MAX }
+    let l = Life { r: Rig.new(move cfg, mut s), most, dice: seed }
+    l.r.c.take_events(mut l.journal)
+    let subjects = ["a", "b.c", "c"]
+    for step in 0..600 {
+        match l.roll(16) {
+            0 | 1 | 2 => {
+                for _ in 0..=l.roll(6) {
+                    let subject = subjects[l.roll(3)]
+                    let seq = store_one(mut s, subject, "m")?
+                    let wanted = l.r.c.filters.len() == 0
+                    for filter in l.r.c.filters { if subject_matches(std.bytes.of_str(filter), std.bytes.of_str(subject)) { wanted = true } }
+                    l.known.push(Known { wanted })
+                    if wanted { l.r.c.appended(seq) }
+                }
+            }
+            3 | 4 => {
+                let batch = l.roll(8) + 1
+                l.r.ask("in.1", if l.roll(3) == 0 { "{\"batch\":$batch,\"no_wait\":true}" } else { "{\"batch\":$batch,\"expires\":5000000000}" })
+            }
+            5 | 6 | 7 | 8 | 9 => l.answer_one()
+            10 => { l.r.now += l.roll(2000) * ONE_MS }
+            11 => if l.r.c.wake_at() < std.u64.MAX { l.r.now = std.num.max(l.r.now, l.r.c.wake_at()) }
+            12 => if l.known.len() > 0 {
+                let seq = l.roll(l.known.len()) + 1
+                if l.roll(3) == 0 && s.remove(seq)? { l.known[seq - 1].gone = true }
+                for gone in s.take_gone() { l.r.c.removed(gone.from, gone.to) }
+            }
+            13 => l.compare(mut s)
+            14 => if l.roll(6) == 0 { l.restart(mut s) }
+            _ => if l.roll(10) == 0 {
+                // The journal is written anew. What it says of the past counts as its first record.
+                l.r.c.take_events(mut l.journal)
+                l.journal = [l.r.c.snapshot()]
+                for i in 0..l.known.len() {
+                    if l.known[i].acked is .Some(_) { l.known[i].acked = .Some(0) }
+                    for k in 0..l.known[i].deliveries.len() { l.known[i].deliveries[k] = 0 }
+                }
+            }
+        }
+        l.listen(mut s)
+        if l.roll(2) == 0 { l.r.c.take_events(mut l.journal) }
+    }
+    // Now the client acknowledges all it gets.
+    let idle: u64 = 0
+    while idle < 5 {
+        l.open.clear()
+        l.r.ask("in.1", "{\"batch\":1000,\"no_wait\":true}")
+        l.listen(mut s)
+        let i: u64 = 0
+        while i < l.open.len() {
+            let (seq, count) = l.open[i]
+            let _ = l.r.answer(seq, count, "")
+            if l.r.c.cfg.ack_policy != .None { l.known[seq - 1].acked = .Some(l.journal.len()) }
+            i += 1
+        }
+        idle = if l.open.len() == 0 { idle + 1 } else { 0 }
+        l.r.now += 3 * SECOND
+    }
+    for known in l.known { if known.wanted && !known.gone { assert known.seen } }
+    let end = l.r.info(mut s)
+    assert end.num_ack_pending == 0
+    assert end.num_pending == 0
+    l.compare(mut s)
+}
+
+test "no message is skipped, whatever happens" {
+    provide { std.sys.MemFs } {
+        let waits = ConsumerConfig { ack_wait_ns: 2_000_000_000, ..pulling() }
+        let lives = [
+            waits.clone()
+            ConsumerConfig { max_deliver: 3, max_ack_pending: 5, filter_subject: "a", ..waits.clone() }
+            ConsumerConfig { max_deliver: 1, filter_subjects: ["a", "b.>"], ..waits.clone() }
+            ConsumerConfig { backoff_ns: [500_000_000, 1_500_000_000], max_deliver: 5, max_ack_pending: 9, ..waits.clone() }
+            ConsumerConfig { ack_policy: .All, max_ack_pending: 20, ..waits.clone() }
+            ConsumerConfig { ack_policy: .None, ..waits.clone() }
+        ]
+        for seed in 1..=40 {
+            for i in 0..lives.len() {
+                let s = memory_stream()?
+                defer Store.close_quiet(move s)
+                live(mut s, seed * 7919 + i * 104_729, lives[i].clone())?
+            }
+        }
+    }
+}
+
+test "a start beyond the end of the stream" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(3)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(ConsumerConfig { deliver_policy: .ByStartSequence, opt_start_seq: 6, ..pulling() }, mut s)
+        r.ask("in.1", "9")
+        for seq in 4..=7 {
+            let _ = store_one(mut s, "x", "m")?
+            r.c.appended(seq)
+            assert r.info(mut s).num_pending == if seq < 6 { 0 } else { seq - 5 }
+        }
+        assert seqs(r.run(mut s)) == "6 7"
+    }
+}
+
+test "absurd numbers do no harm" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(3)?
+        defer Store.close_quiet(move s)
+        let most = "9223372036854775807"
+        let r = Rig.new(ConsumerConfig { max_deliver: 9, max_waiting: 10_000, ..pulling() }, mut s)
+        r.now = SECOND
+        r.ask("in.1", "1")
+        let _ = r.run(mut s)
+        for n in ["$most", "-9223372036854775808", "99999999999999999999999", "0", "-1"] {
+            for body in ["$n", "{\"batch\":$n,\"expires\":$n}", "{\"batch\":1,\"expires\":$n,\"idle_heartbeat\":$n}", "{\"batch\":2,\"max_bytes\":$n,\"expires\":1000}", "{\"batch\":$n,\"no_wait\":true,\"expires\":$n}", "{\"batch\":1,\"expires\":$most,\"idle_heartbeat\":$n}"] {
+                r.ask("in.1", body)
+                let _ = r.run(mut s)
+            }
+            for body in ["-NAK {\"delay\":$n}", "-NAK ${n}h", "-NAK ${n}ns", "+NXT $n", "+NXT {\"batch\":$n}", "-NAK ", "-NAK {", "+WPI", "+TERM", ""] {
+                let _ = r.c.ack(std.bytes.of_str("$n.1.$n.$n.$n"), std.bytes.of_str(body), b"in.ack", mut r.b, r.now, T0)
+                let _ = r.c.ack(std.bytes.of_str("1.$n.1.1.1"), std.bytes.of_str(body), b"in.ack", mut r.b, r.now, T0)
+                let _ = r.run(mut s)
+            }
+        }
+        for tokens in ["", ".", "1", "1.1", "1.1.", "....", "1.1.1"] { let _ = r.c.ack(std.bytes.of_str(tokens), b"", b"", mut r.b, r.now, T0) }
+        r.now = 1_000_000 * SECOND
+        let _ = r.run(mut s)
+        let journal: Vec<Vec<u8>> = [r.c.snapshot()]
+        let twin = r.restored(journal, mut s)
+        assert twin.snapshot() == r.c.snapshot()
+    }
+}
+
+test "the floor passes a message that was given up with the next ack that clears the rest" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(5)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(ConsumerConfig { max_deliver: 1, ..pulling() }, mut s)
+        r.ask("in.1", "1")
+        let _ = r.run(mut s)
+        r.now = 10 * SECOND
+        r.ask("in.1", "3")
+        let _ = r.run(mut s)
+        r.now = 31 * SECOND
+        let _ = r.run(mut s)
+        assert r.info(mut s).ack_floor == Position {}
+        // Giving up is the last thing that happened to a delivery.
+        assert r.info(mut s).last_delivery == .Some(r.wall())
+        let _ = r.answer(2, 2, "")
+        assert r.info(mut s).ack_floor == Position {}
+        let _ = r.answer(4, 4, "")
+        let _ = r.answer(3, 3, "")
+        assert r.info(mut s).ack_floor == Position { consumer: 4, stream: 4 }
+        assert r.c.needs(1)
+        r.ask("in.1", "1")
+        let _ = r.run(mut s)
+        let _ = r.answer(5, 5, "")
+        assert r.info(mut s).ack_floor == Position { consumer: 5, stream: 5 }
+    }
+}
+
+test "a purge of some subjects moves a consumer of more to the start of the stream" {
+    provide { std.sys.MemFs } {
+        let s = memory_stream()?
+        defer Store.close_quiet(move s)
+        for i in 0..6 { let _ = store_one(mut s, if i % 2 == 0 { "a" } else { "b" }, "m")? }
+        let r = Rig.new(pulling(), mut s)
+        r.ask("in.1", "2")
+        let _ = r.run(mut s)
+        r.now = SECOND
+        // What stays is 4 (b), 5 (a) and 6 (b), and then 6 and 5 without the first.
+        let _ = s.purge("", 4, 0)?
+        for gone in s.take_gone() { r.c.removed(gone.from, gone.to) }
+        r.c.purged(mut s, "")
+        assert r.info(mut s).ack_floor == Position { consumer: 2, stream: 3 }
+        assert r.info(mut s).last_ack == .Some(r.wall())
+        let _ = s.purge("b", 5, 0)?
+        for gone in s.take_gone() { r.c.removed(gone.from, gone.to) }
+        r.c.purged(mut s, "b")
+        let i = r.info(mut s)
+        assert i.delivered == Position { consumer: 2, stream: 4 }
+        assert i.ack_floor == i.delivered
+        r.ask("in.1", "9")
+        assert seqs(r.run(mut s)) == "5 6"
+    }
+}
+
+test "an ack for sequence 0 is confirmed" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(1)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(pulling(), mut s)
+        // `Rig` sets it as for an interest stream, where Go says nothing.
+        assert !r.answer(0, 0, "")
+        r.c.track_done = false
+        assert r.answer(0, 0, "")
+        assert !r.answer(0, 0, "-NAK")
+        assert !r.answer(1, 1, "")
+    }
+}
+
+test "a pause that ended ages ago is none" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(2)?
+        defer Store.close_quiet(move s)
+        // Go's zero time is before all that 64 bits of nanoseconds can hold.
+        for until in [std.i64.MIN, -8_520_336_000_000_000_000, 0, T0] {
+            let cfg = ConsumerConfig { pause_until: .Some(until), ..pulling() }
+            let r = Rig.new(cfg.clone(), mut s)
+            let i = r.info(mut s)
+            assert !i.paused
+            assert i.pause_remaining_ns == 0
+            r.c.update(move cfg, mut s, 0, T0)
+            r.ask("in.1", "2")
+            assert seqs(r.run(mut s)) == "1 2"
+        }
+        let r = Rig.new(ConsumerConfig { pause_until: .Some(std.i64.MAX), ..pulling() }, mut s)
+        r.ask("in.1", "2")
+        assert r.run(mut s) == ""
+        assert r.info(mut s).paused
+    }
+}
+
+// ---- numbers and clocks at their limits ----
+
+priv const EDGES: [i64; 6] = [0, 1, -1, std.i64.MAX - 1, std.i64.MAX, std.i64.MIN]
+priv const WIDE_EDGES: [u64; 9] = [0, 1, 2, 127, 4_294_967_296, 9_223_372_036_854_775_807, 9_223_372_036_854_775_808, std.u64.MAX - 1, std.u64.MAX]
+priv const NUMBER_FIELDS: u64 = 19
+
+/// Sets one number that a client may choose: in the consumer's settings, or in `asked`, which holds
+/// a request's batch, expires, max_bytes and heartbeat, and last the delay of a NAK.
+priv fn set_number(mut cfg: ConsumerConfig, mut asked: Vec<i64>, field: u64, n: i64) {
+    let wide: u64 = if n >= 0 { n.to_u64() } else if n == -1 { std.u64.MAX } else { std.u64.MAX - 1 }
+    match field {
+        0 => { cfg.ack_wait_ns = n }
+        1 => { cfg.backoff_ns = [n, 1] }
+        2 => { cfg.backoff_ns = [1, n] }
+        3 => { cfg.inactive_threshold_ns = n }
+        4 => { cfg.idle_heartbeat_ns = n }
+        5 => { cfg.max_deliver = n }
+        6 => { cfg.max_ack_pending = n }
+        7 => { cfg.max_waiting = n }
+        8 => { cfg.max_batch = n }
+        9 => { cfg.max_expires_ns = n }
+        10 => { cfg.max_bytes = n }
+        11 => { cfg.rate_limit_bps = wide }
+        12 => {
+            cfg.deliver_policy = .ByStartSequence
+            cfg.opt_start_seq = wide
+        }
+        13 => {
+            cfg.deliver_policy = .ByStartTime
+            cfg.opt_start_time = .Some(n)
+        }
+        _ => if field == 14 { cfg.pause_until = .Some(n) } else { asked[field - 15] = n }
+    }
+}
+
+/// Everything a client can do to a consumer with these numbers, and the journal opened again.
+priv fn suffer(mut s: Store, move cfg: ConsumerConfig, asked: Vec<i64>) needs { std.sys.Fs } {
+    let push = cfg.deliver_subject.len() > 0
+    let r = Rig.new(cfg.clone(), mut s)
+    let journal: Vec<Vec<u8>> = []
+    r.c.take_events(mut journal)
+    r.now = SECOND
+    if push { r.say("SUB push.a 2\r\n") }
+    for life in 0..2 {
+        if !push {
+            r.ask("in.1", "{\"batch\":${asked[0]},\"expires\":${asked[1]},\"max_bytes\":${asked[2]},\"idle_heartbeat\":${asked[3]}}")
+            r.ask("in.2", "{\"batch\":${asked[0]},\"expires\":${asked[1]},\"no_wait\":true}")
+            r.ask("in.3", "3")
+        }
+        let _ = r.run(mut s)
+        let _ = r.answer(1, 1, "-NAK {\"delay\":${asked[4]}}")
+        let _ = r.answer(2, 2, "-NAK ${asked[4]}ns")
+        let _ = r.answer(3, 3, if life == 0 { "+WPI" } else { "" })
+        let _ = r.run(mut s)
+        for _ in 0..3 {
+            if r.c.wake_at() == std.u64.MAX { break }
+            r.now = std.num.max(r.now, r.c.wake_at())
+            let _ = r.run(mut s)
+        }
+        let _ = r.answer(2, 2, "-NAK")
+        let _ = r.c.idle_since(mut r.b, r.now)
+        let _ = r.info(mut s)
+        r.c.take_events(mut journal)
+        if life == 0 {
+            r.c = r.restored(journal, mut s)
+        } else {
+            let whole: Vec<Vec<u8>> = [r.c.snapshot()]
+            r.c = r.restored(whole, mut s)
+        }
+        assert r.c.bad_records == 0
+        if push { r.c.interest(mut r.b, r.now) }
+        let wall = r.wall()
+        r.c.update(cfg.clone(), mut s, r.now, wall)
+    }
+}
+
+test "no number a client chooses ends the server, alone or with another" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(3)?
+        defer Store.close_quiet(move s)
+        for one in 0..NUMBER_FIELDS {
+            for two in one..NUMBER_FIELDS {
+                for a in EDGES {
+                    for b in EDGES {
+                        if one == two && a != b { continue }
+                        for push in [false, true] {
+                            let cfg = if push { ConsumerConfig { flow_control: one % 2 == 0, ..pushing() } } else { pulling() }
+                            if one % 3 == 0 { cfg.replay_policy = .Original }
+                            let asked: Vec<i64> = [2, 5_000_000_000, 0, 0, 1_000]
+                            set_number(mut cfg, mut asked, one, a)
+                            set_number(mut cfg, mut asked, two, b)
+                            suffer(mut s, move cfg, asked)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "numbers in ack subjects and delays" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(3)?
+        defer Store.close_quiet(move s)
+        let texts = ["0", "1", "2", "-1", "", "9223372036854775806", "9223372036854775807", "9223372036854775808", "18446744073709551614", "18446744073709551615", "18446744073709551616", "99999999999999999999", "100000000000000000000", "1e400"]
+        for policy in [AckPolicy.Explicit, AckPolicy.All, AckPolicy.None] {
+            for a in texts {
+                for n in texts {
+                    let r = Rig.new(ConsumerConfig { ack_policy: policy, ..pulling() }, mut s)
+                    r.ask("in.1", "3")
+                    let _ = r.run(mut s)
+                    let wall = r.wall()
+                    for body in ["-NAK ${n}ns", "-NAK ${n}h", "-NAK -${n}h${n}.${n}s", "-NAK {\"delay\":$n}", "+WPI", "+NXT $n", "+NXT {\"batch\":$n}", "+TERM", ""] {
+                        for tokens in ["$a.$n.$a.$n.$a", "$n.2.2.$a.$n", "1.$a.2.0.0", "1.2.$a.0.0"] {
+                            let _ = r.c.ack(std.bytes.of_str(tokens), std.bytes.of_str(body), b"in.ack", mut r.b, r.now, wall)
+                        }
+                        let _ = r.run(mut s)
+                    }
+                    let journal: Vec<Vec<u8>> = [r.c.snapshot()]
+                    r.c = r.restored(journal, mut s)
+                    assert r.c.bad_records == 0
+                    let _ = r.run(mut s)
+                }
+            }
+        }
+    }
+}
+
+test "a flow control answer that was not asked for" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(3)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(ConsumerConfig { flow_control: true, idle_heartbeat_ns: SECOND.to_i64(), ..pushing() }, mut s)
+        r.say("SUB push.a 2\r\n")
+        let _ = r.run(mut s)
+        for subject in ["", ".", "$$JS.FC._.$ACCOUNT_TOKEN.S.C.18446744073709551615", "$$JS.FC._.$ACCOUNT_TOKEN.S.C.-1"] {
+            r.c.flow(std.bytes.of_str(subject), r.now)
+            let _ = r.run(mut s)
+        }
+        assert r.info(mut s).delivered.consumer == 3
+    }
+}
+
+test "a wait of nothing still brings a message back, and not in a tight loop" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(1)?
+        defer Store.close_quiet(move s)
+        for cfg in [ConsumerConfig { backoff_ns: [0], ..pulling() }, ConsumerConfig { ack_wait_ns: 0, ..pulling() }, ConsumerConfig { ack_wait_ns: 1, ..pulling() }] {
+            let r = Rig.new(cfg.clone(), mut s)
+            r.ask("in.1", "9")
+            assert seqs(r.run(mut s)) == "1"
+            assert r.run(mut s) == ""
+            for count in 2..=4 {
+                let before = r.now
+                assert seqs(r.wake(mut s)) == "1/$count"
+                assert r.now >= before + ONE_MS
+            }
+        }
+    }
+}
+
+test "the wall clock anywhere, and anywhere else in the next run" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(3)?
+        defer Store.close_quiet(move s)
+        let day: i64 = 86_400_000_000_000
+        let clocks = [std.i64.MIN, std.i64.MIN + 1, 0 - 3650 * day, -1, 0, 1, T0, T0 + 3650 * day, std.i64.MAX - 1, std.i64.MAX]
+        for first in clocks {
+            for then in clocks {
+                for whole in [false, true] {
+                    let r = Rig.new(ConsumerConfig { pause_until: .Some(std.i64.MIN), ..pulling() }, mut s)
+                    let journal: Vec<Vec<u8>> = []
+                    r.base = first
+                    r.now = 5 * SECOND
+                    r.ask("in.1", "3")
+                    assert seqs(r.run(mut s)) == "1 2 3"
+                    let _ = r.answer(1, 1, "")
+                    let _ = r.answer(2, 2, "-NAK 1m")
+                    if whole { journal.push(r.c.snapshot()) } else { r.c.take_events(mut journal) }
+                    let _ = r.info(mut s)
+
+                    r.base = then
+                    r.now = 7 * SECOND
+                    r.c = r.restored(journal, mut s)
+                    assert r.c.bad_records == 0
+                    let _ = r.info(mut s)
+                    r.ask("in.1", "9")
+                    // Wherever the clock went, the waits are not longer than they were.
+                    r.now = 7 * SECOND + 31 * SECOND
+                    let text = seqs(r.run(mut s))
+                    assert text.ends_with("3/2")
+                    r.now = 7 * SECOND + 62 * SECOND
+                    text.push(" ")
+                    text.push(seqs(r.run(mut s)))
+                    assert text.contains("2/2")
+                    assert !text.contains("1/")
+                }
+            }
+        }
+    }
+}
+
+test "a delay outlasts a restart, also when the clock goes back" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(1)?
+        defer Store.close_quiet(move s)
+        for whole in [false, true] {
+            for back in [0i64, 1, 3600, 1_000_000] {
+                let r = Rig.new(pulling(), mut s)
+                let journal: Vec<Vec<u8>> = []
+                r.ask("in.1", "1")
+                let _ = r.run(mut s)
+                r.now = 5 * SECOND
+                let _ = r.answer(1, 1, "-NAK 10m")
+                if whole { journal.push(r.c.snapshot()) } else { r.c.take_events(mut journal) }
+                r.base = T0 - back * 1_000_000_000
+                r.c = r.restored(journal, mut s)
+                r.ask("in.1", "1")
+                assert seqs(r.wake(mut s)) == "1/2"
+                assert r.now == 605 * SECOND + ONE_MS
+            }
+        }
+    }
+}
+
+test "sequences up to the last there is" {
+    provide { std.sys.MemFs } {
+        let base: u64 = std.u64.MAX - 6
+        for policy in [DeliverPolicy.All, DeliverPolicy.Last, DeliverPolicy.New, DeliverPolicy.LastPerSubject] {
+            for acks in [AckPolicy.Explicit, AckPolicy.All, AckPolicy.None] {
+                let s = Store.open(.None, StreamConfig { storage: .Memory, first_seq: base }, T0)?
+                defer Store.close_quiet(move s)
+                let r = Rig.new(ConsumerConfig { deliver_policy: policy, ack_policy: acks, ..pulling() }, mut s)
+                let journal: Vec<Vec<u8>> = []
+                r.ask("in.1", "20")
+                for i in 0..6 {
+                    let seq = s.append(b"x", b"", b"m", T0)?
+                    assert seq == base + i
+                    r.c.appended(seq)
+                    let text = seqs(r.run(mut s))
+                    assert text == "$seq"
+                    if i == 2 { assert r.answer(seq, 3, "") == (acks != .None) }
+                    r.c.take_events(mut journal)
+                    if i % 2 == 0 {
+                        r.c = r.restored(journal, mut s)
+                        assert r.c.bad_records == 0
+                        r.ask("in.1", "20")
+                    }
+                }
+                assert r.run(mut s) == ""
+                let i = r.info(mut s)
+                assert i.num_pending == 0
+                assert i.num_ack_pending == match acks { .Explicit => 5, .All => 3, _ => 0 }
+                r.now += 40 * SECOND
+                let text = r.run(mut s)
+                assert (acks == .None) == (text == "" || !text.contains("$ACK_TO."))
+                assert !text.contains(".${base + 2}.")
+                r.c.removed(base, std.u64.MAX)
+                r.c.purged(mut s, "")
+                r.c.take_events(mut journal)
+                r.c = r.restored(journal, mut s)
+                let _ = r.info(mut s)
+                let _ = r.run(mut s)
+            }
+        }
+        // A start nothing can reach.
+        let s = stream_of(3)?
+        defer Store.close_quiet(move s)
+        for start in [std.u64.MAX - 1, std.u64.MAX] {
+            let r = Rig.new(ConsumerConfig { deliver_policy: .ByStartSequence, opt_start_seq: start, ..pulling() }, mut s)
+            r.ask("in.1", "9")
+            assert r.run(mut s) == ""
+            let _ = r.answer(1, 1, "")
+            r.c.purged(mut s, "")
+            let _ = r.info(mut s)
+            let _ = r.c.deliver(mut s, mut r.b, r.now, T0, std.u64.MAX)
+            let journal: Vec<Vec<u8>> = [r.c.snapshot()]
+            r.c = r.restored(journal, mut s)
+            let _ = r.run(mut s)
+        }
+    }
+}
+
+priv fn put_number(mut out: Vec<u8>, n: u64) {
+    let rest = n
+    while rest >= 128 {
+        out.push((rest & 127).to_u8() | 128)
+        rest = rest >> 7
+    }
+    out.push(rest.to_u8())
+}
+
+/// Opens a consumer with a journal nobody can trust, and uses it.
+priv fn reopen(r: Rig, first: Vec<u8>, record: Vec<u8>, mut s: Store) needs { std.sys.Fs } {
+    let old = r.c.cfg.clone()
+    let journal: Vec<Vec<u8>> = [first.clone(), record.clone(), record.clone()]
+    let c = Consumer.restore(move old, "S", T0, journal, mut s, r.now, T0, 9)
+    let b = Broker.new(Config {}, "NID", std.crypto.SipKey.from_bytes([7; 16]), 42, "nonce secret for the tests only")
+    c.request(b"in.1", b"", b"5", mut b, r.now, T0)
+    for step in 0..2 {
+        let _ = c.deliver(mut s, mut b, r.now + step * 100 * SECOND, T0, 6)
+        for tokens in ["1.2.2.0.0", "1.5.5.0.0"] {
+            let _ = c.ack(std.bytes.of_str(tokens), b"-NAK 1s", b"", mut b, r.now, T0)
+            let _ = c.ack(std.bytes.of_str(tokens), b"", b"", mut b, r.now, T0)
+        }
+    }
+    c.removed(0, 1)
+    let _ = c.info(mut s, mut b, r.now, T0)
+    let out: Vec<Vec<u8>> = [c.snapshot()]
+    c.take_events(mut out)
+}
+
+test "a journal with any numbers in it" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(6)?
+        defer Store.close_quiet(move s)
+        for acks in [AckPolicy.Explicit, AckPolicy.All, AckPolicy.None] {
+            let r = Rig.new(ConsumerConfig { ack_policy: acks, ..pulling() }, mut s)
+            r.ask("in.1", "4")
+            let _ = r.run(mut s)
+            let _ = r.answer(3, 3, "")
+            let first: Vec<Vec<u8>> = []
+            r.c.take_events(mut first)
+            // Every event with every pair of numbers; those that take more get the first ones again.
+            for code in 0..16 {
+                for a in WIDE_EDGES {
+                    for n in WIDE_EDGES {
+                        let record: Vec<u8> = []
+                        for _ in 0..2 {
+                            record.push(code.to_u8())
+                            if code == EV_RESET.to_u64() { continue }
+                            put_number(mut record, a)
+                            if code == 2 || code == 5 || code == 9 || code == 10 { continue }
+                            put_number(mut record, n)
+                            if code >= 11 {
+                                put_number(mut record, a)
+                                put_number(mut record, n)
+                            }
+                        }
+                        reopen(r, first[0], record, mut s)
+                    }
+                }
+            }
+            // A true record with bytes changed, or cut short.
+            let dice: u64 = 77
+            for _ in 0..3000 {
+                let record = r.c.snapshot()
+                for _ in 0..1 + (next_random(mut dice) >> 16) % 3 {
+                    let at = (next_random(mut dice) >> 16) % record.len()
+                    record[at] = ((next_random(mut dice) >> 16) % 256).to_u8()
+                }
+                if (next_random(mut dice) >> 16) % 4 == 0 { record.truncate((next_random(mut dice) >> 16) % record.len()) }
+                reopen(r, first[0], record, mut s)
+            }
+        }
+    }
+}
+
+test "headers only, of headers that are none" {
+    provide { std.sys.MemFs } {
+        let s = memory_stream()?
+        defer Store.close_quiet(move s)
+        for header in ["N", "\r\n", "abc"] { let _ = s.append(b"x", std.bytes.of_str(header), b"m", T0)? }
+        let r = Rig.new(ConsumerConfig { headers_only: true, ..pulling() }, mut s)
+        r.ask("in.1", "3")
+        assert seqs(r.run(mut s)) == "1 2 3"
+    }
+}
+
+test "a consumer ahead of its stream goes back before the sequences are used again" {
+    provide { std.sys.MemFs } {
+        for acks in [AckPolicy.Explicit, AckPolicy.All, AckPolicy.None] {
+            let s = stream_of(10)?
+            defer Store.close_quiet(move s)
+            let r = Rig.new(ConsumerConfig { ack_policy: acks, ..pulling() }, mut s)
+            r.ask("in.1", "10")
+            let _ = r.run(mut s)
+            for i in 1..=10 { let _ = r.answer(i, i, "") }
+            let journal: Vec<Vec<u8>> = []
+            r.c.take_events(mut journal)
+            // The power goes, and the stream had only 5 on the disk.
+            let short = stream_of(5)?
+            defer Store.close_quiet(move short)
+            r.c = r.restored(journal, mut short)
+            assert r.c.stepped_back
+            r.c.take_events(mut journal)
+            for i in 6..=8 { let _ = store_one(mut short, "x.$i", "new")? }
+            // It goes again. The new messages were kept, and of the consumer what was synced.
+            r.c = r.restored(journal, mut short)
+            assert !r.c.stepped_back
+            r.ask("in.1", "10")
+            assert seqs(r.run(mut short)) == "6 7 8"
+        }
+    }
+}
+
+test "a start ahead of the stream outlasts a restart" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(3)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(ConsumerConfig { deliver_policy: .ByStartSequence, opt_start_seq: 6, ..pulling() }, mut s)
+        let journal: Vec<Vec<u8>> = []
+        for whole in [false, true] {
+            r.c.take_events(mut journal)
+            if whole { journal = [r.c.snapshot()] }
+            r.c = r.restored(journal, mut s)
+            assert !r.c.stepped_back
+            assert r.c.next == 6
+        }
+        for i in 4..=7 {
+            let _ = store_one(mut s, "x", "m")?
+            r.c.appended(i)
+        }
+        r.ask("in.1", "9")
+        assert seqs(r.run(mut s)) == "6 7"
+        r.c.take_events(mut journal)
+        // The stream lost more than the consumer had: it goes back to its start, not before it.
+        let short = stream_of(2)?
+        defer Store.close_quiet(move short)
+        r.c = r.restored(journal, mut short)
+        assert r.c.stepped_back
+        assert r.c.next == 6
+        assert r.info(mut short).num_ack_pending == 0
+    }
+}
+
+test "an ack wait stays short when the clock goes back an hour" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(1)?
+        defer Store.close_quiet(move s)
+        for whole in [false, true] {
+            let r = Rig.new(ConsumerConfig { ack_wait_ns: 5_000_000_000, ..pulling() }, mut s)
+            r.ask("in.1", "1")
+            let _ = r.run(mut s)
+            let journal: Vec<Vec<u8>> = []
+            if whole { journal.push(r.c.snapshot()) } else { r.c.take_events(mut journal) }
+            r.base = T0 - 3_600_000_000_000
+            r.now = SECOND
+            r.c = r.restored(journal, mut s)
+            r.ask("in.1", "1")
+            assert seqs(r.wake(mut s)) == "1/2"
+            assert r.now <= 6 * SECOND + ONE_MS
+        }
+    }
+}
+
+test "an ack wait does not end while a client may still have answered" {
+    provide { std.sys.MemFs } {
+        let s = stream_of(3)?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(ConsumerConfig { ack_wait_ns: 5_000_000_000, ..pulling() }, mut s)
+        r.ask("in.1", "2")
+        let _ = r.run(mut s)
+        // The server was busy: at 8 s it has handled what came in the first 4.
+        r.now = 8 * SECOND
+        r.c.heard = 4 * SECOND
+        r.ask("in.1", "{\"batch\":9,\"expires\":1000000000}")
+        assert seqs(r.run(mut s)) == "3"
+        assert r.c.wake_at() == 9 * SECOND
+        assert r.answer(1, 1, "")
+        // The third wait counts from its delivery, and the request ends when it should.
+        assert r.wake(mut s).contains("408 Request Timeout")
+        assert r.c.wake_at() == std.u64.MAX
+        r.ask("in.1", "9")
+        r.c.heard = 5 * SECOND - 1
+        assert r.run(mut s) == ""
+        r.c.heard = 5 * SECOND
+        assert seqs(r.run(mut s)) == "2/2"
+        assert r.c.wake_at() == std.u64.MAX
+        r.c.heard = std.u64.MAX
+        assert seqs(r.wake(mut s)) == "3/2"
+        assert r.now == 13 * SECOND + ONE_MS
+        let journal: Vec<Vec<u8>> = [r.c.snapshot()]
+        assert r.restored(journal, mut s).heard == std.u64.MAX
+    }
+}
+
+test "a delay of nothing lets new messages go first" {
+    provide { std.sys.MemFs } {
+        for delay in ["{\"delay\":0}", "{\"delay\":-1}", "{\"delay\":-9223372036854775808}", "0", "-5s", "1ms"] {
+            let s = stream_of(5)?
+            defer Store.close_quiet(move s)
+            let r = Rig.new(pulling(), mut s)
+            r.ask("in.1", "2")
+            let _ = r.run(mut s)
+            let _ = r.answer(1, 1, "-NAK $delay")
+            r.ask("in.1", "9")
+            assert seqs(r.run(mut s)) == "3 4 5"
+            assert seqs(r.wake(mut s)) == "1/2"
+            assert r.now == 11 * ONE_MS
+        }
+    }
+}
+
+test "a client cannot ask for heartbeats without a pause" {
+    provide { std.sys.MemFs } {
+        let s = memory_stream()?
+        defer Store.close_quiet(move s)
+        let r = Rig.new(pulling(), mut s)
+        r.ask("in.1", "{\"batch\":1,\"expires\":1000000000,\"idle_heartbeat\":1}")
+        for i in 1..=5 {
+            assert r.wake(mut s).contains("100 Idle Heartbeat")
+            assert r.now == i * ONE_MS
+        }
+    }
+}

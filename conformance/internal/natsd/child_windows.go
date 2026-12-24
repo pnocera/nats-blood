@@ -3,6 +3,7 @@ package natsd
 import (
 	"os/exec"
 	"sync"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -21,7 +22,14 @@ var job = sync.OnceValue(func() windows.Handle {
 	return h
 })
 
-func prepare(*exec.Cmd) {}
+func prepare(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_PROCESS_GROUP}
+}
+
+// interrupt sends Ctrl+Break, the only signal that reaches one process alone.
+func interrupt(cmd *exec.Cmd) error {
+	return windows.GenerateConsoleCtrlEvent(windows.CTRL_BREAK_EVENT, uint32(cmd.Process.Pid))
+}
 
 func adopt(cmd *exec.Cmd) {
 	p, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(cmd.Process.Pid))

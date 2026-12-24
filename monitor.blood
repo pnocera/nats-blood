@@ -244,10 +244,10 @@ priv fn wall_at(machine: Machine, at: u64) -> str {
 }
 
 /// Answers a request for which `request_complete` holds. The connection ends after it.
-pub fn Monitor.answer(mut m: Monitor, mut b: Broker, request: [u8], machine: Machine) -> std.bytes.Bytes {
+pub fn Monitor.answer(mut m: Monitor, mut b: Broker, mut engine: Vec<JetStream>, request: [u8], machine: Machine) -> std.bytes.Bytes needs { std.sys.Fs } {
     let j = Json { out: std.bytes.Bytes.new() }
     let head_only = false
-    let page = try { m.serve_page(mut b, request, machine, mut j, mut head_only)? } catch {
+    let page = try { m.serve_page(mut b, mut engine, request, machine, mut j, mut head_only)? } catch {
         BadQuery { why } => {
             j.out.clear()
             j.out.push_str(why)
@@ -268,7 +268,7 @@ priv fn refuse_page(mut j: Json, status: str) -> Page {
     Page { status: status.clone(), kind: TEXT_TYPE }
 }
 
-priv fn Monitor.serve_page(mut m: Monitor, mut b: Broker, request: [u8], machine: Machine, mut j: Json, mut head_only: bool) -> Page fails { BadQuery } {
+priv fn Monitor.serve_page(mut m: Monitor, mut b: Broker, mut engine: Vec<JetStream>, request: [u8], machine: Machine, mut j: Json, mut head_only: bool) -> Page needs { std.sys.Fs } fails { BadQuery } {
     if request.len() > REQUEST_MAX { return refuse_page(mut j, "431 Request Header Fields Too Large") }
     let end = std.bytes.find_byte(request, 0, request.len(), '\n')
     if end > 0 && request[end - 1] == '\r' { end -= 1 }
@@ -292,22 +292,16 @@ priv fn Monitor.serve_page(mut m: Monitor, mut b: Broker, request: [u8], machine
         push_index(mut j.out)
         return Page { kind: "text/html; charset=utf-8" }
     }
-    if path == "/healthz" {
-        // There is nothing behind these to be unhealthy.
-        for name in ["js-enabled", "js-enabled-only", "js-server-only", "js-meta-only", "leaf-remotes-connected", "operators-valid", "details"] {
-            let _ = q.flag(name)?
-        }
-        j.out.push_str("{\"status\":\"ok\"}")
-        return Page {}
-    }
+    if path == "/healthz" { return push_health(engine, mut j, q)? }
     if path == "/accountz" && q.text("acc").len() > 0 { fail BadQuery { why: "Account details are not supported" } }
     // Everything that can refuse comes before this.
     let list = if path == "/connz" || path == "/subsz" { read_list(q, path == "/connz")? } else { List {} }
+    let show = if path == "/jsz" { read_show(q)? } else { Show {} }
     j.open('{')
-    if path == "/jsz" { push_jsz(mut j) }
+    if path == "/jsz" { push_usage(engine, mut j, true) }
     j.text("server_id", b.server_id)
     match path {
-        "/varz" => m.push_varz(b, machine, mut j)
+        "/varz" => m.push_varz(b, engine, machine, mut j)
         "/connz" => push_connz(b, machine, mut j, list)
         "/subsz" => push_subsz(mut b, machine, mut j, list)
         _ => {
@@ -326,14 +320,7 @@ priv fn Monitor.serve_page(mut m: Monitor, mut b: Broker, request: [u8], machine
                     j.num("leafnodes", 0)
                     j.raw("leafs", "[]")
                 }
-                "/jsz" => {
-                    j.raw("disabled", "true")
-                    j.key("config")
-                    j.open('{')
-                    for name in ["max_memory", "max_storage"] { j.num(name, 0) }
-                    j.close('}')
-                    for name in ["streams", "consumers", "messages", "bytes", "total"] { j.num(name, 0) }
-                }
+                "/jsz" => push_jsz(mut b, mut engine, machine, mut j, show)
                 _ => {
                     j.key("accounts")
                     j.open('[')
@@ -356,17 +343,223 @@ priv fn push_index(mut out: std.bytes.Bytes) {
     out.push_str("</ul>\n</body>\n</html>\n")
 }
 
-priv fn push_jsz(mut j: Json) {
-    for name in ["memory", "storage", "reserved_memory", "reserved_storage", "accounts", "ha_assets"] { j.num(name, 0) }
+/// What /jsz is asked to show.
+priv struct Show {
+    account: bool = false
+    streams: bool = false
+    consumers: bool = false
+    config: bool = false
+}
+
+priv fn read_show(q: Query) -> Show fails { BadQuery } {
+    for name in ["direct-consumers", "leader-only", "raft", "stream-leader-only"] { let _ = q.flag(name)? }
+    let (offset, limit) = (q.number("offset", true)?, q.number("limit", true)?)
+    let _ = limit
+    let s = Show { consumers: q.flag("consumers")?, config: q.flag("config")? }
+    s.streams = q.flag("streams")? || s.consumers
+    let wanted = q.text("acc")
+    // As in Go: `acc` wins, and an account that does not exist hides nothing but details.
+    s.account = wanted == "$$G" || ((q.flag("accounts")? || (s.streams && wanted.len() == 0)) && offset == 0)
+    s
+}
+
+priv fn usage_of(engine: [JetStream]) -> JetStreamSummary { if engine.len() == 0 { JetStreamSummary {} } else { engine[0].summary() } }
+
+/// Members that Go calls `JetStreamStats`, for the server or for its one account.
+priv fn push_usage(engine: [JetStream], mut j: Json, server: bool) {
+    let u = usage_of(engine)
+    j.num("memory", u.memory)
+    j.num("storage", u.storage)
+    // An account without limits.
+    j.num("reserved_memory", if server { u.reserved_memory } else { UINT64_MAX })
+    j.num("reserved_storage", if server { u.reserved_storage } else { UINT64_MAX })
+    let on = engine.len() > 0
+    j.num("accounts", if server && on { 1 } else { 0 })
+    j.num("ha_assets", 0)
     j.key("api")
     j.open('{')
-    for name in ["level", "total", "errors"] { j.num(name, 0) }
+    j.num("level", if server && on { JS_API_LEVEL } else { 0 })
+    j.num("total", u.api_total)
+    j.num("errors", u.api_errors)
     j.close('}')
+}
+
+/// The settings as Go shows them. -1 for no limit, where Go shows what the machine has.
+priv fn push_engine_config(b: Broker, mut j: Json) {
+    j.key("config")
+    j.open('{')
+    if b.cfg.jetstream is .Some(set) {
+        j.raw("max_memory", if set.max_memory is .Some(n) { "$n" } else { "-1" })
+        j.raw("max_storage", if set.max_file is .Some(n) { "$n" } else { "-1" })
+        j.text("store_dir", std.path.join(set.store_dir, "nats-blood"))
+        j.num("sync_interval", set.sync_interval_ns)
+        if set.sync_always { j.raw("sync_always", "true") }
+        j.raw("strict", "true")
+    } else {
+        j.num("max_memory", 0)
+        j.num("max_storage", 0)
+    }
+    j.close('}')
+}
+
+/// The one limit that Go sets by itself.
+priv fn push_engine_limits(mut j: Json) {
+    j.key("limits")
+    j.open('{')
+    j.num("default_max_consumers", DEFAULT_MAX_CONSUMERS)
+    j.close('}')
+}
+
+priv fn push_jsz(mut b: Broker, mut engine: Vec<JetStream>, machine: Machine, mut j: Json, show: Show) needs { std.sys.Fs } {
+    let on = engine.len() > 0
+    if !on { j.raw("disabled", "true") }
+    push_engine_config(b, mut j)
+    if on { push_engine_limits(mut j) }
+    let u = usage_of(engine)
+    j.num("streams", u.streams)
+    j.num("consumers", u.consumers)
+    j.num("messages", u.messages)
+    j.num("bytes", u.bytes)
+    if on && show.account {
+        j.key("account_details")
+        j.open('[')
+        j.next()
+        j.open('{')
+        j.text("name", "$$G")
+        j.text("id", "$$G")
+        push_usage(engine, mut j, false)
+        let names = if show.streams { engine[0].stream_names() } else { [] }
+        if names.len() > 0 {
+            j.key("stream_detail")
+            j.open('[')
+            for name in names {
+                if j.out.len() >= BODY_MAX { break }
+                j.next()
+                push_indented(mut j, engine[0].stream_detail(name, show.consumers, show.config, mut b, machine.now, machine.wall.ns))
+            }
+            j.close(']')
+        }
+        j.close('}')
+        j.close(']')
+    }
+    j.num("total", if on { 1 } else { 0 })
+}
+
+/// Writes one value of compact JSON in the form of the rest.
+priv fn push_indented(mut j: Json, text: [u8]) {
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        i += 1
+        match c {
+            '{' | '[' => {
+                j.open(c)
+                if i < text.len() && text[i] != '}' && text[i] != ']' { j.next() }
+            }
+            '}' | ']' => j.close(c)
+            ',' => j.next()
+            ':' => {
+                j.out.push_byte(':')
+                j.out.push_byte(' ')
+            }
+            '"' => {
+                let from = i - 1
+                while i < text.len() && text[i] != '"' { i += if text[i] == '\\' { 2 } else { 1 } }
+                i = std.num.min(i + 1, text.len())
+                j.out.push_bytes(text[from..i])
+            }
+            _ => j.out.push_byte(c)
+        }
+    }
+}
+
+/// Something wrong with a part of the server, in Go's words.
+priv struct Illness {
+    kind: str
+    text: str
+    account: str = ""
+    stream: str = ""
+    consumer: str = ""
+}
+
+/// The answer to /healthz: Go's checks, as far as they concern a single server.
+priv fn push_health(engine: [JetStream], mut j: Json, q: Query) -> Page fails { BadQuery } {
+    for name in ["js-meta-only", "leaf-remotes-connected", "operators-valid"] { let _ = q.flag(name)? }
+    let shallow = q.flag("js-enabled")?
+    for name in ["js-enabled-only", "js-server-only"] { if q.flag(name)? { shallow = true } }
+    let details = q.flag("details")?
+    let (account, stream, consumer) = (q.text("account"), q.text("stream"), q.text("consumer"))
+
+    let status = "503 Service Unavailable"
+    let word = "unavailable"
+    let found: Vec<Illness> = []
+    if (account.len() == 0 && stream.len() > 0) || (stream.len() == 0 && consumer.len() > 0) {
+        let (missing, checked) = if account.len() == 0 && stream.len() > 0 { ("account", "stream") } else { ("stream", "consumer") }
+        status = "400 Bad Request"
+        word = "error"
+        found.push(Illness { kind: "BAD_REQUEST", text: "\"$missing\" must not be empty when checking $checked health" })
+    } else if !shallow && engine.len() > 0 {
+        for (name, what) in engine[0].problems() {
+            if (account.len() == 0 || account == "$$G") && (stream.len() == 0 || stream == name) {
+                found.push(Illness { kind: "STREAM", text: "JetStream stream '$$G > $name' $what", account: "$$G", stream: name.clone() })
+            }
+        }
+        if found.len() == 0 {
+            let lost: Option<Illness> = if account.len() > 0 && account != "$$G" {
+                .Some(Illness { kind: "ACCOUNT", text: "JetStream account ${quoted(account)} not found", account: account.clone() })
+            } else if stream.len() > 0 && !engine[0].stream_names().contains(stream) {
+                .Some(Illness { kind: "STREAM", text: "JetStream stream ${quoted(stream)} not found on account ${quoted(account)}", account: account.clone(), stream: stream.clone() })
+            } else if consumer.len() > 0 && !engine[0].has_consumer(stream, consumer) {
+                .Some(Illness {
+                    kind: "CONSUMER"
+                    text: "JetStream consumer ${quoted(consumer)} not found for stream ${quoted(stream)} on account ${quoted(account)}"
+                    account: account.clone()
+                    stream: stream.clone()
+                    consumer: consumer.clone()
+                })
+            } else {
+                .None
+            }
+            if lost is .Some(one) {
+                status = "404 Not Found"
+                found.push(one.clone())
+            }
+        }
+    }
+    if found.len() == 0 {
+        j.out.push_str("{\"status\":\"ok\"}")
+        return Page {}
+    }
+    j.out.push_str("{\"status\":\"${if details { "error" } else { word }}\"")
+    if !details {
+        push_member(mut j.out, "error", found[0].text)
+    } else {
+        j.out.push_str(",\"errors\":[")
+        for i in 0..found.len() {
+            if i > 0 { j.out.push_byte(',') }
+            j.out.push_str("{\"type\":\"${found[i].kind}\"")
+            push_member(mut j.out, "account", found[i].account)
+            push_member(mut j.out, "stream", found[i].stream)
+            push_member(mut j.out, "consumer", found[i].consumer)
+            push_member(mut j.out, "error", found[i].text)
+            j.out.push_byte('}')
+        }
+        j.out.push_byte(']')
+    }
+    j.out.push_byte('}')
+    Page { status }
+}
+
+/// One more member of a compact object, unless it is empty.
+priv fn push_member(mut out: std.bytes.Bytes, name: str, text: str) {
+    if text.len() == 0 { return }
+    out.push_str(",\"$name\":")
+    push_json_text(mut out, text)
 }
 
 priv fn Broker.server_name(b: Broker) -> str { if b.cfg.name.len() > 0 { b.cfg.name.clone() } else { b.server_id.clone() } }
 
-priv fn Monitor.push_varz(m: Monitor, b: Broker, machine: Machine, mut j: Json) {
+priv fn Monitor.push_varz(m: Monitor, b: Broker, engine: [JetStream], machine: Machine, mut j: Json) {
     let started = std.time.format_rfc3339(m.started_wall)
     let total = b.totals.traffic
     j.text("server_name", b.server_name())
@@ -390,6 +583,17 @@ priv fn Monitor.push_varz(m: Monitor, b: Broker, machine: Machine, mut j: Json) 
     j.num("max_connect_line", b.cfg.max_control_line)
     j.num("max_payload", b.cfg.max_payload)
     j.num("max_pending", b.cfg.max_pending)
+    if engine.len() > 0 {
+        j.key("jetstream")
+        j.open('{')
+        push_engine_config(b, mut j)
+        j.key("stats")
+        j.open('{')
+        push_usage(engine, mut j, true)
+        j.close('}')
+        push_engine_limits(mut j)
+        j.close('}')
+    }
     j.raw("tls_timeout", seconds(if b.cfg.tls is .Some(t) { t.timeout_ns } else { (Tls {}).timeout_ns }))
     if m.cert_not_after is .Some(at) { j.text("tls_cert_not_after", std.time.format_rfc3339(at)) }
     j.num("write_deadline", b.cfg.write_deadline_ns)
@@ -669,9 +873,35 @@ priv fn push_matches(b: Broker, mut j: Json, l: List, ids: [u32], mut total: u64
     for i in from..to {
         if j.out.len() >= BODY_MAX { break }
         let id = ids[i].to_u64()
+        // The server's own have no client.
+        if b.subs[id].client == INTERNAL { continue }
         let slot = b.subs[id].client.to_u64()
         j.next()
         push_subscription(mut j, b.subscription_at(slot, b.subs[id].at.to_u64()), b.clients[slot].cid, true)
     }
     total += ids.len()
+}
+
+test "compact JSON is laid out like the rest" {
+    let j = Json { out: std.bytes.Bytes.new() }
+    j.open('{')
+    j.key("a")
+    push_indented(mut j, "{\"x\":[1,-2.5],\"y\":{},\"z\":[],\"t\":\"a\\\"{[,:]}\\\\\",\"n\":null}")
+    j.num("b", 1)
+    j.close('}')
+    assert std.bytes.Bytes.into_str_lossy(j.out) == """
+        {
+          "a": {
+            "x": [
+              1,
+              -2.5
+            ],
+            "y": {},
+            "z": [],
+            "t": "a\\"{[,:]}\\\\",
+            "n": null
+          },
+          "b": 1
+        }
+        """.trim_end()
 }
