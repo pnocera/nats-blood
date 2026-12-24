@@ -25,12 +25,8 @@ func TestStop(t *testing.T) {
 			continue
 		}
 		for _, sig := range natsd.StopSignals {
-			for _, busy := range []bool{false, true} {
-				name := fmt.Sprintf("%s/%v/idle", b.name, sig)
-				if busy {
-					name = fmt.Sprintf("%s/%v/publishing", b.name, sig)
-				}
-				t.Run(name, func(t *testing.T) {
+			for _, state := range []string{"idle", "publishing", "refused clients"} {
+				t.Run(fmt.Sprintf("%s/%v/%s", b.name, sig, state), func(t *testing.T) {
 					t.Parallel()
 					s := startJS(t, b.path, "")
 					confirmed := map[string]uint64{} // the last sequence of each stream
@@ -39,7 +35,7 @@ func TestStop(t *testing.T) {
 						if round > 1 {
 							must(t, s.Restart())
 						}
-						took, err := stopOnce(t, s, sig, busy, confirmed)
+						took, err := stopOnce(t, s, sig, state, confirmed)
 						if err != nil {
 							t.Fatalf("round %d: %v", round, err)
 						}
@@ -55,7 +51,7 @@ func TestStop(t *testing.T) {
 	}
 }
 
-func stopOnce(t *testing.T, s *natsd.Server, sig os.Signal, busy bool, confirmed map[string]uint64) (time.Duration, error) {
+func stopOnce(t *testing.T, s *natsd.Server, sig os.Signal, state string, confirmed map[string]uint64) (time.Duration, error) {
 	t.Helper()
 	ctx, cancel := soon()
 	defer cancel()
@@ -106,11 +102,21 @@ func stopOnce(t *testing.T, s *natsd.Server, sig os.Signal, busy bool, confirmed
 	for i := range 3 {
 		publish(clients[i], i, 5)
 	}
-	if busy {
+	switch state {
+	case "publishing":
 		for i, nc := range clients {
 			publishers.Go(func() { publish(nc, i%3, 0) })
 		}
 		time.Sleep(150 * time.Millisecond)
+	case "refused clients": // they have read why, and do not close: the Blood server waits for that
+		for range 20 {
+			c := dialRaw(t, s)
+			c.line(t)
+			fmt.Fprint(c, connect(quietOpts)+"NONSENSE\r\n")
+			if l := c.line(t); l != "-ERR 'Unknown Protocol Operation'\r\n" {
+				t.Errorf("%q instead of a refusal", l)
+			}
+		}
 	}
 	begin := time.Now()
 	err = s.End(sig)

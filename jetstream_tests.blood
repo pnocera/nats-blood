@@ -3158,3 +3158,112 @@ test "a delete that was not confirmed: what the next start shows stays so" {
         } } }
     }
 }
+
+/// The loop of the server with a disk that stands still: it does a job only when the engine waits for one.
+priv struct Stuck { jobs: Vec<DiskJob> = [], waited: u64 = 0 }
+
+/// Bytes that wait for the disk, added up anew. A broken store waits for nothing any more.
+priv fn JsRig.really_behind(r: JsRig) -> u64 {
+    let sum: u64 = 0
+    for i in 0..r.js[0].streams.len_linear() { if !r.js[0].streams[i].store.broken() { sum += r.js[0].streams[i].store.behind() } }
+    sum
+}
+
+priv fn JsRig.stuck_turns(mut r: JsRig, mut d: Stuck, most: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    loop {
+        let more = r.js[0].turn(mut r.b, r.now, r.wall)
+        r.b.queued = 0
+        loop {
+            for job in r.js[0].take_jobs() { d.jobs.push(job.clone()) }
+            if !r.js[0].is_far_behind() { break }
+            d.waited += 1
+            r.stuck_job(mut d, false)
+        }
+        // The head of a new stream counts once something comes behind it.
+        let (counted, all) = (r.js[0].behind, r.really_behind())
+        let good = counted <= all && all - counted <= 8 * 112 && counted <= most
+        if !good { std.sys.Stdio.eprintln("counted $counted, waiting $all, at most $most, store jobs ${r.js[0].store_jobs.len()}") }
+        assert good
+        if !more { return }
+    }
+}
+
+/// The disk does its next job, or fails at the first step if that is one of a store.
+priv fn JsRig.stuck_job(mut r: JsRig, mut d: Stuck, fails_now: bool) needs { std.sys.Fs } {
+    let job = d.jobs.remove(0) catch { _ => return }
+    let of_store = false
+    for x in r.js[0].store_jobs { if x.0 == job.ticket { of_store = true } }
+    if fails_now && of_store && job.steps.len() > 0 {
+        r.js[0].job_done(DiskDone { ticket: job.ticket, steps: 0, error: .Some(DiskError { path: path_of_step(job.steps[0]), kind: .Other { code: std.os.EIO }, began: true }) })
+    } else { r.js[0].job_done(run_job(job)) }
+}
+
+priv fn short_stream(n: u64) -> str { "{\"name\":\"T$n\",\"subjects\":[\"t$n.*\"],\"max_msgs\":30}" }
+
+priv fn JsRig.stuck_say(mut r: JsRig, mut d: Stuck, most: u64, text: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    r.b.clients[r.c].rx.push_str(text)
+    while r.b.process(r.c, r.now) { r.stuck_turns(mut d, most) }
+    r.stuck_turns(mut d, most)
+    r.take(r.c)
+}
+
+test "what waits for the disk in all streams together has a limit, and nothing of it stays counted" {
+    provide { std.sim.SimDisk, std.sys.Random.Live, std.sys.SystemStdio } {
+        let (waited, broken) = (0u64, 0u64)
+        for seed in 0..60 {
+            let dice = std.rand.seeded(seed)
+            let _ = std.sim.Disk.run(.Reset)?
+            provide { std.sys.SimFs } {
+                let r = boot(JetStreamSettings { store_dir: "/s", sync_always: seed % 5 == 4 }, WALL)?
+                defer JsRig.close(move r)
+                r.apart()
+                let limit: u64 = 40_000
+                r.js[0].behind_most = limit
+                // One turn adds a message of 1,000 bytes to one stream.
+                let most = limit + 3_000
+                let d = Stuck {}
+                for n in 0..8 { expect_has(r.ask("$$JS.API.STREAM.CREATE.T$n", short_stream(n)), "\"did_create\":true") }
+                for n in 0..8 { expect_has(r.ask("$$JS.API.CONSUMER.CREATE.T$n.C", "{\"stream_name\":\"T$n\",\"config\":{\"durable_name\":\"C\",\"ack_policy\":\"explicit\"}}"), "\"config\"") }
+                let body = "x".repeat(1_000)
+                for step in 0..400 {
+                    let n = dice.below(8)
+                    match dice.below(40) {
+                        0 => { r.stuck_job(mut d, seed % 3 == 1) }
+                        1 => { r.stuck_job(mut d, false) }
+                        2 => { let _ = r.stuck_say(mut d, most, "PUB $$JS.API.STREAM.DELETE.T$n _INBOX.x 0\r\n\r\n") }
+                        3 => { let _ = r.stuck_say(mut d, most, "PUB $$JS.API.STREAM.CREATE.T$n _INBOX.x ${short_stream(n).len()}\r\n${short_stream(n)}\r\n") }
+                        4 => { let _ = r.stuck_say(mut d, most, "PUB $$JS.API.STREAM.PURGE.T$n _INBOX.x 0\r\n\r\n") }
+                        5 => {
+                            // The syncs that are due by the clock come in between.
+                            r.now += 200 * SECOND
+                            r.wall += 200 * SECOND.to_i64()
+                        }
+                        6 => { let _ = r.stuck_say(mut d, most, "PUB $$JS.API.CONSUMER.MSG.NEXT.T$n.C _INBOX.x 0\r\n\r\n") }
+                        _ => { let _ = r.stuck_say(mut d, most, "PUB t$n.a _INBOX.x 1000\r\n$body\r\n") }
+                    }
+                    r.stuck_turns(mut d, most)
+                }
+                waited += d.waited
+                for i in 0..r.js[0].streams.len_linear() { if r.js[0].streams[i].store.broken() { broken += 1 } }
+                // The disk goes again: nothing is left, and every stream works, broken ones once they are made anew.
+                for _ in 0..4 {
+                    while d.jobs.len() > 0 {
+                        r.stuck_job(mut d, false)
+                        r.stuck_turns(mut d, most)
+                    }
+                    r.now += 200 * SECOND
+                    r.wall += 200 * SECOND.to_i64()
+                    r.stuck_turns(mut d, most)
+                }
+                assert r.js[0].behind == 0 && r.js[0].store_jobs.len() == 0 && !r.js[0].is_far_behind()
+                for n in 0..8 {
+                    if r.ask("t$n.a", "m").contains("\"seq\":") { continue }
+                    let _ = r.ask("$$JS.API.STREAM.DELETE.T$n", "")
+                    expect_has(r.ask("$$JS.API.STREAM.CREATE.T$n", short_stream(n)), "\"did_create\":true")
+                    expect_has(r.ask("t$n.a", "m"), "\"seq\":1")
+                }
+            }
+        }
+        assert waited > 100 && broken > 20
+    }
+}

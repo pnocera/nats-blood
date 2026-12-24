@@ -291,6 +291,7 @@ pub linear struct JetStream {
     /// Tags of consumers to sync once a job of their stream's store has done most of the work.
     after_store: Vec<u64> = []
     behind: u64 = 0
+    behind_most: u64 = BEHIND_MOST
     its_turn: bool = false
     jobs: Vec<GetJob> = []
     /// `(time, tag)`; one that no longer counts is dropped when it comes up.
@@ -863,6 +864,7 @@ pub fn JetStream.job_done(mut js: JetStream, move done: DiskDone) needs { std.sy
             }
         }
         for tag in std.mem.take(mut js.after_store) { js.syncing.push(tag) }
+        js.keep_limit()
         return
     }
     for n in 0..js.under_way.len() {
@@ -876,6 +878,20 @@ pub fn JetStream.job_done(mut js: JetStream, move done: DiskDone) needs { std.sy
 
 /// Has done what the store of stream `i` wants from the disk: it goes on without waiting for that.
 priv fn JetStream.keep_store(mut js: JetStream, i: u64) needs { std.sys.Fs } {
+    js.start_store(i)
+    js.keep_limit()
+}
+
+/// Above the limit something has to be under way: many streams may each have too little for a job.
+priv fn JetStream.keep_limit(mut js: JetStream) needs { std.sys.Fs } {
+    if js.behind <= js.behind_most || js.store_jobs.len() > 0 { return }
+    for n in 0..js.streams.len_linear() {
+        js.streams[n].store.want_sync()
+        js.start_store(n)
+    }
+}
+
+priv fn JetStream.start_store(mut js: JetStream, i: u64) needs { std.sys.Fs } {
     while js.streams[i].store.take_job(js.tickets + 1) is .Some(job) {
         js.tickets += 1
         if js.apart {
@@ -885,13 +901,18 @@ priv fn JetStream.keep_store(mut js: JetStream, i: u64) needs { std.sys.Fs } {
         }
         js.streams[i].store.job_done(run_job(job))
     }
-    let behind = js.streams[i].store.behind()
+    js.count_behind(i)
+}
+
+/// Keeps `behind` up to date for stream `i`. A broken store brings nothing to the disk any more.
+priv fn JetStream.count_behind(mut js: JetStream, i: u64) {
+    let behind = if js.streams[i].store.broken() { 0 } else { js.streams[i].store.behind() }
     js.behind = js.behind + behind - js.streams[i].behind
     js.streams[i].behind = behind
 }
 
 /// Whether the jobs under way have to end first: the disk does not keep up with what comes in.
-pub fn JetStream.is_far_behind(js: JetStream) -> bool { js.behind > BEHIND_MOST && js.store_jobs.len() > 0 }
+pub fn JetStream.is_far_behind(js: JetStream) -> bool { js.behind > js.behind_most && js.store_jobs.len() > 0 }
 
 /// Whether the request handled now comes back with the result of its job.
 priv fn JetStream.is_again(js: JetStream) -> bool { js.current is .Some(_) }
@@ -2515,8 +2536,10 @@ priv fn JetStream.commit_consumer(mut js: JetStream, k: u64, sync: bool) needs {
             js.fail_batch(i, e)
             js.cons[k].rewrite = true
             js.cons[k].failed = js.streams[i].failed.clone()
+            js.count_behind(i)
             return
         }
+        js.count_behind(i)
     }
     let done = try {
         if js.cons[k].rewrite || js.cons[k].journal[0].size() > JOURNAL_MOST {
