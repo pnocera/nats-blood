@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,7 +27,37 @@ type Server struct {
 
 	cmd    *exec.Cmd
 	exited chan struct{}
+	over   bool // the end of this process is known, and reported if it was not the right one
 	log    tail
+}
+
+// Every process must live until Kill, Stop or End, and end as they want. ill lists those that did not.
+var ill struct {
+	sync.Mutex
+	list []string
+}
+
+// Ill returns a line for each server that ended in another way than it should.
+func Ill() []string {
+	ill.Lock()
+	defer ill.Unlock()
+	return slices.Clone(ill.list)
+}
+
+// ended notes the end of the process, the wrong one unless `right`.
+func (s *Server) ended(right bool, what string) error {
+	if s.over {
+		return nil
+	}
+	s.over = true
+	if right {
+		return nil
+	}
+	line := fmt.Sprintf("%s %s: %v", s.Path, what, s.cmd.ProcessState)
+	ill.Lock()
+	ill.list = append(ill.list, line)
+	ill.Unlock()
+	return fmt.Errorf("%s\n%s", line, s.Log())
 }
 
 var (
@@ -48,7 +79,7 @@ func portRange() (int, int) {
 
 // takePort waits for a free port when the whole range is busy.
 func takePort() (int, error) {
-	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+	for deadline := time.Now().Add(2 * time.Minute); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
 		if p := findPort(); p != 0 {
 			return p, nil
 		}
@@ -109,6 +140,9 @@ func (s *Server) Restart() error {
 	if err := onlyLoopback(s.Args); err != nil {
 		return err
 	}
+	if s.cmd != nil {
+		s.ended(false, "ended by itself")
+	}
 	cmd := exec.Command(s.Path, append([]string{"-a", "127.0.0.1", "-p", strconv.Itoa(s.Port)}, s.Args...)...)
 	cmd.Stdout, cmd.Stderr = &s.log, &s.log
 	prepare(cmd)
@@ -117,13 +151,14 @@ func (s *Server) Restart() error {
 	}
 	adopt(cmd)
 	exited := make(chan struct{})
-	s.cmd, s.exited = cmd, exited
+	s.cmd, s.exited, s.over = cmd, exited, false
 	go func() {
 		cmd.Wait()
 		close(exited)
 	}()
 	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 		if s.Dead() {
+			s.over = true
 			return fmt.Errorf("%s exited at start: %v\n%s", s.Path, cmd.ProcessState, s.Log())
 		}
 		if answers(s.Addr()) {
@@ -183,16 +218,39 @@ func (s *Server) Dead() bool {
 	}
 }
 
-// Kill ends the process and keeps the port for Restart.
-func (s *Server) Kill() {
+// MayEnd says that the process may end by itself from now on, or has done so, and that it is no news.
+func (s *Server) MayEnd() { s.over = true }
+
+// Kill ends the process and keeps the port for Restart. The error tells that it had ended before.
+func (s *Server) Kill() error {
+	before := s.Dead()
 	s.cmd.Process.Kill()
 	<-s.exited
+	return s.ended(!before && killed(s.cmd.ProcessState), "ended by itself")
 }
 
-// Stop ends the process and gives the port back.
-func (s *Server) Stop() {
-	s.Kill()
-	freePort(s.Port)
+// Stop kills the process and gives the port back.
+func (s *Server) Stop() error {
+	defer freePort(s.Port)
+	return s.Kill()
+}
+
+// End asks the process to stop, with one of StopSignals, and wants the exit status 0.
+func (s *Server) End(sig os.Signal) error {
+	if s.Dead() {
+		return s.ended(false, "ended by itself")
+	}
+	if err := interrupt(s.cmd, sig); err != nil {
+		return err
+	}
+	select {
+	case <-s.exited:
+		return s.ended(s.cmd.ProcessState.Success(), fmt.Sprintf("did not stop as it should after %q", sig))
+	case <-time.After(15 * time.Second):
+		log := s.Log()
+		s.Kill()
+		return fmt.Errorf("%s does not stop after %q\n%s", s.Path, sig, log)
+	}
 }
 
 type tail struct {
@@ -230,13 +288,5 @@ func answersTLS(addr string) bool {
 
 // Bounce stops the process the way an operator does, and starts it again on the same port.
 func (s *Server) Bounce() error {
-	if err := interrupt(s.cmd); err != nil {
-		return err
-	}
-	select {
-	case <-s.exited:
-	case <-time.After(15 * time.Second):
-		return errors.New(s.Path + " does not stop when asked to\n" + s.Log())
-	}
-	return s.Restart()
+	return errors.Join(s.End(StopSignals[0]), s.Restart())
 }

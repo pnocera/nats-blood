@@ -122,6 +122,19 @@ pub fn Journal.open(path: str, mut records: Vec<Vec<u8>>) -> Journal needs { std
     j
 }
 
+/// What a new journal at `path` that holds `records` consists of, for a file that `open` then finds.
+pub fn journal_file(path: str, records: Vec<Vec<u8>>) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let salt = std.hash.wyhash(path, std.sys.Fs.temp_seed(path).1).to_u32()
+    let out = journal_head(salt)
+    for record in records {
+        let at = begin_record(mut out)
+        out.push_byte(DATA)
+        out.push_bytes(record.view_of())
+        seal_record(mut out, at, salt)
+    }
+    out
+}
+
 /// Opens the file and reads it.
 priv fn Journal.reopen(mut j: Journal, mut content: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(j.path, .ReadWrite)?
@@ -236,7 +249,7 @@ pub fn Journal.rewrite(mut j: Journal, snapshot: [u8], sync: bool) needs { std.s
     content.push_bytes(snapshot)
     seal_record(mut content, at, j.salt)
     let temp = "${j.path}.tmp"
-    let made = try create_file(temp, content)
+    let made = try create_file(temp, content, true)
     match move made {
         .Ok(fd) => { close_file(.Some(move fd)) }
         .Err(e) => {
@@ -283,11 +296,11 @@ priv fn Journal.sync_name(mut j: Journal) needs { std.sys.Fs } fails { std.sys.I
 }
 
 /// A new file with `content`, on the disk but for its name.
-pub fn create_file(path: str, content: std.bytes.Bytes) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn create_file(path: str, content: std.bytes.Bytes, sync: bool) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
     let done = try {
         let _ = std.sys.Fs.write_at(fd, 0, content)?
-        std.sys.Fs.sync(fd, .Stable)?
+        if sync { std.sys.Fs.sync(fd, .Stable)? }
     }
     if done is .Err(e) {
         close_file(.Some(move fd))

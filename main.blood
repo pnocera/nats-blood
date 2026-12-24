@@ -272,6 +272,7 @@ priv fn open_engine(j: JetStreamSettings, mut b: Broker, log: Log) -> Option<Jet
     log.line("INF", "  Max Storage:     ${size_text(j.max_file)}")
     log.line("INF", "  Store Directory: \"${std.path.join(j.store_dir, "nats-blood")}\"")
     let notices: Vec<str> = []
+    wait_for_store(j, 10 * SECOND)
     let opened = JetStream.open(j, mut b, start, std.sys.Clock.wall().ns, mut notices)
     for notice in notices { log.line("WRN", notice) }
     match move opened {
@@ -294,7 +295,7 @@ priv fn write_pid(path: str) needs { std.sys.Fs, std.sys.Process } fails { std.s
 }
 
 priv fn serve(move cfg: Config, config_file: str, warnings: Vec<str>) -> u8
-    needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Fs, std.os.Libc }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Fs, std.os.Libc, std.tasks.Tasks }
 {
     let log = Log.open(cfg.log_file, cfg.debug) catch {
         e => {
@@ -384,7 +385,9 @@ priv fn serve(move cfg: Config, config_file: str, warnings: Vec<str>) -> u8
             log.line("WRN", "No authentication is configured: anyone who can reach $at can publish and subscribe")
         }
         log.line("INF", "Server is ready")
-        server.run(mut broker, log)?
+        let signals = stop_signals()?
+        defer { let _ = try std.sys.Signals.close(move signals) }
+        if broker.cfg.jetstream is .Some(_) { run_with_disk(mut server, mut broker, signals, log)? } else { server.run(mut broker, signals, log)? }
         log.line("INF", "Server Exiting..")
         0
     } catch {
@@ -398,6 +401,29 @@ priv fn serve(move cfg: Config, config_file: str, warnings: Vec<str>) -> u8
         }
     }
     if failed { 1 } else { code }
+}
+
+/// Serves with a thread beside the loop that does what may take long on the disk.
+priv fn run_with_disk(mut server: Server, mut broker: Broker, signals: std.sys.SignalWatcher, log: Log)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Fs, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let waker = server.waker()?
+    defer waker.release()
+    let jobs = std.sync.Channel.new<DiskJob>(0)
+    defer jobs.release()
+    let results = std.sync.Channel.new<DiskDone>(0)
+    defer results.release()
+    let ran: Result<(), std.sys.IoError> = scope {
+        let t = fork { serve_disk(jobs, results, waker) }
+        server.use_disk(Disk.over(jobs, results))
+        let ran = try server.run(mut broker, signals, log)
+        // The thread ends when its `Disk` is closed.
+        server.leave_disk()
+        let _ = t.join()
+        ran
+    }
+    ran?
 }
 
 priv fn complain(problems: Vec<str>) -> u8 needs { std.sys.Stdio } {
@@ -453,7 +479,7 @@ pub fn main() -> u8
         std.sys.Stdio.eprintln("nats-blood: configuration file ${opts.config} is valid")
         return 0
     }
-    serve(move cfg, opts.config, warnings)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } { serve(move cfg, opts.config, warnings) }
 }
 
 test "flags take one dash or two, and a value after a space or an equals sign" {

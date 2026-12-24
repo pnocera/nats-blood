@@ -1,6 +1,7 @@
 package natsd
 
 import (
+	"os"
 	"os/exec"
 	"sync"
 	"syscall"
@@ -26,8 +27,14 @@ func prepare(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_PROCESS_GROUP}
 }
 
+// StopSignals are the ways to ask for a clean stop.
+var StopSignals = []os.Signal{os.Interrupt}
+
+// killed knows the exit status that Process.Kill gives.
+func killed(s *os.ProcessState) bool { return s.ExitCode() == 1 }
+
 // interrupt sends Ctrl+Break, the only signal that reaches one process alone.
-func interrupt(cmd *exec.Cmd) error {
+func interrupt(cmd *exec.Cmd, _ os.Signal) error {
 	return windows.GenerateConsoleCtrlEvent(windows.CTRL_BREAK_EVENT, uint32(cmd.Process.Pid))
 }
 

@@ -139,7 +139,7 @@ func survive(t, group *testing.T, sc *wire.JSScenario, ref, got **natsd.Server, 
 		if *s == nil {
 			started, err := natsd.Start(path, "-js", "-sd", group.TempDir(), "-c", configFile(group, "server_name: one\n"))
 			must(t, err)
-			group.Cleanup(started.Stop)
+			group.Cleanup(func() { started.Stop() }) // TestMain tells if it ended before
 			*s = started
 		}
 		tr, err := wire.RunJS(jsServer(*s, sc.ID), sc, 2*quiet, like)
@@ -152,6 +152,7 @@ func survive(t, group *testing.T, sc *wire.JSScenario, ref, got **natsd.Server, 
 		}
 		if err != nil {
 			err = fmt.Errorf("%w\n%s", err, (*s).Log())
+			(*s).MayEnd() // the caller judges
 			(*s).Kill()
 			*s = nil
 		}

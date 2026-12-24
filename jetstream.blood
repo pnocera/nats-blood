@@ -1,6 +1,18 @@
 /// JetStream on one server: streams, publishing into them, the `$JS.API`, and consumers put to work.
 /// The caller runs `turn` whenever the broker's inbox holds something or a timer is due. Nothing is
 /// confirmed to a client before the data behind it is written.
+///
+/// With `apart` the slow work on files is done elsewhere: `take_jobs` gives out plain steps, `job_done`
+/// takes the results, and all state stays here. A request that needs such work stays first in the lane
+/// of its client, and is handled again when the result is there. Meanwhile:
+/// - One request at a time has work under way for a stream. Later ones that may change the stream or its
+///   consumers wait for it, first come first served, and so do creates and updates whose subjects or
+///   reservations could collide. Only removals of idle consumers go together: they never meet.
+/// - Others see the state of before: a stream or consumer is there once it is confirmed, and gone once
+///   its settings file is. Until then a stream that is being deleted takes messages, and they go with it.
+/// - A client's requests and publishes are handled in the order it sent them. A pull, an ack or an answer
+///   about flow control goes ahead of those that are certainly about other streams, as in Go.
+/// - When a step fails, those before it are undone, and the request fails as if it had never been made.
 namespace nats
 
 priv const API: str = "$$JS.API."
@@ -68,6 +80,9 @@ priv linear struct Stream {
     purged: Vec<str> = []
     /// A consumer could not be recovered, so retention keeps every message.
     hold: bool = false
+    /// Found at the start: the names of its settings and consumers may not be on the disk, for whoever
+    /// wrote them may have been killed before the sync.
+    names_unsure: bool = false
     write_told: Told = Told {}
     /// One of its consumers may be `behind`.
     unready: bool = false
@@ -86,8 +101,9 @@ priv linear struct Stream {
     /// The last warning of its store, and when it was passed on.
     told: str = ""
     told_at: u64 = 0
-    /// Bytes counted in `JetStream.used`.
+    /// Bytes counted in `JetStream.used`, and in `JetStream.behind`.
     counted: u64
+    behind: u64 = 0
     /// The last write error, empty once a write succeeds again.
     failed: str
 }
@@ -142,6 +158,8 @@ priv const NO_STREAM: u32 = std.u32.MAX
 priv struct Taken {
     m: Inbound
     at: u64
+    /// In a lane: the stream it is about, "" if that may be any.
+    about: str = ""
 }
 
 /// What a client sent from its first request on that may have to wait for the disk. Others are served
@@ -159,7 +177,38 @@ priv struct Lane {
     /// The last turn that brought something, and the arrival time for what a turn brings.
     seen_at: u64
     stamp: u64
+    /// Its first request waits for this job, with `BLOCKED` for any request with a job to end after
+    /// the `blocked_at`th, with `QUEUED` until its turn has come in `JetStream.waiting`.
+    ticket: u64 = 0
+    blocked_at: u64 = 0
+    its_turn: bool = false
+    /// How many of `items` are about a stream, by its name, and under "" about any.
+    about: std.SecureMap<Vec<u8>, u64>
 }
+
+/// A request that waits for a job of its own. When that is done the request is handled again from its
+/// start, with the result. Until then nothing it asked for can be seen.
+priv struct UnderWay {
+    ticket: u64
+    /// No other request that may change this stream is handled meanwhile.
+    stream: str
+    /// Settings to come, which those of others must not collide with.
+    cfg: Option<StreamConfig> = .None
+    /// The wall clock when the request was first handled.
+    wall: i64
+    /// The first records of a new consumer, and the name it got.
+    records: Vec<Vec<u8>> = []
+    name: str = ""
+    /// Set for a job that takes back what an earlier one did: the answer then.
+    refuse: Option<ApiError> = .None
+    /// For the removal of an idle consumer, which no client waits for: its tag, with `FOR_IDLE`.
+    own: u64 = 0
+    done: Option<DiskDone> = .None
+}
+
+priv const BLOCKED: u64 = std.u64.MAX
+priv const QUEUED: u64 = std.u64.MAX - 1
+priv const BEHIND_MOST: u64 = 268_435_456
 
 /// Bytes in one lane that make the server stop reading from its client, and bytes in all lanes from
 /// which on nobody gets a new one.
@@ -224,6 +273,25 @@ pub linear struct JetStream {
     /// Lanes that are `paused`, and when to look at those again that are empty.
     lanes_paused: u64 = 0
     lanes_at: u64 = NEVER
+    /// Whether somebody takes the jobs from `outbox` and calls `job_done`. If not they are done at once.
+    pub apart: bool = false
+    outbox: Vec<DiskJob> = []
+    tickets: u64 = 0
+    under_way: Vec<UnderWay> = []
+    /// The request being handled again, and the ticket that the one being handled now has to wait for.
+    current: Option<UnderWay> = .None
+    parked: u64 = 0
+    ended: u64 = 0
+    /// Streams with a request under way, and the clients whose next request waits for that, first come
+    /// first served. `its_turn` is that of the lane handled now.
+    waiting: Vec<(str, u64)> = []
+    /// The jobs of stores under way, with the slots of their streams, and the bytes of all stores that
+    /// may not be on the disk.
+    store_jobs: Vec<(u64, u32)> = []
+    /// Tags of consumers to sync once a job of their stream's store has done most of the work.
+    after_store: Vec<u64> = []
+    behind: u64 = 0
+    its_turn: bool = false
     jobs: Vec<GetJob> = []
     /// `(time, tag)`; one that no longer counts is dropped when it comes up.
     timers: std.BinaryHeap<std.Reverse<(u64, u64)>>
@@ -243,6 +311,8 @@ pub linear struct JetStream {
     interest_seen: u64 = 0
     /// Tags of what is written but maybe not on the disk yet, and of what is being brought there.
     unsynced: Vec<u64> = []
+    /// Settings files of refused requests that could not be removed.
+    leftovers: Vec<str> = []
     syncing: Vec<u64> = []
     sync_set: bool = false
     warnings: Vec<str> = []
@@ -288,6 +358,24 @@ priv fn safe_name(name: str) -> str {
     std.bytes.Bytes.into_str_lossy(move short)
 }
 
+/// Waits while another server has the store, for `most` at the longest. On Windows a server that was
+/// killed keeps its lock until the sync it was in is over.
+pub fn wait_for_store(settings: JetStreamSettings, most: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let path = std.path.join(std.path.join(settings.store_dir, "nats-blood"), "lock")
+    let end = plus(std.sys.Clock.now(), most)
+    loop {
+        let fd = match move (try std.sys.Fs.open(path, .ReadWrite)) {
+            .Ok(fd) => fd
+            .Err(_) => return
+        }
+        let taken = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+        let _ = try std.sys.Fs.close(move fd)
+        let .Err(e) = taken else { return }
+        if !(e.kind is .WouldBlock) || std.sys.Clock.now() >= end { return }
+        std.time.sleep(std.time.Duration { ns: 50_000_000 })
+    }
+}
+
 /// Opens the store below `settings.store_dir`, recovers every stream and subscribes. The error is
 /// a text for the log.
 pub fn JetStream.open(settings: JetStreamSettings, mut b: Broker, now: u64, wall: i64, mut warnings: Vec<str>) -> Result<JetStream, str>
@@ -298,7 +386,15 @@ pub fn JetStream.open(settings: JetStreamSettings, mut b: Broker, now: u64, wall
     let bytes = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => return .Err("cannot open JetStream: no random source") }
     for x in bytes { seed = (seed << 8) | x.to_u64() }
     let streams_dir = std.path.join(dir, "streams")
-    try { make_folders(streams_dir)? } catch {
+    try {
+        make_folders(streams_dir)?
+        // Whoever made them may have been killed before the sync.
+        sync_dir(streams_dir)?
+        sync_dir(settings.store_dir)?
+        // This one may belong to somebody else, and be closed to this server.
+        let above = (try std.path.parent(settings.store_dir)).ok() ?? "."
+        let _ = try sync_dir(if above.len() == 0 { "." } else { above })
+    } catch {
         std.sys.IoError { kind, path } => return .Err("cannot create the JetStream folder $dir: ${kind.message()}")
     }
     let lock = match move (try std.sys.Fs.open(std.path.join(dir, "lock"), .ReadWriteCreate)) {
@@ -397,6 +493,8 @@ priv fn JetStream.recover(mut js: JetStream, dir: str, mut b: Broker, now: u64, 
         let file = std.path.join(path, "stream.json")
         let present = std.sys.Fs.exists(file) ?? true
         if !present {
+            // That the settings are gone must be on the disk before clients see it.
+            let _ = try sync_dir(path)
             if (try std.sys.Fs.remove_tree(path)) is .Err(e) { warnings.push("cannot remove the rest of a deleted stream, $path: ${e.kind.message()}") }
             continue
         }
@@ -426,6 +524,7 @@ priv fn JetStream.recover_stream(mut js: JetStream, path: str, file: str, mut b:
     }
     for w in store.take_warnings() { warnings.push("stream ${cfg.name}: $w") }
     js.adopt(move cfg, since, path, move store, mut b, now, wall)
+    js.streams[js.streams.len_linear() - 1].names_unsure = true
     js.recover_consumers(js.streams.len_linear() - 1, mut b, now, wall, mut warnings)
 }
 
@@ -526,6 +625,7 @@ pub fn JetStream.turn(mut js: JetStream, mut b: Broker, now: u64, wall: i64) -> 
         js.sort_in(move t, mut b, now, wall)
     }
     for m in move inbox { js.sort_in(Taken { m, at: now }, mut b, now, wall) }
+    js.finish_own(mut b, now)
     js.run_lanes(mut b, now, wall)
     js.tidy_lanes(whole, now)
     js.run_timers(mut b, now, wall)
@@ -560,7 +660,10 @@ priv fn cost(m: Inbound) -> u64 { m.subject.len() + m.reply.len() + m.header.len
 
 /// Handles what came in at once, unless its client has a lane, or gets one with this.
 priv fn JetStream.sort_in(mut js: JetStream, move t: Taken, mut b: Broker, now: u64, wall: i64) needs { std.sys.Fs } {
-    if js.lanes.len() > 0 && js.lane_of.get_cloned(t.m.cid) is .Some(n) { return js.queue_up(n, move t, now) }
+    if js.lanes.len() > 0 && js.lane_of.get_cloned(t.m.cid) is .Some(n) {
+        if js.answer_bytes >= FLUSH_AT || !js.goes_ahead(n, t.m) { return js.queue_up(n, move t, now) }
+        return js.handle(t.m, mut b, now, wall)
+    }
     if js.answer_bytes >= FLUSH_AT {
         // It counts as input still, so that clients cannot send without end meanwhile.
         b.inbox_bytes += cost(t.m)
@@ -572,7 +675,7 @@ priv fn JetStream.sort_in(mut js: JetStream, move t: Taken, mut b: Broker, now: 
         if js.lanes_bytes >= LANES_MOST { return js.api(t.m, true, mut b, now, wall) }
         let n = js.lanes.len()
         js.lane_of.insert(t.m.cid, n)
-        js.lanes.push(Lane { cid: t.m.cid, items: std.VecDeque.new(), seen_at: now, stamp: now })
+        js.lanes.push(Lane { cid: t.m.cid, items: std.VecDeque.new(), seen_at: now, stamp: now, about: std.SecureMap.with_key(js.key) })
         return js.queue_up(n, move t, now)
     }
     js.handle(t.m, mut b, now, wall)
@@ -587,6 +690,37 @@ priv fn JetStream.handle(mut js: JetStream, m: Inbound, mut b: Broker, now: u64,
     }
 }
 
+/// Whether something for a consumer need not wait in lane `n`: nothing there is about the same stream.
+/// In Go, too, it passes the requests to the API that its client sent before.
+priv fn JetStream.goes_ahead(js: JetStream, n: u64, m: Inbound) -> bool {
+    let .Some(k) = js.sign_for(m) else { return false }
+    js.lanes[n].about.index_of_slice_opt("").is_none() && js.lanes[n].about.index_of_slice_opt(js.cons[k].c.stream).is_none()
+}
+
+/// The stream that something taken in is about, or "" when that is not certain.
+priv fn JetStream.about(js: JetStream, m: Inbound) -> str {
+    match m.tag & 0xFF {
+        FOR_API => {
+            let t = std.text.from_utf8_lossy(m.subject.view_of()).split(".")
+            let .Some(call) = read_call(t) else { return "" }
+            if call.from < t.len() { t[call.from].clone() } else { "" }
+        }
+        FOR_NEXT | FOR_ACK | FOR_ACK_NEW | FOR_FLOW => if js.stream_of(m.tag) is .Some(k) { js.cons[k].c.stream.clone() } else { "" }
+        _ => if js.stream_of(m.tag) is .Some(i) { js.streams[i].cfg.name.clone() } else { "" }
+    }
+}
+
+priv fn Lane.note(mut one: Lane, name: str) {
+    let count = if one.about.index_of_slice_opt(name) is .Some(at) { one.about.values_view()[at] } else { 0 }
+    one.about.insert(std.bytes.of_str(name), count + 1)
+}
+
+priv fn Lane.forget(mut one: Lane, name: str) {
+    let .Some(at) = one.about.index_of_slice_opt(name) else { return }
+    let count = one.about.values_view()[at]
+    if count > 1 { one.about.insert(std.bytes.of_str(name), count - 1) } else { let _ = one.about.remove(std.bytes.of_str(name)) }
+}
+
 priv fn JetStream.queue_up(mut js: JetStream, n: u64, move t: Taken, now: u64) {
     if js.lanes[n].seen_at != now {
         // After a pause this may have waited in the connection since the turn that brought the last.
@@ -599,6 +733,8 @@ priv fn JetStream.queue_up(mut js: JetStream, n: u64, move t: Taken, now: u64) {
     js.lanes_bytes += size
     if js.is_full(n) { js.pause_lane(n, now) }
     js.note_sign(t)
+    t.about = js.about(t.m)
+    js.lanes[n].note(t.about)
     js.lanes[n].items.push_back(move t)
 }
 
@@ -647,7 +783,7 @@ priv fn JetStream.tidy_lanes(mut js: JetStream, whole: bool, now: u64) {
             if js.lanes[n].paused { js.lanes_at = std.num.min(js.lanes_at, std.num.max(rest, now + 1_000_000)) }
         }
         if !js.lanes[n].items.is_empty() {
-            js.lanes_at = now
+            if !js.is_held(n) { js.lanes_at = now }
         } else if !js.lanes[n].paused {
             let _ = js.lane_of.remove(js.lanes[n].cid)
             let last = js.lanes.len() - 1
@@ -661,6 +797,11 @@ priv fn JetStream.tidy_lanes(mut js: JetStream, whole: bool, now: u64) {
 }
 
 priv fn JetStream.run_lane(mut js: JetStream, n: u64, mut b: Broker, now: u64, wall: i64) needs { std.sys.Fs } {
+    if js.is_held(n) { return }
+    js.current = js.take_under_way(js.lanes[n].ticket)
+    js.lanes[n].ticket = 0
+    js.its_turn = js.lanes[n].its_turn
+    js.lanes[n].its_turn = false
     while js.answer_bytes < FLUSH_AT {
         if js.waited && (if js.lanes[n].items.front() is .Some(t) { may_wait(t.m) } else { true }) { return }
         let .Some(t) = js.lanes[n].items.pop_front() else { return }
@@ -669,6 +810,172 @@ priv fn JetStream.run_lane(mut js: JetStream, n: u64, mut b: Broker, now: u64, w
         js.lanes_bytes -= size
         js.forget_sign(t)
         js.handle(t.m, mut b, now, wall)
+        let held = js.current is .Some(_) || js.its_turn
+        js.current = .None
+        js.its_turn = false
+        if js.parked == 0 {
+            js.lanes[n].forget(t.about)
+            if held { js.let_next(t.about) }
+            continue
+        }
+        js.lanes[n].ticket = js.parked
+        js.lanes[n].blocked_at = js.ended
+        js.lanes[n].its_turn = held && js.parked == BLOCKED
+        js.parked = 0
+        js.lanes[n].bytes += size
+        js.lanes_bytes += size
+        js.lanes[n].items.push_front(move t)
+        return
+    }
+}
+
+// Jobs
+
+/// Whether the first request of lane `n` still has to wait.
+priv fn JetStream.is_held(js: JetStream, n: u64) -> bool {
+    let ticket = js.lanes[n].ticket
+    if ticket == 0 { return false }
+    if ticket == BLOCKED { return js.lanes[n].blocked_at == js.ended }
+    if ticket == QUEUED { return true }
+    for u in js.under_way { if u.ticket == ticket { return u.done.is_none() } }
+    false
+}
+
+priv fn JetStream.take_under_way(mut js: JetStream, ticket: u64) -> Option<UnderWay> {
+    for n in 0..js.under_way.len() { if js.under_way[n].ticket == ticket { return (try js.under_way.swap_remove(n)).ok() } }
+    .None
+}
+
+/// Jobs to run, in this order. `job_done` takes each result, then there is something to do.
+pub fn JetStream.take_jobs(mut js: JetStream) -> Vec<DiskJob> { std.mem.take(mut js.outbox) }
+
+pub fn JetStream.job_done(mut js: JetStream, move done: DiskDone) needs { std.sys.Fs } {
+    for n in 0..js.store_jobs.len() {
+        if js.store_jobs[n].0 != done.ticket { continue }
+        let (_, slot) = js.store_jobs.swap_remove(n) ?? (0, 0)
+        // Its stream may be gone, and the slot taken by another: that store ignores the ticket.
+        if js.slots[slot.to_u64()].live && js.slots[slot.to_u64()].at.to_u64() < js.streams.len_linear() {
+            let i = js.slots[slot.to_u64()].at.to_u64()
+            if js.streams[i].slot == slot {
+                js.streams[i].store.job_done(done)
+                js.hear(i)
+                js.keep_store(i)
+            }
+        }
+        for tag in std.mem.take(mut js.after_store) { js.syncing.push(tag) }
+        return
+    }
+    for n in 0..js.under_way.len() {
+        if js.under_way[n].ticket == done.ticket {
+            js.under_way[n].done = .Some(move done)
+            break
+        }
+    }
+    js.lanes_at = 0
+}
+
+/// Has done what the store of stream `i` wants from the disk: it goes on without waiting for that.
+priv fn JetStream.keep_store(mut js: JetStream, i: u64) needs { std.sys.Fs } {
+    while js.streams[i].store.take_job(js.tickets + 1) is .Some(job) {
+        js.tickets += 1
+        if js.apart {
+            js.store_jobs.push((js.tickets, js.streams[i].slot))
+            js.outbox.push(move job)
+            break
+        }
+        js.streams[i].store.job_done(run_job(job))
+    }
+    let behind = js.streams[i].store.behind()
+    js.behind = js.behind + behind - js.streams[i].behind
+    js.streams[i].behind = behind
+}
+
+/// Whether the jobs under way have to end first: the disk does not keep up with what comes in.
+pub fn JetStream.is_far_behind(js: JetStream) -> bool { js.behind > BEHIND_MOST && js.store_jobs.len() > 0 }
+
+/// Whether the request handled now comes back with the result of its job.
+priv fn JetStream.is_again(js: JetStream) -> bool { js.current is .Some(_) }
+
+/// When the request was first handled.
+priv fn JetStream.asked_at(js: JetStream, wall: i64) -> i64 { if js.current is .Some(u) { u.wall } else { wall } }
+
+/// Has the steps done, with a failure as in `DiskDone`. If they are done apart this fails, the request
+/// waits, and comes here again.
+priv fn JetStream.work(mut js: JetStream, move u: UnderWay, move steps: Vec<DiskStep>) -> DiskDone needs { std.sys.Fs } fails { ApiError } {
+    if js.current is .Some(old) { if old.done is .Some(done) { return done.clone() } }
+    if !js.apart {
+        js.waited = true
+        return run_job(DiskJob { ticket: 0, steps }).clone()
+    }
+    js.park(move u, move steps)
+    fail api_error(10003)
+}
+
+priv fn JetStream.park(mut js: JetStream, move u: UnderWay, move steps: Vec<DiskStep>) {
+    js.tickets += 1
+    u.ticket = js.tickets
+    js.parked = js.tickets
+    js.outbox.push(DiskJob { ticket: js.tickets, steps })
+    js.under_way.push(move u)
+}
+
+/// Takes back what a job did, then answers with `e`.
+priv fn JetStream.take_back(mut js: JetStream, stream: str, move steps: Vec<DiskStep>, e: ApiError) needs { std.sys.Fs } fails { ApiError } {
+    if js.apart { js.park(UnderWay { ticket: 0, stream: stream.clone(), wall: 0, refuse: .Some(e.clone()) }, move steps) } else { js.taken_back(run_job(DiskJob { ticket: 0, steps })) }
+    fail e.clone()
+}
+
+/// The first step of `take_back` removes the settings file.
+priv fn JetStream.taken_back(mut js: JetStream, done: DiskDone) {
+    let .Some(e) = done.error else { return }
+    js.warnings.push("cannot remove what a refused request left, it may be there after the next start: ${disk_cause(e)}")
+    if done.steps == 0 { js.leftovers.push(e.path.clone()) }
+}
+
+/// Steps that nobody waits for. Those of later jobs come after them.
+priv fn JetStream.work_later(mut js: JetStream, move steps: Vec<DiskStep>) needs { std.sys.Fs } {
+    if js.apart { js.outbox.push(DiskJob { ticket: 0, steps }) } else { let _ = run_job(DiskJob { ticket: 0, steps }) }
+}
+
+priv fn JetStream.is_busy(js: JetStream, stream: str) -> bool {
+    for u in js.under_way { if u.stream == stream { return true } }
+    false
+}
+
+/// Whether something is under way for a stream that the removal of an idle consumer must not meet.
+priv fn JetStream.is_changing(js: JetStream, stream: str) -> bool {
+    for u in js.under_way { if u.stream == stream && u.own & 0xFF != FOR_IDLE { return true } }
+    false
+}
+
+priv fn JetStream.is_waited_for(js: JetStream, stream: str) -> bool {
+    for w in js.waiting { if w.0 == stream { return true } }
+    false
+}
+
+/// Nothing is under way for this stream any more: who waits longest for it goes on.
+priv fn JetStream.let_next(mut js: JetStream, stream: str) {
+    js.ended += 1
+    js.lanes_at = 0
+    for i in 0..js.waiting.len() {
+        if js.waiting[i].0 != stream { continue }
+        if js.lane_of.get_cloned(js.waiting[i].1) is .Some(n) {
+            js.lanes[n].ticket = 0
+            js.lanes[n].its_turn = true
+        }
+        return
+    }
+}
+
+/// Has the request wait while settings that are on their way may collide with `cfg`.
+priv fn JetStream.wait_for_others(mut js: JetStream, cfg: StreamConfig) fails { ApiError } {
+    for u in js.under_way {
+        let .Some(other) = u.cfg else { continue }
+        let limit = if cfg.storage == .Memory { js.settings.max_memory } else { js.settings.max_file }
+        if some_collide(other.subjects, cfg.subjects) || (limit.is_some() && other.storage == cfg.storage) {
+            js.parked = BLOCKED
+            fail api_error(10003)
+        }
     }
 }
 
@@ -757,6 +1064,8 @@ pub fn JetStream.take_warnings(mut js: JetStream) -> Vec<str> { std.mem.take(mut
 /// each text is a problem nobody was told of yet, and none means that all is on the disk.
 pub fn JetStream.close(move js: JetStream, mut b: Broker) -> Vec<str> needs { std.sys.Fs } {
     for id in js.calls { b.unlisten(id) }
+    js.apart = false
+    for job in std.mem.take(mut js.outbox) { js.job_done(run_job(job)) }
     for k in 0..js.cons.len_linear() {
         js.cons[k].c.end(mut b, .Shutdown, js.turned_at)
         for id in js.cons[k].subs { b.unlisten(id) }
@@ -772,6 +1081,9 @@ pub fn JetStream.close(move js: JetStream, mut b: Broker) -> Vec<str> needs { st
         }
         js.streams[i].told = ""
         js.hear(i)
+    }
+    for path in std.mem.take(mut js.leftovers) {
+        if (try std.sys.Fs.remove(path)).is_ok() { let _ = try sync_dir((try std.path.parent(path)).ok() ?? ".") }
     }
     let JetStream { streams, cons, lock, warnings, .. } = move js
     for one in move cons {
@@ -819,6 +1131,7 @@ priv fn JetStream.commit_stream(mut js: JetStream, i: u64, now: u64, wall: i64) 
         .Err(e) => js.fail_batch(i, e)
     }
     js.streams[i].committed = js.streams[i].store.state().last_seq
+    js.keep_store(i)
     if js.streams[i].failed.len() == 0 && !sync && !js.streams[i].unsynced && js.streams[i].dir.len() > 0 {
         js.streams[i].unsynced = true
         js.sync_later(js.tag(js.streams[i].slot, FOR_STREAM), now)
@@ -850,6 +1163,8 @@ priv fn Told.is_due(mut t: Told, now: u64) -> bool {
     t.at = .Some(now)
     true
 }
+
+priv fn disk_cause(e: DiskError) -> str { "${e.path}: ${e.kind.message()}" }
 
 /// An error for the log, with its path if it has one.
 priv fn cause(e: std.sys.IoError) -> str { if e.path.len() == 0 { e.kind.message() } else { "${e.path}: ${e.kind.message()}" } }
@@ -1289,12 +1604,29 @@ priv fn JetStream.api(mut js: JetStream, m: Inbound, refused: bool, mut b: Broke
     let head = out.len()
     // Whatever was published before this request is written before it is looked at.
     js.commit(now, wall)
+    if !refused && !js.is_again() && may_wait(m) && call.from < t.len() {
+        let name = t[call.from].clone()
+        // Until now it kept its place, so that nobody else took the turn.
+        if js.its_turn { js.waiting.retain(|w| w.0 != name || w.1 != m.cid) }
+        if js.is_busy(name) || (!js.its_turn && js.is_waited_for(name)) {
+            if js.its_turn { js.waiting.insert(0, (name, m.cid)) ?? () } else { js.waiting.push((name, m.cid)) }
+            js.parked = QUEUED
+            return
+        }
+    }
     let done = try {
+        if js.current is .Some(u) {
+            if u.refuse is .Some(e) {
+                if u.done is .Some(done) { js.taken_back(done) }
+                fail e.clone()
+            }
+        }
         if refused { fail api_error(10023) }
         if call.clustered { fail other_error(10010) }
         if too_new(m.header.view_of()) { fail api_error(JS_REQUIRED_API_LEVEL) }
         js.run_call(call.kind, t, call.from, m, mut out, mut b, now, wall)?
     }
+    if js.parked != 0 { return }
     if done is .Err(e) {
         js.api_errors += 1
         out.truncate(head)
@@ -1352,7 +1684,7 @@ priv fn JetStream.run_call(mut js: JetStream, kind: str, t: Vec<str>, from: u64,
         "consumer_delete" => {
             if !is_empty_request(body) { fail api_error(10038) }
             let k = js.find_consumer(name, t[5])?
-            js.remove_consumer(k, mut b, now) catch { e => fail api_error_with(10051, js.disk_error("cannot remove a consumer", e)) }
+            js.delete_consumer(k, mut b, now)?
             out.push_str(",\"success\":true")
         }
         "consumer_unpin" => {
@@ -1448,40 +1780,48 @@ priv fn JetStream.create_stream(mut js: JetStream, name: str, body: [u8], mut ou
         out.push_str(",\"did_create\":true")
         return
     }
+    if !js.is_again() { js.wait_for_others(request.cfg)? }
     js.check_reservation(request.cfg)?
     js.check_overlap(request.cfg)?
     if request.cfg.first_seq > LAST_SEQ { fail api_error_with(10052, "first sequence is too large") }
 
     // Settings that could not be read at the start: what is stored there is not ours to remove.
     let place = std.path.join(std.path.join(js.dir, "streams"), safe_name(name))
-    if std.sys.Fs.exists(std.path.join(place, "stream.json")) ?? true {
+    let settings = std.path.join(place, "stream.json")
+    if !js.is_again() && !js.leftovers.contains(settings) && (std.sys.Fs.exists(settings) ?? true) {
         js.warnings.push("cannot create stream $name: $place holds a stream that could not be recovered")
         fail api_error_with(10049, "error creating store for stream")
     }
-    // The settings file comes last: a stream exists once it is there.
     let dir = if request.cfg.storage == .File { place } else { "" }
-    js.waited = dir.len() > 0
-    let opened = try {
-        if dir.len() > 0 {
-            std.sys.Fs.remove_tree(dir)?
-            std.sys.Fs.make_dir_all(std.path.join(dir, "consumers"))?
-            sync_dir(std.path.join(js.dir, "streams"))?
-        }
-        Store.open(if dir.len() > 0 { .Some(std.path.join(dir, "msgs")) } else { .None }, request.cfg, wall)?
-    }
-    let store = match move opened {
-        .Ok(s) => s
-        .Err(_) => fail api_error_with(10049, "error creating store for stream")
-    }
+    let since = js.asked_at(wall)
+    let file = std.path.join(dir, "stream.json")
+    let undo: Vec<DiskStep> = [.Remove(file.clone()), .SyncFolder(dir.clone()), .RemoveTree(dir.clone())]
+    let refusal = api_error_with(10049, "error creating store for stream")
     if dir.len() > 0 {
-        if (try std.sys.Fs.write_durable(std.path.join(dir, "stream.json"), settings_file(wall, request.cfg).view_of(), .Stable)) is .Err(_) {
-            let _ = try store.delete()
-            let _ = try std.sys.Fs.remove_tree(dir)
-            fail api_error_with(10049, "error creating store for stream")
+        if !js.is_again() { js.leftovers.retain(|x| x != settings) }
+        // The settings file comes last: a stream exists once it is there.
+        let done = js.work(UnderWay { ticket: 0, stream: name.clone(), cfg: .Some(request.cfg.clone()), wall }, [
+            .RemoveTree(dir.clone())
+            .MakeFolders(std.path.join(dir, "consumers"))
+            // Before the settings, whose sync is the only one for the names in this folder.
+            .MakeFolders(std.path.join(dir, "msgs"))
+            .SyncFolder(std.path.join(js.dir, "streams"))
+            .WriteDurable { path: file.clone(), bytes: std.bytes.Bytes.into_vec(settings_file(since, request.cfg)) }
+        ])?
+        if done.error is .Some(e) {
+            js.warnings.push("cannot create stream $name: ${disk_cause(e)}")
+            js.take_back(name, move undo.clone(), refusal)?
+        }
+    }
+    let store = match move (try Store.open(if dir.len() > 0 { .Some(std.path.join(dir, "msgs")) } else { .None }, request.cfg, since)) {
+        .Ok(s) => s
+        .Err(_) => {
+            if dir.len() > 0 { js.take_back(name, move undo, refusal)? }
+            fail refusal
         }
     }
     let cfg = std.mem.replace(mut request.cfg, StreamConfig {})
-    js.adopt(move cfg, wall, dir, move store, mut b, now, wall)
+    js.adopt(move cfg, since, dir, move store, mut b, now, wall)
     let i = js.streams.len_linear() - 1
     out.push_byte(',')
     js.write_stream(i, true, "", .None, .None, mut out, wall)
@@ -1502,12 +1842,15 @@ priv fn JetStream.update_stream(mut js: JetStream, name: str, body: [u8], mut ou
     }
     let i = js.find_stream(name)?
     checked(check_stream_update(js.streams[i].cfg, mut request))?
+    if !js.is_again() { js.wait_for_others(request.cfg)? }
     js.check_consumer_limits(i, request.cfg)?
     js.check_overlap(request.cfg)?
     js.check_reservation(request.cfg)?
     if js.streams[i].dir.len() > 0 {
-        js.waited = true
-        js.put_settings(std.path.join(js.streams[i].dir, "stream.json"), settings_file(js.streams[i].created, request.cfg), true) catch {
+        let path = std.path.join(js.streams[i].dir, "stream.json")
+        let content = settings_file(js.streams[i].created, request.cfg)
+        let done = js.work(UnderWay { ticket: 0, stream: name.clone(), cfg: .Some(request.cfg.clone()), wall }, [.WriteDurable { path: path.clone(), bytes: content.view_of().to_vec() }])?
+        js.is_there(done, path, content) catch {
             e => fail api_error_with(10069, js.disk_error("cannot update a stream", e))
         }
     }
@@ -1547,15 +1890,21 @@ priv fn Stream.reconfigure(mut s: Stream) { s.store.reconfigure(s.cfg) }
 priv fn JetStream.delete_stream(mut js: JetStream, i: u64, mut b: Broker, now: u64) needs { std.sys.Fs } fails { ApiError } {
     // Without its settings file the stream is gone, whatever else is left.
     if js.streams[i].dir.len() > 0 {
-        js.waited = true
-        js.take_away(js.streams[i].dir, "stream.json") catch { e => fail api_error_with(10050, js.disk_error("cannot remove a stream", e)) }
+        let path = std.path.join(js.streams[i].dir, "stream.json")
+        let done = js.work(UnderWay { ticket: 0, stream: js.streams[i].cfg.name.clone(), wall: 0 }, [.Remove(path.clone()), .SyncFolder(js.streams[i].dir.clone())])?
+        js.is_away(done, path) catch { e => fail api_error_with(10050, js.disk_error("cannot remove a stream", e)) }
     }
     js.unsubscribe(i, mut b)
     let members = std.mem.take(mut js.streams[i].members)
-    for slot in members { js.drop_consumer(js.at(slot), mut b, now) }
+    for slot in members {
+        // Its journal goes with the folder.
+        js.cons[js.at(slot)].path = ""
+        js.drop_consumer(js.at(slot), mut b, now)
+    }
     js.free_slot(js.streams[i].slot)
     let _ = js.names.remove(std.bytes.of_str(js.streams[i].cfg.name))
     if js.streams[i].cfg.storage == .Memory { js.used_memory -= js.streams[i].counted } else { js.used_file -= js.streams[i].counted }
+    js.behind -= js.streams[i].behind
     let last = js.streams.len_linear() - 1
     if i != last {
         js.streams.swap(i, last)
@@ -1563,25 +1912,26 @@ priv fn JetStream.delete_stream(mut js: JetStream, i: u64, mut b: Broker, now: u
     }
     let gone = js.streams.pop_linear() catch { std.NotFound { .. } => return }
     let Stream { store, dir, .. } = move gone
-    let _ = try store.delete()
-    if dir.len() > 0 { let _ = try std.sys.Fs.remove_tree(dir) }
+    store.close_quiet()
+    if dir.len() > 0 { js.work_later([.RemoveTree(dir), .SyncFolder(std.path.join(js.dir, "streams"))]) }
 }
 
-/// Removes a settings file, which is what ends a stream or a consumer. It fails only while the file is
-/// still there: once it is gone the end has to go on, even if a power loss could bring the file back.
-priv fn JetStream.take_away(mut js: JetStream, dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let path = std.path.join(dir, name)
-    if (try std.sys.Fs.remove(path)) is .Err(e) { if std.sys.Fs.exists(path) ?? true { fail e.clone() } }
-    if (try sync_dir(dir)) is .Err(e) { js.warnings.push("$path is removed, but a power loss may bring it back: ${e.kind.message()}") }
+/// Judges the removal of a settings file, which is what ends a stream or a consumer. It fails only
+/// while the file is still there: once it is gone the end has to go on, even if a power loss could
+/// bring the file back.
+priv fn JetStream.is_away(mut js: JetStream, done: DiskDone, path: str) fails { std.sys.IoError } {
+    let .Some(e) = done.error else { return }
+    if done.steps == 0 { fail std.sys.io(e.kind, e.path) }
+    js.warnings.push("$path is removed, but a power loss may bring it back: ${e.kind.message()}")
 }
 
-/// Replaces a settings file. When that fails although the new one is in its place, it counts.
-priv fn JetStream.put_settings(mut js: JetStream, path: str, content: std.bytes.Bytes, sync: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let done = if sync { try std.sys.Fs.write_durable(path, content.view_of(), .Stable) } else { try std.sys.Fs.write_atomic(path, content.view_of()) }
-    let .Err(e) = done else { return }
+/// Judges the replacement of a settings file. When that failed although the new one is in its place,
+/// it counts.
+priv fn JetStream.is_there(mut js: JetStream, done: DiskDone, path: str, content: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(e) = done.error else { return }
     let now = try std.sys.Fs.read(path)
     let there = if now is .Ok(found) { std.slice.eq(found, content.view_of()) } else { false }
-    if !there { fail e.clone() }
+    if !there { fail std.sys.io(e.kind, e.path) }
     js.warnings.push("$path is written, but a power loss may bring the old one back: ${e.kind.message()}")
 }
 
@@ -1788,8 +2138,8 @@ priv linear struct Cons {
     /// The server chose its name, which Go leaves out of the settings it shows.
     unnamed: bool = false
     write_told: Told = Told {}
-    /// Its settings file may not be on the disk yet.
-    unsaved: bool = false
+    /// It waits in `after_store`, or did so before the sync that comes now.
+    led: bool = false
     /// Its state went back behind a lost end of the stream, or its journal is damaged: the stream takes
     /// nothing until that is on the disk, or numbers used again would count as done.
     behind: bool = false
@@ -2075,9 +2425,42 @@ priv fn JetStream.check_idle(mut js: JetStream, k: u64, mut b: Broker, now: u64)
         js.arm_idle(k, now + HOLD_LOOK)
         return
     }
-    if (try js.remove_consumer(k, mut b, now)) is .Err(e) {
-        js.warnings.push("cannot remove an inactive consumer: ${e.path}: ${e.kind.message()}")
-        js.arm_idle(k, plus(now, limit))
+    if js.cons[k].path.len() == 0 { return js.forget_consumer(k, mut b, now) }
+    let tag = js.tag(js.cons[k].slot, FOR_IDLE)
+    if js.apart {
+        if js.is_changing(js.cons[k].c.stream) { js.arm_idle(k, now + HOLD_LOOK) } else {
+            js.park(UnderWay { ticket: 0, stream: js.cons[k].c.stream.clone(), wall: 0, own: tag }, js.removal(k))
+            js.parked = 0
+        }
+        return
+    }
+    js.waited = true
+    js.end_idle(tag, run_job(DiskJob { ticket: 0, steps: js.removal(k) }), mut b, now)
+}
+
+/// Goes on after the removal of the settings of an idle consumer.
+priv fn JetStream.end_idle(mut js: JetStream, tag: u64, done: DiskDone, mut b: Broker, now: u64) needs { std.sys.Fs } {
+    let .Some(k) = js.stream_of(tag) else { return }
+    if (try js.is_away(done, "${js.cons[k].path}.json")) is .Err(e) {
+        js.warnings.push("cannot remove an inactive consumer: ${cause(e)}")
+        js.arm_idle(k, plus(now, js.cons[k].patience()))
+    } else {
+        js.forget_consumer(k, mut b, now)
+    }
+}
+
+/// Goes on with what no client waits for.
+priv fn JetStream.finish_own(mut js: JetStream, mut b: Broker, now: u64) needs { std.sys.Fs } {
+    let n: u64 = 0
+    while n < js.under_way.len() {
+        if js.under_way[n].own == 0 || js.under_way[n].done.is_none() {
+            n += 1
+            continue
+        }
+        let .Ok(u) = (try js.under_way.swap_remove(n)) else { return }
+        let .Some(done) = u.done else { continue }
+        js.end_idle(u.own, done, mut b, now)
+        js.let_next(u.stream)
     }
 }
 
@@ -2143,6 +2526,14 @@ priv fn JetStream.commit_consumer(mut js: JetStream, k: u64, sync: bool) needs {
             for record in js.events { js.cons[k].journal[0].append(record.view_of()) }
             js.cons[k].journal[0].commit(sync)?
         }
+        if sync {
+            let i = js.at(js.cons[k].stream)
+            if js.streams[i].names_unsure {
+                sync_dir(std.path.join(js.streams[i].dir, "consumers"))?
+                sync_dir(js.streams[i].dir)?
+                js.streams[i].names_unsure = false
+            }
+        }
     }
     match done {
         .Ok(_) => {
@@ -2172,18 +2563,24 @@ priv fn JetStream.sync_one(mut js: JetStream) needs { std.sys.Fs } {
     let tag = js.syncing.pop() catch { _ => return }
     let .Some(n) = js.stream_of(tag) else { return }
     if tag & 0xFF == FOR_DELIVER {
-        js.cons[n].unsynced = false
-        js.commit_consumer(n, true)
-        if js.cons[n].unsaved {
-            match (try js.save_consumer(js.cons[n].path, js.cons[n].c.created, js.cons[n].c.cfg, true)) {
-                .Ok(_) => { js.cons[n].unsaved = false }
-                .Err(e) => js.warnings.push("cannot write the settings of consumer ${js.cons[n].c.stream} > ${js.cons[n].c.cfg.name}: ${e.description}")
+        let i = js.at(js.cons[n].stream)
+        if js.apart && !js.cons[n].led && js.streams[i].store.behind() > 0 && !js.streams[i].store.broken() {
+            js.cons[n].led = true
+            js.streams[i].store.want_sync()
+            js.keep_store(i)
+            if js.store_jobs.len() > 0 {
+                js.after_store.push(tag)
+                return
             }
         }
+        js.cons[n].led = false
+        js.cons[n].unsynced = false
+        js.commit_consumer(n, true)
         return
     }
     js.streams[n].unsynced = false
-    if (try js.streams[n].store.commit(true)) is .Err(e) { js.fail_batch(n, e) }
+    js.streams[n].store.want_sync()
+    js.keep_store(n)
     js.hear(n)
 }
 
@@ -2244,13 +2641,22 @@ priv fn JetStream.adopt_consumer(mut js: JetStream, i: u64, move c: Consumer, pa
     k
 }
 
-/// Deletes a consumer. Without its settings file it is gone, whatever else is left.
-priv fn JetStream.remove_consumer(mut js: JetStream, k: u64, mut b: Broker, now: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let i = js.at(js.cons[k].stream)
+/// The settings file of a consumer goes first: without it the consumer is gone, whatever else is left.
+priv fn JetStream.removal(js: JetStream, k: u64) -> Vec<DiskStep> {
+    [.Remove("${js.cons[k].path}.json"), .SyncFolder((try std.path.parent(js.cons[k].path)).ok() ?? ".")]
+}
+
+priv fn JetStream.delete_consumer(mut js: JetStream, k: u64, mut b: Broker, now: u64) needs { std.sys.Fs } fails { ApiError } {
     if js.cons[k].path.len() > 0 {
-        js.waited = true
-        js.take_away(std.path.join(js.streams[i].dir, "consumers"), "${safe_name(js.cons[k].c.cfg.name)}.json")?
+        let done = js.work(UnderWay { ticket: 0, stream: js.cons[k].c.stream.clone(), wall: 0 }, js.removal(k))?
+        js.is_away(done, "${js.cons[k].path}.json") catch { e => fail api_error_with(10051, js.disk_error("cannot remove a consumer", e)) }
     }
+    js.forget_consumer(k, mut b, now)
+}
+
+/// Ends a consumer whose settings file is gone.
+priv fn JetStream.forget_consumer(mut js: JetStream, k: u64, mut b: Broker, now: u64) needs { std.sys.Fs } {
+    let i = js.at(js.cons[k].stream)
     let slot = js.cons[k].slot
     js.streams[i].drop_member(slot)
     js.drop_consumer(k, mut b, now)
@@ -2275,7 +2681,7 @@ priv fn JetStream.drop_consumer(mut js: JetStream, k: u64, mut b: Broker, now: u
     let gone = js.cons.pop_linear() catch { std.NotFound { .. } => return }
     let Cons { path, journal, .. } = move gone
     for j in move journal { j.close_quiet() }
-    if path.len() > 0 { let _ = try std.sys.Fs.remove("$path.log") }
+    if path.len() > 0 { js.work_later([.Remove("$path.log")]) }
 }
 
 priv fn JetStream.find_consumer(js: JetStream, stream: str, name: str) -> u64 fails { ApiError } {
@@ -2293,10 +2699,6 @@ priv fn consumer_file(created: i64, cfg: ConsumerConfig) -> std.bytes.Bytes {
     out.push_byte('\n')
     write_consumer_config(mut out, cfg, false)
     out
-}
-
-priv fn JetStream.save_consumer(mut js: JetStream, path: str, created: i64, cfg: ConsumerConfig, sync: bool) needs { std.sys.Fs } fails { ApiError } {
-    js.put_settings("$path.json", consumer_file(created, cfg), sync) catch { e => fail api_error_with(JS_CONSUMER_STORE_FAILED, js.disk_error("cannot write a consumer", e)) }
 }
 
 /// Whether no other consumer of the work queue `i` has a filter that meets one of `filters`.
@@ -2377,7 +2779,7 @@ priv fn JetStream.create_consumer(mut js: JetStream, t: Vec<str>, body: [u8], mu
             }
         }
         let unnamed = cfg.name.len() == 0
-        if unnamed { cfg.name = js.new_name(stream) }
+        if unnamed { cfg.name = if js.current is .Some(u) { u.name.clone() } else { js.new_name(stream) } }
         k = js.start_consumer(i, move cfg, mut b, now, wall)?
         js.cons[k].unnamed = unnamed
     }
@@ -2385,70 +2787,66 @@ priv fn JetStream.create_consumer(mut js: JetStream, t: Vec<str>, body: [u8], mu
 }
 
 priv fn JetStream.start_consumer(mut js: JetStream, i: u64, move cfg: ConsumerConfig, mut b: Broker, now: u64, wall: i64) -> u64 needs { std.sys.Fs } fails { ApiError } {
-    let durable = cfg.durable.len() > 0
     let path = if js.streams[i].dir.len() > 0 && !cfg.mem_storage {
         std.path.join(std.path.join(js.streams[i].dir, "consumers"), safe_name(cfg.name))
     } else { "" }
     let seed = js.random.next()
     let stream = js.streams[i].cfg.name.clone()
-    let c = Consumer.new(move cfg, stream, mut js.streams[i].store, now, wall, seed)
-    let journal: Vec<Journal> = Vec.new_linear()
-    if path.len() > 0 {
-        js.waited = true
-        if std.sys.Fs.exists("$path.json") ?? true {
-            for j in move journal { j.close_quiet() }
+    let since = js.asked_at(wall)
+    if path.len() == 0 { return js.adopt_consumer(i, Consumer.new(move cfg, stream, mut js.streams[i].store, now, wall, seed), path, Vec.new_linear(), mut b, now) }
+    let undo: Vec<DiskStep> = [.Remove("$path.json"), .SyncFolder((try std.path.parent(path)).ok() ?? "."), .Remove("$path.log")]
+    let refusal = api_error_with(10012, "error creating store for consumer")
+    let records: Vec<Vec<u8>> = []
+    let steps: Vec<DiskStep> = []
+    if js.current is .Some(u) { records = u.records.clone() } else {
+        let settings = "$path.json"
+        if js.leftovers.contains(settings) {
+            js.leftovers.retain(|x| x != settings)
+        } else if std.sys.Fs.exists(settings) ?? true {
             js.warnings.push("cannot create a consumer: $path.json holds one that could not be recovered")
-            fail api_error_with(10012, "error creating store for consumer")
+            fail refusal
         }
+        let c = Consumer.new(cfg.clone(), stream, mut js.streams[i].store, now, wall, seed)
+        c.take_events(mut records)
         // The settings file comes last: a consumer exists once it is there.
-        js.events.clear()
-        c.take_events(mut js.events)
-        let opened = try {
-            if std.sys.Fs.exists("$path.log")? { std.sys.Fs.remove("$path.log")? }
-            let none: Vec<Vec<u8>> = []
-            Journal.open("$path.log", mut none)?
-        }
-        match move opened {
-            .Ok(j) => journal.push_linear(move j)
-            .Err(e) => {
-                for j in move journal { j.close_quiet() }
-                fail api_error_with(10012, "error creating store for consumer")
-            }
-        }
-        for record in js.events { journal[0].append(record.view_of()) }
-        let sync = durable || js.settings.sync_always
-        let why = ""
-        if (try journal[0].commit(sync)) is .Err(e) {
-            why = "${e.path}: ${e.kind.message()}"
-        } else if (try js.save_consumer(path, c.created, c.cfg, sync)) is .Err(e) {
-            why = e.description.clone()
-        }
-        if why.len() > 0 {
+        if js.streams[i].names_unsure { steps.push(.SyncFolder(js.streams[i].dir.clone())) }
+        steps.push(.Write { path: "$path.log", bytes: std.bytes.Bytes.into_vec(journal_file("$path.log", records)) })
+        steps.push(.SyncFile("$path.log"))
+        steps.push(.WriteDurable { path: settings.clone(), bytes: std.bytes.Bytes.into_vec(consumer_file(since, cfg)) })
+    }
+    let done = js.work(UnderWay { ticket: 0, stream: stream.clone(), wall, records: records.clone(), name: cfg.name.clone() }, move steps)?
+    if done.error is .Some(e) {
+        js.warnings.push("cannot create a consumer: ${disk_cause(e)}")
+        js.take_back(stream, move undo.clone(), refusal)?
+    }
+    let found: Vec<Vec<u8>> = []
+    let journal: Vec<Journal> = Vec.new_linear()
+    match move (try Journal.open("$path.log", mut found)) {
+        .Ok(j) => journal.push_linear(move j)
+        .Err(e) => {
             for j in move journal { j.close_quiet() }
-            let _ = try std.sys.Fs.remove("$path.json")
-            if !(std.sys.Fs.exists("$path.json") ?? true) { let _ = try std.sys.Fs.remove("$path.log") }
-            js.warnings.push("cannot create a consumer: $why")
-            fail api_error_with(10012, "error creating store for consumer")
+            js.warnings.push("cannot create a consumer: ${cause(e)}")
+            js.take_back(stream, move undo, refusal)?
+            fail refusal
         }
     }
-    let k = js.adopt_consumer(i, move c, path, move journal, mut b, now)
-    js.cons[k].unsaved = path.len() > 0 && !durable && !js.settings.sync_always
-    k
+    let c = Consumer.restore(move cfg, stream, since, records, mut js.streams[i].store, now, wall, seed)
+    js.adopt_consumer(i, move c, path, move journal, mut b, now)
 }
 
 priv fn JetStream.change_consumer(mut js: JetStream, k: u64, move cfg: ConsumerConfig, mut b: Broker, now: u64, wall: i64) needs { std.sys.Fs } fails { ApiError } {
     let bound = js.cons[k].c.cfg.deliver_subject.len() > 0 && b.is_subscribed(js.cons[k].c.cfg.deliver_subject, js.cons[k].c.cfg.deliver_group)
-    checked(check_consumer_update(js.cons[k].c.cfg, cfg, bound))?
+    if !js.is_again() { checked(check_consumer_update(js.cons[k].c.cfg, cfg, bound))? }
     js.apply_consumer(k, move cfg, mut b, now, wall)?
 }
 
 /// Stores new settings and puts them to work.
 priv fn JetStream.apply_consumer(mut js: JetStream, k: u64, move cfg: ConsumerConfig, mut b: Broker, now: u64, wall: i64) needs { std.sys.Fs } fails { ApiError } {
-    js.waited = js.cons[k].path.len() > 0
-    if js.waited {
-        let sync = cfg.durable.len() > 0 || js.settings.sync_always
-        js.save_consumer(js.cons[k].path, js.cons[k].c.created, cfg, sync)?
-        js.cons[k].unsaved = !sync
+    if js.cons[k].path.len() > 0 {
+        let path = "${js.cons[k].path}.json"
+        let content = consumer_file(js.cons[k].c.created, cfg)
+        let done = js.work(UnderWay { ticket: 0, stream: js.cons[k].c.stream.clone(), wall }, [.WriteDurable { path: path.clone(), bytes: content.view_of().to_vec() }])?
+        js.is_there(done, path, content) catch { e => fail api_error_with(JS_CONSUMER_STORE_FAILED, js.disk_error("cannot write a consumer", e)) }
     }
     let i = js.at(js.cons[k].stream)
     let filters_change = filter_list(cfg) != filter_list(js.cons[k].c.cfg)
@@ -2587,7 +2985,7 @@ priv fn JetStream.recover_consumers(mut js: JetStream, i: u64, mut b: Broker, no
     let entries = std.sys.Fs.list(dir) catch {
         std.sys.IoError { kind, .. } => {
             // The folder may be missing after a crash while the stream was created.
-            if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) || !(kind is .NotFound) {
+            if (try make_folders(dir)) is .Err(_) || !(kind is .NotFound) {
                 js.streams[i].hold = true
                 js.problems.push((js.streams[i].cfg.name.clone(), "consumers could not be recovered"))
                 warnings.push("cannot read $dir: ${kind.message()}")
@@ -2595,9 +2993,13 @@ priv fn JetStream.recover_consumers(mut js: JetStream, i: u64, mut b: Broker, no
             return
         }
     }
+    let synced = false
     for entry in entries {
         if !entry.name.ends_with(".json") {
             if entry.name.ends_with(".log") && (std.sys.Fs.exists(std.path.join(dir, "${entry.name[..entry.name.len() - 4]}.json")) ?? true) { continue }
+            // As for a stream: settings that come back without their journal would hold up the stream.
+            if !synced { let _ = try sync_dir(dir) }
+            synced = true
             let _ = try std.sys.Fs.remove(std.path.join(dir, entry.name))
             continue
         }
@@ -2623,6 +3025,7 @@ priv fn JetStream.recover_consumer(mut js: JetStream, i: u64, path: str, mut b: 
         .Ok(cfg) => cfg
         .Err(e) => fail BadFormat { why: "the file is damaged: ${e.description}" }
     }
+    if cfg.name.len() == 0 { fail BadFormat { why: "the file is damaged: it names no consumer" } }
     // It was there before the settings: a new one would let the consumer begin again unnoticed.
     if !(std.sys.Fs.exists("$path.log") ?? true) { fail BadFormat { why: "$path.log is missing" } }
     let records: Vec<Vec<u8>> = []

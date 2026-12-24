@@ -142,7 +142,11 @@ func streamAPI() *jsList {
 			if f.field != "subjects" {
 				body = `{"name":"§","subjects":["§.>"]` + comma(field) + `}`
 			}
-			l.add("create/"+brief(field), create(body), info(), api("STREAM.UPDATE.§", body), put("§.a", "x"), info())
+			steps := []js{create(body), info(), api("STREAM.UPDATE.§", body), put("§.a", "x")}
+			if field == `"max_age":100000000` { // a busy machine may ask before the message has gone, or after
+				steps = append(steps, pause(ms(1000)))
+			}
+			l.add("create/"+brief(field), append(steps, info())...)
 			if v[0] == '-' {
 				l.add("create, pedantic/"+brief(field), create(strings.TrimSuffix(body, "}")+`,"pedantic":true}`))
 			}

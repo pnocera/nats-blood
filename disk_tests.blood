@@ -1,0 +1,86 @@
+namespace nats
+
+priv fn some_jobs(dir: str, move d: Disk) -> Vec<DiskDone> needs { std.sys.Fs } {
+    for i in 0..50 {
+        let path = std.path.join(dir, "f$i")
+        let folder = if i == 7 { std.path.join(dir, "none") } else { dir.clone() }
+        d.hand_in(DiskJob { ticket: i, steps: [.WriteDurable { path: "$path.a", bytes: [65u8, 66, 67] }, .Rename { from: "$path.a", to: path.clone() }, .SyncFile(path), .SyncFolder(folder)] })
+    }
+    d.hand_in(DiskJob { ticket: 50, steps: [.Remove(std.path.join(dir, "f0")), .Remove(std.path.join(dir, "f0")), .SyncFile(std.path.join(dir, "f0")), .Remove(std.path.join(dir, "f1"))] })
+    let all = d.finish()
+    let left = d.waiting()
+    d.close()
+    assert left == 0
+    all.sort_by { a, b => a.ticket.cmp(b.ticket) }
+    all
+}
+
+priv fn on_thread(dir: str) -> Vec<DiskDone> needs { std.sys.Fs, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    let waker = poll.waker(std.sys.WAKE_TOKEN)?
+    defer waker.release()
+    let jobs = std.sync.Channel.new<DiskJob>(0)
+    defer jobs.release()
+    let results = std.sync.Channel.new<DiskDone>(0)
+    defer results.release()
+    scope {
+        let t = fork { serve_disk(jobs, results, waker) }
+        let all = some_jobs(dir, move Disk.over(jobs, results))
+        let _ = t.join()
+        all
+    }
+}
+
+test "jobs are done in order, on a thread and without one" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("nats-disk")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for threaded in [false, true] {
+            let dir = std.path.join(temp.path(), "$threaded")
+            std.sys.Fs.make_dir_all(dir)?
+            let all = if threaded { on_thread(dir)? } else { some_jobs(dir, move Disk.direct()) }
+            assert all.len() == 51
+            for i in 0..50 {
+                assert all[i].ticket == i
+                // Windows has no sync of folders.
+                if i == 7 && all[i].error is .Some(e) { assert all[i].steps == 3 && e.path.ends_with("none") } else { assert all[i].steps == 4 && all[i].error.is_none() }
+            }
+            assert all[50].ticket == 50 && all[50].steps == 2 && all[50].error is .Some(e) && e.kind is .NotFound && e.path.ends_with("f0")
+            assert !std.sys.Fs.exists(std.path.join(dir, "f0"))? && std.sys.Fs.exists(std.path.join(dir, "f1"))?
+        }
+    }
+}
+
+test "a finished job wakes the poller" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("nats-disk")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let poll = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poll) }
+        let waker = poll.waker(std.sys.WAKE_TOKEN)?
+        defer waker.release()
+        let jobs = std.sync.Channel.new<DiskJob>(0)
+        defer jobs.release()
+        let results = std.sync.Channel.new<DiskDone>(0)
+        defer results.release()
+        let good = true
+        scope {
+            let t = fork { serve_disk(jobs, results, waker) }
+            let d = Disk.over(jobs, results)
+            let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+            for i in 0..100 {
+                d.hand_in(DiskJob { ticket: i, steps: [.SyncFolder(temp.path().clone())] })
+                let got: Vec<DiskDone> = []
+                while got.len() == 0 && good {
+                    good = (try std.sys.Poll.wait(mut poll, mut events, .Some(5_000_000_000))).ok() is .Some(n) && n > 0
+                    got = d.take_done()
+                }
+                good = good && got.len() == 1 && got[0].ticket == i
+            }
+            d.close()
+            let _ = t.join()
+        }
+        assert good
+    }
+}

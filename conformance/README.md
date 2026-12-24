@@ -58,6 +58,10 @@ anywhere else than on loopback is not started: on Windows it opens a firewall di
   lose acknowledgements of consumers, which is only logged.
 - `js_extreme_test.go`: every number of a client at the ends of its range. The server must live on after
   a publish, a delete and a restart. The default run takes one value of each.
+- `js_stop_test.go`: servers with streams and clients are asked to stop, idle and while clients publish:
+  SIGINT and SIGTERM on Linux, Ctrl+Break on Windows. They must end with the exit status 0 and keep what
+  they confirmed. Everywhere else too, a server that ends unasked, or not cleanly after a request to stop,
+  fails the run: `internal/natsd` keeps a list, printed at the end.
 - `js_times_test.go`: nothing early, nothing missing, nothing twice, on a server kept busy by others,
   over the same connection or over their own.
   `-v` prints how late the latest message was. A delivery scenario that may differ only by lateness

@@ -1,0 +1,50 @@
+/// Over another disk: a new folder is only there for certain once the folder above it was synced.
+namespace nats
+
+pub layer DirFs(move state: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.Fs needs { std.sys.Fs } {
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        let made: Vec<str> = []
+        let p = path.clone()
+        while p.len() > 1 && !(std.sys.Fs.exists(p) ?? true) {
+            made.push(p.clone())
+            p = (try std.path.parent(p)).ok() ?? ""
+        }
+        std.sys.Fs.make_dir_all(path)?
+        // The disk below knows files by path only: a new folder has nothing of an old one of that name.
+        for m in made { let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(m)) }
+        std.sync.Shared.with_mutex<Vec<str>, ()>(state, |mut v: Vec<str>| { for m in made { v.push(m.clone()) } })
+    }
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        std.sys.Fs.remove_tree(path)?
+        std.sync.Shared.with_mutex<Vec<str>, ()>(state, |mut v: Vec<str>| { v.retain { m => !(m == path || m.starts_with("$path/")) } })
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.sync_dir_os(dir)?
+        let d = dir.display_safe()
+        std.sync.Shared.with_mutex<Vec<str>, ()>(state, |mut v: Vec<str>| { v.retain { m => ((try std.path.parent(m)).ok() ?? "") != d } })
+    }
+    ..
+}
+
+/// After the power loss of the disk below: each name that nobody synced is there or not. Answers those lost.
+pub fn dirfs_crash(state: std.sync.Shared<std.sync.Mutex<Vec<str>>>, seed: u64) -> Vec<str> needs { std.sys.Fs } {
+    let dice = std.rand.seeded(seed)
+    let names = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(state, |mut v: Vec<str>| -> Vec<str> { std.mem.take(mut v) })
+    let lost: Vec<str> = []
+    for n in names { if dice.below(2) == 0 { if std.sys.Fs.exists(n) ?? false {
+        dirfs_drop(n)
+        lost.push(n.clone())
+    } } }
+    lost
+}
+
+/// Removes a folder for good: no later power loss brings back what was in it.
+priv fn dirfs_drop(dir: str) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let path = "$dir/${e.name}"
+        if (try std.sys.Fs.list(path)).is_ok() { dirfs_drop(path) } else { let _ = try std.sys.Fs.remove(path) }
+    }
+    let _ = try sync_folder(dir)
+    let _ = try std.sys.Fs.remove_tree(dir)
+    let _ = try sync_folder((try std.path.parent(dir)).ok() ?? "/")
+}

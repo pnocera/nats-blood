@@ -41,6 +41,29 @@ priv fn write_journal(path: str, mut next: u64, mut committed: u64, mut synced: 
     done?
 }
 
+test "a file made for a journal opens as one, and goes on" {
+    provide { std.sys.MemFs } {
+        for n in [0u64, 1, 5] {
+            let records: Vec<Vec<u8>> = []
+            for i in 0..n {
+                let text: [u8] = journal_text(i)
+                records.push(text.to_vec())
+            }
+            let path = "/made$n"
+            std.sys.Fs.write(path, std.bytes.Bytes.into_vec(journal_file(path, records)))?
+            let warnings: u64 = 0
+            assert read_journal(path, 0, mut warnings)? == n
+            let next = n
+            let committed: u64 = 0
+            let synced: u64 = 0
+            let dice: u64 = 3
+            write_journal(path, mut next, mut committed, mut synced, mut dice)?
+            assert read_journal(path, 0, mut warnings)? == next
+            assert warnings == 0
+        }
+    }
+}
+
 test "a journal gives back what was committed" {
     provide { std.sys.MemFs } {
         let dice: u64 = 1

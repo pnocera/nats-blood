@@ -1,0 +1,199 @@
+/// What may take long on a disk, done by a thread of its own: above all bringing files to the disk.
+/// The loop hands in jobs and picks up results; it never waits.
+///
+/// Jobs are done one after the other in the order they came in, the steps of a job too. A job stops
+/// at its first error; the next jobs are done all the same. Only the sync of a folder at the end of a
+/// job may be done later than jobs that came in behind it, together with others.
+namespace nats
+
+priv const BATCH_MAX: u64 = 64
+
+pub enum DiskStep {
+    /// Brings what was written to the file to the disk. Whoever wrote keeps the file open until the
+    /// job is done, or the system may forget an error.
+    SyncFile(str)
+    /// Brings the names in a folder to the disk.
+    SyncFolder(str)
+    /// The whole content of a file, on the disk under its name, or the old content.
+    WriteDurable { path: str, bytes: Vec<u8> }
+    /// The same without a sync.
+    Write { path: str, bytes: Vec<u8> }
+    Rename { from: str, to: str }
+    /// A file that is not there any more is fine.
+    Remove(str)
+    RemoveTree(str)
+    MakeFolders(str)
+}
+
+pub struct DiskJob {
+    /// For whoever handed it in, to know its result again.
+    ticket: u64
+    steps: Vec<DiskStep>
+}
+
+pub struct DiskError {
+    path: str
+    kind: std.sys.IoKind
+    /// False when a file to be synced could not even be opened: then nothing happened to it.
+    began: bool = true
+}
+
+pub struct DiskDone {
+    ticket: u64
+    /// How many steps were done.
+    steps: u64
+    error: Option<DiskError>
+}
+
+/// The two ends of the thread. Without one, `hand_in` does the job at once.
+pub linear struct Disk {
+    priv jobs: Option<std.sync.Sink<DiskJob>>
+    priv results: Option<std.sync.Receiver<DiskDone>>
+    priv ready: Vec<DiskDone> = []
+    /// Jobs whose result was not taken yet.
+    priv open: u64 = 0
+}
+
+priv fn run_step(step: DiskStep, mut began: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match step {
+        .SyncFile(path) => {
+            began = false
+            let fd = std.sys.Fs.open(path, .ReadWrite)?
+            began = true
+            let done = try std.sys.Fs.sync(fd, .Stable)
+            close_file(.Some(move fd))
+            if done is .Err(e) { fail e.clone() }
+        }
+        .SyncFolder(path) => sync_folder(path)?
+        .WriteDurable { path, bytes } => std.sys.Fs.write_durable(path, bytes.view_of(), .Stable)?
+        .Write { path, bytes } => std.sys.Fs.write_atomic(path, bytes.view_of())?
+        .Rename { from, to } => std.sys.Fs.rename(from, to)?
+        .Remove(path) => {
+            let done = try std.sys.Fs.remove(path)
+            if done is .Err(e) && !(e.kind is .NotFound) { fail e.clone() }
+        }
+        .RemoveTree(path) => std.sys.Fs.remove_tree(path)?
+        .MakeFolders(path) => std.sys.Fs.make_dir_all(path)?
+    }
+}
+
+priv fn path_of_step(step: DiskStep) -> str {
+    match step {
+        .SyncFile(p) | .SyncFolder(p) | .Remove(p) | .RemoveTree(p) | .MakeFolders(p) => p.clone()
+        .WriteDurable { path, .. } | .Write { path, .. } => path.clone()
+        .Rename { to, .. } => to.clone()
+    }
+}
+
+/// Does a job on the calling thread.
+pub fn run_job(job: DiskJob) -> DiskDone needs { std.sys.Fs } { run_steps(job, job.steps.len()) }
+
+priv fn run_steps(job: DiskJob, most: u64) -> DiskDone needs { std.sys.Fs } {
+    let done = DiskDone { ticket: job.ticket, steps: 0, error: .None }
+    for i in 0..most {
+        let step = job.steps[i]
+        let began = true
+        if (try run_step(step, mut began)) is .Err(e) {
+            done.error = .Some(DiskError { path: path_of_step(step), kind: e.kind, began })
+            break
+        }
+        done.steps += 1
+    }
+    done
+}
+
+/// The loop's end of two channels whose other end `serve_disk` holds, on a thread of its own:
+/// `scope { let t = fork { serve_disk(jobs, results, waker) }; let d = Disk.over(jobs, results); ... }`.
+/// The thread ends when `d` is closed, which must come before the end of the scope. There is one `Disk`.
+pub fn Disk.over(jobs: std.sync.Channel<DiskJob>, results: std.sync.Channel<DiskDone>) -> Disk {
+    Disk { jobs: .Some(move jobs.sink()), results: .Some(move results.with_receiver { r => r.share() }) }
+}
+
+/// Does the jobs until the `Disk` is closed; those handed in before are done first. Results wake the poller.
+pub fn serve_disk(jobs: std.sync.Channel<DiskJob>, results: std.sync.Channel<DiskDone>, waker: std.sys.Waker) needs { std.sys.Fs } {
+    while (try jobs.recv()) is .Ok(first) {
+        // Jobs that end with the sync of the same folder share it when they come together.
+        let batch: Vec<DiskJob> = [first.clone()]
+        while batch.len() < BATCH_MAX && jobs.try_recv() is .Ok(next) { batch.push(next.clone()) }
+        let late: Vec<(u64, DiskDone)> = []
+        for i in 0..batch.len() {
+            let alone = batch.len() == 1 || folder_of(batch[i]).len() == 0
+            let most = batch[i].steps.len() - (if alone { 0 } else { 1 })
+            let done = run_steps(batch[i], most)
+            if alone || done.error is .Some(_) {
+                let _ = results.try_send(move done)
+                waker.wake()
+            } else {
+                late.push((i, move done))
+            }
+        }
+        while late.len() > 0 {
+            let path = folder_of(batch[late[0].0])
+            let went = try sync_folder(path)
+            let rest: Vec<(u64, DiskDone)> = []
+            for l in late {
+                let done = l.1.clone()
+                if folder_of(batch[l.0]) != path {
+                    rest.push((l.0, move done))
+                    continue
+                }
+                if went is .Err(e) { done.error = .Some(DiskError { path: path.clone(), kind: e.kind }) } else { done.steps += 1 }
+                let _ = results.try_send(move done)
+            }
+            waker.wake()
+            late = move rest
+        }
+    }
+}
+
+/// The folder whose sync ends the job, or "".
+priv fn folder_of(job: DiskJob) -> str {
+    let n = job.steps.len()
+    if n > 0 && job.steps[n - 1] is .SyncFolder(p) { p.clone() } else { "" }
+}
+
+/// A disk without a thread: for tests, and where waiting does no harm.
+pub fn Disk.direct() -> Disk { Disk { jobs: .None, results: .None } }
+
+pub fn Disk.hand_in(mut d: Disk, move job: DiskJob) needs { std.sys.Fs } {
+    d.open += 1
+    if d.jobs is .Some(sink) { let _ = sink.try_send(move job) } else { d.ready.push(run_job(job)) }
+}
+
+/// The results that came in. Never waits.
+pub fn Disk.take_done(mut d: Disk) -> Vec<DiskDone> {
+    if d.results is .Some(r) {
+        while r.try_recv() is .Ok(done) { d.ready.push(done.clone()) }
+    }
+    d.open -= d.ready.len()
+    std.mem.take(mut d.ready)
+}
+
+/// Waits for the next result, if one is to come. `take_done` answers it.
+pub fn Disk.wait(mut d: Disk) {
+    if d.ready.len() >= d.open { return }
+    if d.results is .Some(r) && (try r.recv()) is .Ok(done) { d.ready.push(done.clone()) }
+}
+
+/// Waits until every job handed in is done and answers the results not taken yet.
+pub fn Disk.finish(mut d: Disk) -> Vec<DiskDone> {
+    if d.results is .Some(r) {
+        while d.ready.len() < d.open {
+            match (try r.recv()) {
+                .Ok(done) => d.ready.push(done.clone())
+                .Err(_) => break
+            }
+        }
+    }
+    d.open = 0
+    std.mem.take(mut d.ready)
+}
+
+/// How many jobs have no result yet that was taken.
+pub fn Disk.waiting(d: Disk) -> u64 { d.open }
+
+pub fn Disk.close(move d: Disk) {
+    let Disk { jobs, results, .. } = move d
+    if move jobs is .Some(s) { std.sync.Sink.release(move s) }
+    if move results is .Some(r) { std.sync.Receiver.release(move r) }
+}

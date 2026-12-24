@@ -1209,8 +1209,8 @@ priv fn Broker.route_to(
                     cid: if from == INTERNAL { 0 } else { b.clients[from.to_u64()].cid }
                     subject: subject.to_vec()
                     reply: reply.to_vec()
-                    header: payload[0..header_len].to_vec()
-                    payload: payload[header_len..payload.len()].to_vec()
+                    header: copy_bytes(payload[0..header_len])
+                    payload: copy_bytes(payload[header_len..payload.len()])
                 })
                 b.inbox_bytes += subject.len() + reply.len() + payload.len() + INBOUND_COST
                 delivered = true
@@ -1335,4 +1335,12 @@ priv fn Broker.no_responders(mut b: Broker, slot: u64, subject: [u8], reply: [u8
     b.clients[slot].tx.push_bytes(out.view_of())
     b.queued += out.len()
     mark_dirty(mut b.clients, mut b.dirty, slot)
+}
+
+/// As `to_vec`, which goes byte by byte: only for a short text is that the faster way.
+priv fn copy_bytes(from: [u8]) -> Vec<u8> {
+    if from.len() <= 32 { return from.to_vec() }
+    let out = std.bytes.Bytes.with_capacity(from.len())
+    out.push_bytes(from)
+    std.bytes.Bytes.into_vec(move out)
 }

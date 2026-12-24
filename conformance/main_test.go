@@ -44,6 +44,10 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	printAccepted()
 	printUnheard()
+	for _, s := range natsd.Ill() {
+		fmt.Println(s)
+		code = max(code, 1)
+	}
 	if certsDir != "" {
 		os.RemoveAll(certsDir)
 	}
@@ -101,7 +105,11 @@ func start(t *testing.T, path string, args ...string) *natsd.Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(s.Stop)
+	t.Cleanup(func() {
+		if err := s.Stop(); err != nil {
+			t.Error(err)
+		}
+	})
 	return s
 }
 

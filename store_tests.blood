@@ -143,8 +143,12 @@ priv fn check_same(mut s: Store, m: Naive) needs { std.sys.Fs } {
     assert st.first_time == (if m.msgs.is_empty() { 0 } else { m.msgs[0].time })
     let msg = StoredMsg.new()
     for x in m.msgs {
-        assert s.load(x.seq, mut msg)
-        assert is_note(msg, x)
+        if s.load(x.seq, mut msg) {
+            assert is_note(msg, x)
+        } else {
+            // After a failed sync the system may have dropped what was in no segment's memory any more.
+            assert s.broken()
+        }
     }
     let subjects: Set<str> = Set.new()
     for x in m.msgs { let _ = subjects.insert(x.subject.clone()) }
@@ -283,6 +287,11 @@ priv fn store_change(mut s: Store, mut m: Naive, mut d: StoreDice, mut cfg: Stre
     assert s.enforce(cfg, now)? == (m.msgs.len() < count)
 }
 
+/// Does all the work for the disk that the store has.
+priv fn do_jobs(mut s: Store) needs { std.sys.Fs } {
+    while s.take_job(1) is .Some(job) { s.job_done(run_job(job)) }
+}
+
 priv fn check_random(seed: u64, dir: str, storage: Storage, steps: u64, segment: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let s = open_store(dir, storage, StreamConfig { storage }, 1, segment)?
     let done = try check_steps(mut s, seed, dir, storage, steps, segment)
@@ -303,6 +312,7 @@ priv fn check_steps(mut s: Store, seed: u64, dir: str, storage: Storage, steps: 
     for step in 0..steps {
         store_change(mut s, mut m, mut d, mut cfg, mut now)?
         if d.roll(3) == 0 { s.commit(d.roll(2) == 0)? }
+        if d.roll(4) == 0 { do_jobs(mut s) }
         if d.roll(8) == 0 { check_answers(mut s, m, mut d) }
         if d.roll(40) == 0 || step + 1 == steps {
             if storage == .File {
@@ -354,7 +364,17 @@ priv struct StoreSnap {
     pure: bool = false
 }
 
+/// A job of the store, done a step at a time while the store goes on.
+priv struct JobRun {
+    job: DiskJob
+    done: DiskDone
+    /// Everything up to this commit is on the disk after it, if it brings anything there.
+    snap: Option<u64>
+}
+
 priv struct StoreHistory {
+    job: Option<JobRun> = .None
+    tickets: u64 = 0
     snaps: Vec<StoreSnap>
     /// The model with what is not committed.
     now: Naive
@@ -364,6 +384,35 @@ priv fn StoreHistory.last_snap(h: StoreHistory, synced_only: bool) -> u64 {
     let i = h.snaps.len() - 1
     while synced_only && !h.snaps[i].synced { i -= 1 }
     i
+}
+
+/// Does up to `steps` steps of the job of the store, or of the next one.
+priv fn StoreHistory.do_job(mut h: StoreHistory, mut s: Store, steps: u64) needs { std.sys.Fs } {
+    for _ in 0..steps {
+        if h.job is .None {
+            h.tickets += 1
+            let .Some(job) = s.take_job(h.tickets) else { return }
+            let snap: Option<u64> = if s.errand is .Some(e) && e.number > 0 { .Some(h.snaps.len() - 1) } else { .None }
+            h.job = .Some(JobRun { done: DiskDone { ticket: job.ticket, steps: 0, error: .None }, job, snap })
+        }
+        let .Some(run) = std.mem.replace(mut h.job, .None) else { return }
+        if run.done.steps < run.job.steps.len() && run.done.error is .None {
+            let step = run.job.steps[run.done.steps]
+            let began = true
+            if (try run_step(step, mut began)) is .Err(e) {
+                run.done.error = .Some(DiskError { path: path_of_step(step), kind: e.kind, began })
+            } else {
+                run.done.steps += 1
+            }
+        }
+        if run.done.steps < run.job.steps.len() && run.done.error is .None {
+            h.job = .Some(run)
+            continue
+        }
+        let good = run.done.error is .None
+        s.job_done(run.done)
+        if good && !s.broken() && run.snap is .Some(i) && i < h.snaps.len() { h.snaps[i].synced = true }
+    }
 }
 
 /// Works on the store until the disk fails, or `steps` are done.
@@ -376,6 +425,8 @@ priv fn store_work(mut s: Store, mut h: StoreHistory, mut d: StoreDice, mut cfg:
             let pure = h.only_adds()
             h.snaps.push(StoreSnap { state: h.now.clone(), synced: sync, pure })
         }
+        if d.roll(8) == 0 { s.want_sync() }
+        if d.roll(2) == 0 { h.do_job(mut s, 1 + d.roll(4)) }
     }
 }
 
@@ -442,6 +493,8 @@ priv struct CrashTally {
     opened: u64 = 0
     segments: u64 = 0
     merged: u64 = 0
+    /// Folders lost with the power.
+    folders: u64 = 0
 }
 
 priv struct Voyage {
@@ -456,13 +509,17 @@ priv struct Voyage {
 
 /// Opens the store after a crash, looks at it, and works on until the next one.
 priv fn check_voyage(mut v: Voyage, name: str, mut tally: CrashTally) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let s = open_store("/js/msgs", .File, v.cfg, 1000 + v.time, v.segment)?
+    let s = open_store("/js/store/msgs", .File, v.cfg, 1000 + v.time, v.segment)?
     check_opened(mut s, mut v, name, mut tally)
     Store.close_quiet(move s)
 }
 
 priv fn check_opened(mut s: Store, mut v: Voyage, name: str, mut tally: CrashTally) needs { std.sys.Fs } {
-    if v.segment == 4000 { s.unsynced_max = 500 }
+    if v.segment == 4000 {
+        s.sync_every = 500
+        s.behind_max = 3000
+    }
+    v.history.job = .None
     let got = read_store(mut s)
     let least = v.history.last_snap(v.dark)
     let found = v.history.find(got, least)
@@ -476,6 +533,7 @@ priv fn check_opened(mut s: Store, mut v: Voyage, name: str, mut tally: CrashTal
     assert s.read_errors == 0
     // It goes on from here.
     got.log = got.msgs.clone()
+    v.history.job = .None
     if v.dark { v.history.snaps.clear() } else { v.history.snaps.truncate((found ?? 0) + 1) }
     v.history.snaps.push(StoreSnap { state: got.clone(), synced: v.dark })
     v.history.now = move got
@@ -490,7 +548,7 @@ priv fn check_opened(mut s: Store, mut v: Voyage, name: str, mut tally: CrashTal
 }
 
 /// One store through several crashes.
-priv fn check_crashes(seed: u64, segment: u64, mut tally: CrashTally) needs { std.sim.Disk } fails { std.sys.IoError } {
+priv fn check_crashes(seed: u64, segment: u64, mut tally: CrashTally) needs { std.sys.Fs, std.sim.Disk } fails { std.sys.IoError } {
     let _ = std.sim.Disk.run(.Reset)?
     std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, subsector_tear: seed % 2 == 1 })
     let empty = Naive { storage: .File }
@@ -501,16 +559,23 @@ priv fn check_crashes(seed: u64, segment: u64, mut tally: CrashTally) needs { st
         segment
     }
     let spans: [u64; 3] = [8, 60, 200]
+    // The simulated disk keeps every new folder; the layer above it does not.
+    let folders = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex<Vec<str>>(move folders)
+    std.sys.Fs.make_dir_all("/js/store")?
     for episode in 0..8 {
         let at = if episode == 7 { 0 } else { 1 + v.dice.roll(spans[v.dice.roll(3)]) }
         let _ = std.sim.Disk.run(.Cut { at, before: v.dice.roll(2) == 0 })?
-        let went = provide { std.sys.SimFs } { try check_voyage(mut v, "seed $seed episode $episode", mut tally) }
-        if went is .Err(_) { assert episode < 7 }
+        let went = provide { DirFs(folders.share()) } { try check_voyage(mut v, "seed $seed episode $episode", mut tally) }
+        // Nothing goes wrong in the last one.
+        if episode == 7 { went? }
         tally.crashes += 1
         if v.dice.roll(4) == 0 {
             let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
         } else {
-            let _ = std.sim.Disk.run(.CutCrash { seed: v.dice.roll(1_000_000) })?
+            let crash = v.dice.roll(1_000_000)
+            let _ = std.sim.Disk.run(.CutCrash { seed: crash })?
+            tally.folders += dirfs_crash(folders, crash).len()
             v.dark = true
         }
     }
@@ -520,10 +585,254 @@ test "after a power loss or a kill the store is as after a commit" {
     let t = CrashTally {}
     provide { std.sim.SimDisk } {
         let sizes: [u64; 3] = [1500, 4000, 100_000]
-        for seed in 0..150 { check_crashes(seed, sizes[seed % 3], mut t)? }
+        provide { std.sys.SimFs } { for seed in 0..150 { check_crashes(seed, sizes[seed % 3], mut t)? } }
     }
-    dbg("crashes ${t.crashes}, opened ${t.opened}, unfinished ends ${t.cut}, segments ${t.segments}, merged ${t.merged}")
+    dbg("crashes ${t.crashes}, opened ${t.opened}, unfinished ends ${t.cut}, segments ${t.segments}, merged ${t.merged}, folders lost ${t.folders}")
     assert t.cut > 20 && t.opened > 20 && t.merged > 20
+}
+
+/// What a power loss may leave of a store: the content each file had when it was last on the disk, and
+/// what was written since.
+priv struct Loose {
+    path: str
+    safe: u64
+    bytes: Vec<u8>
+}
+
+@derive(Copy)
+priv struct LooseTally {
+    whole: u64 = 0
+    missing: u64 = 0
+    torn: u64 = 0
+    holes: u64 = 0
+    behind: u64 = 0
+    told: u64 = 0
+    again: u64 = 0
+}
+
+/// Fills a store: first what is on the disk for certain, then segments that nobody synced.
+priv fn make_loose(mut v: Voyage, dir: str) -> Vec<Loose> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = open_store(dir, .File, v.cfg, 1000 + v.time, v.segment)?
+    let files: Vec<Loose> = []
+    let done = try {
+        let steps = v.dice.roll(120)
+        store_work(mut s, mut v.history, mut v.dice, mut v.cfg, mut v.time, steps)?
+        v.history.job = .None
+        s.commit(true)?
+        v.history.snaps.push(StoreSnap { state: v.history.now.clone(), synced: true })
+        for path in segment_files(dir)? { files.push(Loose { path: path.clone(), safe: std.sys.Fs.read(path)?.len(), bytes: [] }) }
+        for _ in 0..20 + v.dice.roll(100) {
+            store_change(mut s, mut v.history.now, mut v.dice, mut v.cfg, mut v.time)?
+            if v.dice.roll(2) == 0 { continue }
+            s.commit(false)?
+            let pure = v.history.only_adds()
+            v.history.snaps.push(StoreSnap { state: v.history.now.clone(), synced: false, pure })
+        }
+        for path in segment_files(dir)? {
+            let safe: u64 = 0
+            for f in files { if f.path == path { safe = f.safe } }
+            if safe == 0 { files.push(Loose { path: path.clone(), safe: 0, bytes: [] }) }
+        }
+        for i in 0..files.len() { files[i].bytes = std.sys.Fs.read(files[i].path)? }
+    }
+    Store.close_quiet(move s)
+    done?
+    files
+}
+
+/// Writes the files to `dir`, each with what it may have lost, regardless of the others.
+priv fn lose_some(files: Vec<Loose>, mut d: StoreDice, dirs: Vec<str>, mut tally: LooseTally) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let loss = d.roll(4)
+    for f in files {
+        let bytes = f.bytes.clone()
+        let kind = if f.safe == bytes.len() || d.roll(4) < loss { 0 } else { 1 + d.roll(4) }
+        let cut = f.safe + d.roll(bytes.len() - f.safe + 1)
+        match kind {
+            1 if f.safe == 0 => {
+                tally.missing += 1
+                continue
+            }
+            1 | 2 => {
+                bytes.truncate(cut)
+                tally.torn += 1
+            }
+            3 => {
+                for i in cut..bytes.len() { bytes[i] = 0 }
+                tally.torn += 1
+            }
+            4 => {
+                let sector = f.safe
+                while sector < bytes.len() {
+                    let end = std.num.min((sector / 512 + 1) * 512, bytes.len())
+                    if d.roll(3) == 0 { for i in sector..end { bytes[i] = 0 } }
+                    sector = end
+                }
+                tally.holes += 1
+            }
+            _ => { tally.whole += 1 }
+        }
+        for dir in dirs { std.sys.Fs.write_durable(std.path.join(dir, std.path.file_name(f.path) ?? "?"), bytes.view_of(), .Stable)? }
+    }
+    for dir in dirs { sync_folder(dir)? }
+}
+
+priv fn same_messages(a: Naive, b: Naive) -> bool { a.last == b.last && a.msgs.len() == b.msgs.len() && follows(a, b, []) }
+
+/// What the store in `dir` opens with.
+priv fn look_into(dir: str, v: Voyage) -> Naive needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = open_store(dir, .File, v.cfg, 1000 + v.time, v.segment)?
+    let got = read_store(mut s)
+    Store.close_quiet(move s)
+    got
+}
+
+priv fn check_after(mut s: Store, mut v: Voyage, first: Naive, name: str, mut tally: LooseTally) needs { std.sys.Fs } {
+    let got = read_store(mut s)
+    if !same_messages(got, first) { dbg("$name: ${got.msgs.len()} messages up to ${got.last}, undisturbed ${first.msgs.len()} up to ${first.last}") }
+    assert same_messages(got, first)
+    let crashes = CrashTally {}
+    check_opened(mut s, mut v, name, mut crashes)
+    tally.told += crashes.cut
+}
+
+priv fn check_loose(seed: u64, mut tally: LooseTally) needs { std.sim.Disk } fails { std.sys.IoError } {
+    let _ = std.sim.Disk.run(.Reset)?
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, subsector_tear: seed % 2 == 1 })
+    let v = new_voyage(seed, 1500)
+    let files = provide { std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/js/a")?
+        std.sys.Fs.make_dir_all("/js/msgs")?
+        std.sys.Fs.make_dir_all("/js/made")?
+        for d in ["/js/a", "/js/msgs", "/js/made", "/js", "/"] { sync_folder(d)? }
+        let files = make_loose(mut v, "/js/made")?
+        lose_some(files, mut v.dice, ["/js/a", "/js/msgs"], mut tally)?
+        files
+    }
+    let first = provide { std.sys.SimFs } { look_into("/js/a", v)? }
+    let end = v.history.now.last
+    if first.last < end { tally.behind += 1 }
+    // Power is lost again and again while the store opens; it must not come to another state.
+    for _ in 0..v.dice.roll(4) {
+        let _ = std.sim.Disk.run(.Cut { at: 1 + v.dice.roll(12), before: v.dice.roll(2) == 0 })?
+        let _ = provide { std.sys.SimFs } { try look_into("/js/msgs", v) }
+        if std.sim.Disk.run(.CutState)? is .Cut { hit: true, .. } { tally.again += 1 }
+        let _ = std.sim.Disk.run(.CutCrash { seed: v.dice.roll(1_000_000) })?
+    }
+    let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+    provide { std.sys.SimFs } {
+        let s = open_store("/js/msgs", .File, v.cfg, 1000 + v.time, v.segment)?
+        v.dark = true
+        check_after(mut s, mut v, first, "seed $seed", mut tally)
+        Store.close_quiet(move s)
+    }
+}
+
+test "whatever part of the segments got to the disk, the store is as after a commit" {
+    let t = LooseTally {}
+    provide { std.sim.SimDisk } { for seed in 0..300 { check_loose(seed, mut t)? } }
+    dbg("files whole ${t.whole}, missing ${t.missing}, torn ${t.torn}, with holes ${t.holes}; stores behind ${t.behind}, told ${t.told}, power lost while opening ${t.again}")
+    assert t.whole > 100 && t.missing > 100 && t.torn > 100 && t.holes > 100 && t.behind > 100 && t.again > 100
+}
+
+/// A purge that is not on the disk yet, while a segment with an older gap is written anew. Power is
+/// lost before the purge gets there, but after the new segment did.
+priv fn purge_while_moving(mut s: Store) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 1..41 {
+        let _ = s.append("a", "", "some payload that fills the segment $i".repeat(4), 1)?
+        if i == 5 { let _ = s.remove(3)? }
+        if i % 8 == 0 { s.commit(true)? }
+    }
+    // Little is left of each of the first segments.
+    for i in 4..33 { if i % 8 != 1 { let _ = s.remove(i)? } }
+    for _ in 0..20 {
+        s.commit(false)?
+        s.want_sync()
+        do_a_job(mut s)
+        if s.moving is .Some(_) { break }
+        let _ = s.append("a", "", "more".repeat(40), 1)?
+    }
+    assert s.moving is .Some(_)
+    s.commit(true)?
+    let safe = std.sys.Fs.read(last_segment()?)?
+    let _ = s.purge("", 0, 0)?
+    s.commit(false)?
+    // Only what the rewriting needs, not a sync of the purge.
+    for _ in 0..10 {
+        if s.moving is .None { break }
+        assert s.safe_seq() > 0 && s.late.len_linear() == 0
+        do_a_job(mut s)
+    }
+    assert s.sure.first == 1
+    safe
+}
+
+priv fn last_segment() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = segment_files("/js/msgs")?
+    names[names.len() - 1].clone()
+}
+
+priv fn do_a_job(mut s: Store) needs { std.sys.Fs } { if s.take_job(1) is .Some(job) { s.job_done(run_job(job)) } }
+
+test "a segment written anew does not tell of a purge that is not on the disk" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/js/msgs", .File, StreamConfig {}, 1, 1500)?
+        let made = try purge_while_moving(mut s)
+        Store.close_quiet(move s)
+        std.sys.Fs.write(last_segment()?, made?)?
+        let again = open_store("/js/msgs", .File, StreamConfig {}, 1, 1500)?
+        let got = read_store(mut again)
+        let warnings = again.take_warnings()
+        Store.close_quiet(move again)
+        assert warnings.is_empty()
+        assert got.first == 1 && got.msgs.len() > 8
+        for m in got.msgs { assert m.seq != 3 && (m.seq < 4 || m.seq > 32 || m.seq % 8 == 1) }
+    }
+}
+
+/// Adds five messages, more than one segment full, and commits them.
+priv fn add_five(mut s: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..5 { let _ = s.append("a", "", "some payload that fills the segment $i".repeat(8), 1)? }
+    s.commit(false)?
+}
+
+priv fn fail_sync(mut s: Store, began: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    add_five(mut s)?
+    s.want_sync()
+    do_jobs(mut s)
+    assert s.safe_seq() == 5
+    add_five(mut s)?
+    s.want_sync()
+    assert s.take_job(7).is_some()
+    // Written while the job is on its way.
+    add_five(mut s)?
+    assert s.safe_seq() == 5
+    assert s.take_job(8) is .None
+    s.job_done(DiskDone { ticket: 7, steps: 0, error: .Some(DiskError { path: "x", kind: .Other { code: 5 }, began }) })
+    assert s.take_warnings().len() == 1
+    if !began {
+        // The file could not be opened a second time: the store syncs the one it has.
+        assert !s.broken() && s.safe_seq() == 15
+        return
+    }
+    assert s.broken() && s.safe_seq() == 5
+    assert s.take_job(9) is .None
+    assert (try s.append("a", "", "", 1)).is_err()
+    assert (try s.commit(true)).is_err()
+    assert s.safe_seq() == 5
+}
+
+test "a sync that fails in a job breaks the store, and nothing after it counts as safe" {
+    provide { std.sim.SimDisk } {
+        for began in [true, false] {
+            let _ = std.sim.Disk.run(.Reset)?
+            provide { std.sys.SimFs } {
+                let s = open_store("/js/msgs", .File, StreamConfig {}, 1, 1500)?
+                let done = try fail_sync(mut s, began)
+                Store.close_quiet(move s)
+                done?
+            }
+        }
+    }
 }
 
 @derive(Copy)
@@ -550,6 +859,7 @@ priv fn check_faulty(mut s: Store, mut v: Voyage, name: str, mut tally: FaultTal
             check_same(mut s, v.history.now)
             // The failed batch may be there or not, and the system may have dropped what was not synced.
             v.history.now = move tried
+            v.history.job = .None
             reopen_store(mut s, "/js/msgs", v.cfg, v.segment)?
             let got = read_store(mut s)
             let found = v.history.find(got, v.history.last_snap(true))
@@ -562,7 +872,12 @@ priv fn check_faulty(mut s: Store, mut v: Voyage, name: str, mut tally: FaultTal
         }
         check_same(mut s, v.history.now)
     }
-    tally.warned += s.take_warnings().len()
+    for w in s.take_warnings() {
+        tally.warned += 1
+        // The disk refuses work here, but it changes nothing.
+        if w.contains("DAMAGED") { dbg("$name: $w") }
+        assert !w.contains("DAMAGED")
+    }
     s.commit(true)?
     reopen_store(mut s, "/js/msgs", v.cfg, v.segment)?
     check_same(mut s, v.history.now)
@@ -791,6 +1106,7 @@ test "sequences are never used again, whatever is removed" {
             let seq = try s.append("a", "", "some text to fill the segments", 5)
             if round % 3 == 0 { let _ = try s.remove(99 + round) } else { let _ = try s.purge("", 0, 0) }
             let done = try s.commit(true)
+            do_jobs(mut s)
             Store.close_quiet(move s)
             assert first.first_seq == 99 + round && first.last_seq == 98 + round
             assert seq.is_ok() && seq.ok() == .Some(99 + round)
@@ -989,6 +1305,7 @@ priv fn check_flaky_state(mut s: Store, mut v: Voyage, name: str) needs { std.sy
     if found is .None { dbg("$name: ${got.msgs.len()} messages, last ${got.last}; expected from commit $least of ${v.history.snaps.len()} on") }
     assert found.is_some() && s.read_errors == 0
     got.log = got.msgs.clone()
+    v.history.job = .None
     if v.dark { v.history.snaps.clear() } else { v.history.snaps.truncate((found ?? 0) + 1) }
     v.history.snaps.push(StoreSnap { state: got.clone(), synced: v.dark })
     v.history.now = move got
@@ -1043,6 +1360,7 @@ priv fn check_cleaned(v: Voyage) needs { std.sys.Fs } fails { std.sys.IoError } 
             s.commit(false)?
             let _ = s.purge("", 0, 0)?
             s.commit(false)?
+            do_jobs(mut s)
         }
     }
     Store.close_quiet(move s)
@@ -1320,7 +1638,7 @@ priv fn forge_record(mut out: std.bytes.Bytes, salt: u32, mut d: StoreDice) {
         }
         2 => {
             let g = Segment { number: forged_number(mut d), upto: forged_number(mut d), base: forged_number(mut d), bytes: std.bytes.Bytes.new() }
-            put_head(mut out, salt, g, 5, forged_number(mut d))
+            put_head(mut out, salt, g, forged_number(mut d), 5)
         }
         _ => {
             let at = out.len()
@@ -1416,6 +1734,18 @@ priv fn put_traps(mut s: Store, bytes: std.bytes.Bytes) needs { std.sys.Fs } fai
     }
 }
 
+/// Whether byte `place` of a good segment belongs to a message, or with `rest` any byte from there on.
+priv fn in_message(bytes: Vec<u8>, place: u64, rest: bool, salt: u32) -> bool {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let len = whole_record(bytes, at, salt)
+        if place < at + len && is_message(bytes[at..at + len]) { return true }
+        if place < at + len && !rest { return false }
+        at += len
+    }
+    false
+}
+
 test "messages that contain records are only messages" {
     provide { std.sys.MemFs } {
         // Even with the right salt, whole files give nothing away.
@@ -1435,7 +1765,8 @@ test "messages that contain records are only messages" {
         }
         // Torn or damaged, a file is searched for the next record. Another salt is of no use then.
         let s = open_store("/m", .File, StreamConfig {}, 1, 100_000)?
-        let wrong = s.salt ^ 1
+        let salt = s.salt
+        let wrong = salt ^ 1
         let done = try put_traps(mut s, trap_bytes(wrong))
         Store.close_quiet(move s)
         done?
@@ -1454,7 +1785,7 @@ test "messages that contain records are only messages" {
             let n = count_true(mut k)
             let told = k.take_warnings().len()
             Store.close_quiet(move k)
-            assert n < 12 && (told > 0 || at % 3 == 0)
+            assert (n < 12 || !in_message(good, at, at % 3 == 0, salt)) && (told > 0 || at % 3 == 0)
             assert at % 3 == 0 || n >= 9
             fewest = std.num.min(fewest, n)
         }

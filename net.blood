@@ -187,6 +187,9 @@ pub linear struct Server {
     /// `Broker.interest_version` before its last turn.
     priv engine_interest: u64 = 0
     priv engine_rest_until: u64 = 0
+    /// One while a thread does its work on files.
+    priv disk: Vec<Disk>
+    priv jobs_done: bool = false
     /// Lines of the engine this second.
     priv engine_notes: u64 = 0
 
@@ -248,6 +251,7 @@ pub fn Server.open(mut cfg: Config) -> Server needs { std.sys.Net, std.sys.Poll,
         spare_in: std.bytes.Bytes.new()
         spare_out: std.bytes.Bytes.new()
         engine: Vec.new_linear<JetStream>()
+        disk: Vec.new_linear<Disk>()
         monitor: Monitor.new(std.sys.Clock.now(), std.sys.Clock.wall())
         http_listener: .None
         http_fds: Vec.new_linear<Option<std.os.Fd>>()
@@ -269,6 +273,26 @@ pub fn Server.use_tls(mut s: Server, move id: Identity) {
 /// The server closes `engine` when it is closed itself.
 pub fn Server.use_engine(mut s: Server, move engine: JetStream) { s.engine.push_linear(move engine) }
 
+/// Wakes the loop from another thread.
+pub fn Server.waker(mut s: Server) -> std.sys.Waker fails { std.sys.IoError } { s.poll.waker(std.sys.WAKE_TOKEN)? }
+
+/// From now on the engine's work on files is done by the thread behind `disk`, until `leave_disk`.
+pub fn Server.use_disk(mut s: Server, move disk: Disk) {
+    s.disk.push_linear(move disk)
+    if s.engine.len_linear() > 0 { s.engine[0].apart = true }
+}
+
+/// Waits for what the thread has to do and lets go of it. What comes later is done by the loop itself.
+pub fn Server.leave_disk(mut s: Server) needs { std.sys.Fs } {
+    let .Ok(disk) = move (try s.disk.pop_linear()) else { return }
+    let last = disk.finish()
+    disk.close()
+    if s.engine.is_empty_linear() { return }
+    s.engine[0].apart = false
+    for done in last { s.engine[0].job_done(done.clone()) }
+    for job in s.engine[0].take_jobs() { s.engine[0].job_done(run_job(job)) }
+}
+
 /// Binds the monitoring port and writes the bound one back to `cfg.http_port`.
 pub fn Server.open_monitor(mut s: Server, mut cfg: Config, port: u16) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let listener = listen_on(http_host(cfg), port, 64)?
@@ -289,7 +313,9 @@ priv fn close_all(move fds: Vec<Option<std.os.Fd>>) needs { std.sys.Net } {
 
 /// `failed` is set when the engine could not bring everything to the disk.
 pub fn Server.close(move s: Server, mut b: Broker, log: Log, mut failed: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
-    let Server { poll, listener, fds, parting_fds, http_listener, http_fds, identity, secure, engine, .. } = move s
+    s.leave_disk()
+    let Server { poll, listener, fds, parting_fds, http_listener, http_fds, identity, secure, engine, disk, .. } = move s
+    for d in move disk { d.close() }
     // First, while the port still tells a new server that this one is there.
     for js in move engine {
         for problem in js.close(mut b) {
@@ -307,16 +333,20 @@ pub fn Server.close(move s: Server, mut b: Broker, log: Log, mut failed: bool) n
     if move identity is .Some(server) { server.close() }
 }
 
-/// Serves until a stop signal arrives or the queue fails.
-pub fn Server.run(mut s: Server, mut b: Broker, log: Log)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Fs, std.os.Libc }
-    fails { std.sys.IoError }
-{
+/// The signals that end the server. Open them before any thread starts: a thread that does not have
+/// them blocked could get them, and then the process ends at once.
+pub fn stop_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } {
     let stops: Vec<std.sys.Signal> = [.Int, .Term]
     // Ctrl-Break.
     if std.os.target() is .Windows { stops.push(.Quit) }
-    let signals = std.sys.Signals.open(stops)?
-    defer { let _ = try std.sys.Signals.close(move signals) }
+    std.sys.Signals.open(stops)?
+}
+
+/// Serves until a stop signal arrives or the queue fails.
+pub fn Server.run(mut s: Server, mut b: Broker, signals: std.sys.SignalWatcher, log: Log)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError }
+{
     let longest = SECOND
     if std.sys.Signals.poll_fd(signals) is .Some(fd) {
         std.sys.Poll.register_fd(mut s.poll, fd, std.sys.Token { raw: STOP_SIGNAL }, std.sys.Interest.of(.Readable))?
@@ -338,7 +368,10 @@ pub fn Server.run(mut s: Server, mut b: Broker, log: Log)
         let http_accept = false
         for ev in events {
             let id = ev.token.raw
-            if id == LISTENER {
+            if ev.token == std.sys.WAKE_TOKEN {
+                // The turn below picks up the results.
+                s.jobs_done = true
+            } else if id == LISTENER {
                 accept = true
             } else if id == HTTP_LISTENER {
                 http_accept = true
@@ -386,6 +419,7 @@ pub fn Server.run(mut s: Server, mut b: Broker, log: Log)
     }
 
     log.line("INF", "Initiating Shutdown...")
+    s.leave_disk()
     let now = std.sys.Clock.now()
     let last = now + ENGINE_LAST_NS
     // What it sends may come back to it as input.
@@ -406,7 +440,7 @@ priv fn Server.wake_at(s: Server, b: Broker, next_tick: u64) -> u64 {
 /// When the engine has something to do, 0 for now.
 priv fn Server.engine_at(s: Server, b: Broker) -> u64 {
     if s.engine.is_empty_linear() { return std.u64.MAX }
-    if b.inbox.len() > 0 { return 0 }
+    if b.inbox.len() > 0 || s.jobs_done { return 0 }
     let at = if s.engine_more || b.interest_version != s.engine_interest { 0 } else { s.engine[0].wake_at() }
     std.num.max(at, s.engine_rest_until)
 }
@@ -418,7 +452,15 @@ priv fn Server.run_engine(mut s: Server, mut b: Broker) -> bool needs { std.sys.
     if s.engine_at(b) > now { return false }
     s.engine_interest = b.interest_version
     b.lagging = false
+    if s.jobs_done && s.disk.len_linear() > 0 { for done in s.disk[0].take_done() { s.engine[0].job_done(done.clone()) } }
+    s.jobs_done = false
     s.engine_more = s.engine[0].turn(mut b, now, std.sys.Clock.wall().ns)
+    while s.disk.len_linear() > 0 {
+        for job in s.engine[0].take_jobs() { s.disk[0].hand_in(job.clone()) }
+        if !s.engine[0].is_far_behind() { break }
+        s.disk[0].wait()
+        for done in s.disk[0].take_done() { s.engine[0].job_done(done.clone()) }
+    }
     for warning in s.engine[0].take_warnings() {
         s.engine_notes += 1
         if s.engine_notes > ENGINE_NOTES_MAX { continue }

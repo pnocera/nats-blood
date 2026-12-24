@@ -151,7 +151,11 @@ func run(list servers) error {
 		if s.Server, err = natsd.Start(s.path, args...); err != nil {
 			return err
 		}
-		defer s.Stop()
+		defer func() {
+			if err := s.Stop(); err != nil {
+				log.Print(err)
+			}
+		}()
 	}
 	for round := range *rounds {
 		for _, c := range cases {
