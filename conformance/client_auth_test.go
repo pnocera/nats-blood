@@ -3,6 +3,8 @@ package conformance
 import (
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -25,11 +27,11 @@ func usersFile(t *testing.T) string {
 ] }`, pubA))
 }
 
-// refusedAt checks that a connection is refused with the error a client expects. The server closes
-// with the PING of the client still unread, so the connection may be reset before the client has
-// read the error: the Go server has this race too, hence the attempts.
+// refusedAt checks that a connection is refused with the error a client expects. The Blood server gets
+// one attempt, more only if a busy machine lets it run out of time.
 func refusedAt(t *testing.T, s *natsd.Server, opts ...nats.Option) {
 	t.Helper()
+	isGo := !isBlood(s)
 	var err error
 	for range 5 {
 		var nc *nats.Conn
@@ -42,9 +44,22 @@ func refusedAt(t *testing.T, s *natsd.Server, opts ...nats.Option) {
 			return
 		}
 		t.Logf("refused, but with: %v", err)
+		if !isGo && !isLate(err) {
+			break
+		}
 	}
-	t.Errorf("%v instead of %v", err, nats.ErrAuthorization)
+	if !isGo || !isCut(err) || !neverHeard(t, []string{"-ERR 'Authorization Violation'"}) {
+		t.Errorf("%v instead of %v", err, nats.ErrAuthorization)
+	}
 }
+
+func isLate(err error) bool {
+	var ne net.Error
+	return errors.Is(err, nats.ErrTimeout) || errors.As(err, &ne) && ne.Timeout()
+}
+
+// isCut tells whether a connection ended without a word.
+func isCut(err error) bool { return errors.Is(err, io.EOF) || strings.Contains(err.Error(), "wsa") }
 
 func roundTripWith(t *testing.T, nc *nats.Conn) {
 	t.Helper()

@@ -1,10 +1,12 @@
 package wire
 
 import (
+	"errors"
 	"hash/fnv"
 	"io"
 	"math/rand/v2"
 	"net"
+	"os"
 	"strings"
 	"time"
 
@@ -50,8 +52,12 @@ func Secure(addr, scenario string) (Dial, Cut) {
 			s.clear = append(s.clear, b[0])
 		}
 		if strings.HasPrefix(scenario, "max_connections") {
-			// Bytes sent to a server that refuses this connection make the refusal get lost.
-			time.Sleep(50 * time.Millisecond)
+			// A client that listens before it says hello hears the refusal of either server.
+			nc.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+			if _, err := io.Copy(io.Discard, seen); err == nil || !errors.Is(err, os.ErrDeadlineExceeded) {
+				return &refused{nc, seen.bytes}, nil
+			}
+			nc.SetDeadline(time.Now().Add(20 * time.Second))
 		}
 		s.Conn = tls13.New(seen, tls13.Options{Suites: []uint16{[]uint16{tls13.AES128, tls13.AES256, tls13.CHACHA}[s.rand.IntN(3)]}})
 		if err := s.Conn.Handshake(); err != nil {

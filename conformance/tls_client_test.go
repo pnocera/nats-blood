@@ -55,13 +55,7 @@ func TestTLSClient(t *testing.T) {
 			p := startPair(t, "-c", configFile(t, keys.Block("p256", conf.block)+conf.top))
 			atOnce(t, clients, func(cl client) string { return cl.name }, func(t *testing.T, cl client) {
 				compareAnswers(t, p, "client "+cl.name+", "+conf.name, func(s *natsd.Server) []string {
-					for attempt := 1; ; attempt++ {
-						answer := entersBy(s, cl.scheme, cl.opts)
-						// Windows may drop the last words of a server that refuses: see refusedAt.
-						if attempt == 6 || !strings.Contains(answer, "wsa") && !strings.Contains(answer, "EOF") {
-							return []string{answer}
-						}
-					}
+					return []string{entersBy(s, cl.scheme, cl.opts)}
 				})
 			})
 		})

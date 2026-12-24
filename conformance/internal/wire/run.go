@@ -64,18 +64,60 @@ func (t *Transcript) Once(line string) *Transcript {
 	return c
 }
 
-// EqualButEnd tells whether two transcripts differ only in the error before a close. A server that
-// closes with bytes left to read resets the connection, and what it sent last may get lost. Records
-// make that likely.
-func (t *Transcript) EqualButEnd(o *Transcript) bool {
-	strip := func(lines []string) []string {
-		if !slices.ContainsFunc(lines, func(l string) bool { return strings.HasSuffix(l, "(closed)") }) {
-			return lines
-		}
-		return slices.DeleteFunc(slices.Clone(lines), func(l string) bool { return strings.Contains(l, "\"-ERR ") })
+// Lost compares two transcripts that may lack the error right before a close: a server that closes with
+// bytes left to read resets the connection, and what it sent last may get lost. It returns the errors
+// that a lacks and those that b lacks, and false if anything else is different.
+func Lost(a, b *Transcript) (inA, inB []string, ok bool) {
+	if len(a.Steps) != len(b.Steps) || !slices.Equal(a.Pool, b.Pool) {
+		return nil, nil, false
 	}
-	same := func(a, b []string) bool { return slices.Equal(strip(a), strip(b)) }
-	return slices.EqualFunc(t.Steps, o.Steps, same) && same(t.Tail, o.Tail) && slices.Equal(t.Pool, o.Pool)
+	compare := func(x, y []string) bool {
+		for len(x) > 0 || len(y) > 0 {
+			switch {
+			case len(x) > 0 && len(y) > 0 && x[0] == y[0]:
+				x, y = x[1:], y[1:]
+			case lastWords(x, y) != "":
+				inB = append(inB, lastWords(x, y))
+				x = x[1:]
+			case lastWords(y, x) != "":
+				inA = append(inA, lastWords(y, x))
+				y = y[1:]
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	for i := range a.Steps {
+		if !compare(a.Steps[i], b.Steps[i]) {
+			return nil, nil, false
+		}
+	}
+	return inA, inB, compare(a.Tail, b.Tail)
+}
+
+// lastWords returns the error at the start of `full` if `short` goes on with the close after it.
+func lastWords(full, short []string) string {
+	if len(full) < 2 || len(short) == 0 || full[1] != short[0] || !strings.HasSuffix(full[1], "(closed)") {
+		return ""
+	}
+	i := strings.Index(full[0], "\"-ERR ")
+	if i < 0 {
+		return ""
+	}
+	return strings.Trim(full[0][i:], "\"")
+}
+
+// Wordless tells whether a server closed a connection without saying why.
+func (t *Transcript) Wordless() bool {
+	for _, lines := range append(slices.Clone(t.Steps), t.Tail) {
+		for i, l := range lines {
+			if strings.HasSuffix(l, "(closed)") && (i == 0 || !strings.Contains(lines[i-1], "\"-ERR ")) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 const (
@@ -259,7 +301,7 @@ func Run(dial Dial, sc *Scenario, quiet time.Duration, ref *Transcript) (*Transc
 			c.pooled = slices.Contains(sc.Pool, st.Conn)
 			byName[st.Conn] = c
 			conns = append(conns, c)
-			for end := time.Now().Add(patience); time.Now().Before(end); {
+			for end := time.Now().Add(5 * late); time.Now().Before(end); { // for INFO, on a busy machine
 				if _, f, _, closed, _ := c.look(nil, false); len(f) > 0 || closed {
 					if len(f) > 0 {
 						c.nonce = nonceOf(f[0].line)

@@ -343,7 +343,7 @@ pub fn Server.run(mut s: Server, mut b: Broker, log: Log)
             } else if id == HTTP_LISTENER {
                 http_accept = true
             } else if id >= PARTING_FIRST {
-                s.on_parting_event(id - PARTING_FIRST, ev.error)
+                s.on_parting_event(id - PARTING_FIRST)
             } else if id >= HTTP_FIRST {
                 s.on_http_event(id - HTTP_FIRST, now)
             } else if id != STOP_SIGNAL {
@@ -596,13 +596,14 @@ priv fn Server.part(mut s: Server, mut b: Broker, slot: u64, now: u64) needs { s
     }
 }
 
-priv fn Server.on_parting_event(mut s: Server, i: u64, failed: bool) needs { std.sys.Net, std.sys.Poll } {
+/// The event may be an old one, for a socket that had this place before. So only the read decides.
+priv fn Server.on_parting_event(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll } {
     if i >= s.parting_fds.len() { return }
     let .Some(fd) = s.parting_fds[i] else { return }
     s.spare_in.clear()
     let on = match (try std.sys.Net.recv_upto(fd, mut s.spare_in, READ_MAX)) {
         .Ok(n) => n > 0 && s.partings.take(i, n)
-        .Err(e) => is_retry(e) && !failed
+        .Err(e) => is_retry(e)
     }
     s.spare_in.clear()
     if !on { s.drop_parting(i) }

@@ -25,10 +25,17 @@ func TestJSTimes(t *testing.T) {
 			name = "go"
 		}
 		for _, storage := range storages() {
-			t.Run(name+"/"+storage, func(t *testing.T) {
-				t.Parallel()
-				times(t, startJS(t, path, ""), storage)
-			})
+			// The requests of one connection wait for each other, those of others need not.
+			for _, own := range []bool{false, true} {
+				busy := "busy on the same connection"
+				if own {
+					busy = "busy on others"
+				}
+				t.Run(name+"/"+storage+"/"+busy, func(t *testing.T) {
+					t.Parallel()
+					times(t, startJS(t, path, ""), storage, own)
+				})
+			}
 		}
 	}
 }
@@ -41,7 +48,7 @@ type arrival struct {
 	head  string
 }
 
-func times(t *testing.T, s interface{ URL() string }, storage string) {
+func times(t *testing.T, s interface{ URL() string }, storage string, own bool) {
 	nc, err := nats.Connect(s.URL())
 	must(t, err)
 	defer nc.Close()
@@ -55,6 +62,12 @@ func times(t *testing.T, s interface{ URL() string }, storage string) {
 	stop := make(chan struct{})
 	var busy sync.WaitGroup
 	for i := range 4 { // others make and delete streams all the time
+		other := nc
+		if own {
+			other, err = nats.Connect(s.URL())
+			must(t, err)
+			defer other.Close()
+		}
 		busy.Go(func() {
 			for n := 0; ; n++ {
 				select {
@@ -63,8 +76,8 @@ func times(t *testing.T, s interface{ URL() string }, storage string) {
 				default:
 				}
 				name := fmt.Sprintf("BUSY%d", i)
-				nc.Request("$JS.API.STREAM.CREATE."+name, fmt.Appendf(nil, `{"name":%q,"subjects":["busy.%d"]}`, name, i), 30*time.Second)
-				nc.Request("$JS.API.STREAM.DELETE."+name, nil, 30*time.Second)
+				other.Request("$JS.API.STREAM.CREATE."+name, fmt.Appendf(nil, `{"name":%q,"subjects":["busy.%d"]}`, name, i), 30*time.Second)
+				other.Request("$JS.API.STREAM.DELETE."+name, nil, 30*time.Second)
 			}
 		})
 	}

@@ -485,11 +485,14 @@ func compareOrder(t *testing.T, p *pair, oc orderCase) {
 		}()
 		return out
 	}
-	var ref, got orderResult
-	for attempt := 1; ; attempt++ {
+	alone := p.got == p.ref
+	both := func() (orderResult, orderResult) {
 		one, two := play(p.ref), play(p.got)
-		ref, got = <-one, <-two
-		if isEarly && p.got != p.ref {
+		return <-one, <-two
+	}
+	ref, got := both()
+	for attempt := 1; ; attempt++ {
+		if isEarly && !alone {
 			// The same answer, without the wait.
 			last := len(got.story) - 1
 			if last >= 0 && len(ref.story) > 0 && ref.story[len(ref.story)-1].when-got.story[last].when > 700*time.Millisecond {
@@ -503,15 +506,28 @@ func compareOrder(t *testing.T, p *pair, oc orderCase) {
 			break
 		}
 		t.Logf("attempt %d\ngo:    %s\n%s: %s", attempt, ref, gotName(), got)
-		// A server that closes with bytes left to read resets the connection, and the client may then
-		// lose the last ones it was sent. On a quiet Windows machine this happens to Go five times out of six.
-		// On a busy machine the reference may have been late: only then does the other server get a
-		// second try.
-		lost := ref.closed() && got.closed()
-		if attempt == 60 || !lost && ref.equal(<-play(p.ref)) {
-			t.Errorf("different")
-			return
+		words := ref.missing(got)
+		if words == nil && alone {
+			words = got.missing(ref)
 		}
+		if words != nil && attempt == 10 {
+			if neverHeard(t, words) {
+				break
+			}
+		} else if words != nil && alone {
+			ref, got = both()
+			continue
+		} else if words != nil {
+			ref = <-play(p.ref)
+			continue
+		} else if attempt < 10 && got.missing(ref) == nil && !ref.equal(<-play(p.ref)) {
+			// On a busy machine the reference may have been late: only then does the other server get a
+			// second try.
+			ref, got = both()
+			continue
+		}
+		t.Errorf("different")
+		return
 	}
 	t.Logf("go: %s", ref)
 	if p.got != p.ref {
@@ -519,8 +535,24 @@ func compareOrder(t *testing.T, p *pair, oc orderCase) {
 	}
 }
 
-func (r orderResult) closed() bool {
-	return len(r.story) > 0 && r.story[len(r.story)-1].what == "(closed)"
+// missing is like the function, for what the client heard and for what came on the wire.
+func (r orderResult) missing(full orderResult) []string {
+	a, b := r.whats(), full.whats()
+	heard, wire := missing(r.heard, full.heard), missing(a, b)
+	if heard == nil && !sameAnswers(r.heard, full.heard) || wire == nil && !sameAnswers(a, b) {
+		return nil
+	}
+	if len(wire) > 0 && (len(heard) == 0 || !strings.HasPrefix(heard[0], "-ERR ")) {
+		return wire
+	}
+	return heard
+}
+
+func (r orderResult) whats() (out []string) {
+	for _, s := range r.story {
+		out = append(out, s.what)
+	}
+	return out
 }
 
 func (r orderResult) equal(o orderResult) bool {

@@ -38,6 +38,8 @@ anywhere else than on loopback is not started: on Windows it opens a firewall di
   server refuses on purpose. `TestConfigErrorsHideSecrets` reads the messages of the Blood server.
 - `monitor_test.go`: the monitoring pages of both servers after the same traffic, and a search for
   every credential in the answers and the log.
+- `last_words_test.go`: refused clients that go on sending. They must hear the last `-ERR` of the Blood
+  server, on Windows too.
 - `client_test.go`, `client_auth_test.go`: behaviour through nats.go, in clear text and over TLS.
 - `tls_order_test.go`, `tls_info_test.go`: which bytes a server sends, in clear text or not, and when,
   for each way to start TLS and for clients that do it early, late, badly or not at all.
@@ -56,7 +58,8 @@ anywhere else than on loopback is not started: on Windows it opens a firewall di
   lose acknowledgements of consumers, which is only logged.
 - `js_extreme_test.go`: every number of a client at the ends of its range. The server must live on after
   a publish, a delete and a restart. The default run takes one value of each.
-- `js_times_test.go`: nothing early, nothing missing, nothing twice, on a server kept busy by others.
+- `js_times_test.go`: nothing early, nothing missing, nothing twice, on a server kept busy by others,
+  over the same connection or over their own.
   `-v` prints how late the latest message was. A delivery scenario that may differ only by lateness
   is played again alone, and fails if it differs again.
 - `js_held_windows_test.go`: a purge while another program holds the files of the stream.
@@ -104,6 +107,10 @@ What is normalised in transcripts: INFO (compared in `info_test.go`), PING from 
 timing), the order in which one message reaches several subscriptions of one connection (map order
 in Go), and which member of a queue group gets a message.
 
-Of a TLS alert, only its presence is compared, and whether it is encrypted. A server that closes with
-bytes left to read resets the connection, and what it sent last may get lost, with both servers: such
-cases are played again a few times.
+Of a TLS alert, only its presence is compared, and whether it is encrypted.
+
+A server that closes with bytes left to read resets the connection, and Windows then drops what the
+client has not read yet, often the last `-ERR`. The Go server is asked again a few times. If it is never
+heard, and nothing else is different, the case is accepted, on Windows only and only for the errors
+listed in `last_words_test.go`. The end of a run counts these cases. The Blood server is asked once: it must
+always be heard.

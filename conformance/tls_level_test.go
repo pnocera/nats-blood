@@ -299,10 +299,15 @@ func TestTLSLevel(t *testing.T) {
 
 func compareAnswers(t *testing.T, p *pair, name string, play func(*natsd.Server) []string) {
 	t.Helper()
+	alone := p.got == p.ref
+	var got []string
 	for attempt := 1; ; attempt++ {
-		ref, got := play(p.ref), play(p.got)
+		ref := play(p.ref)
+		if alone || got == nil {
+			got = play(p.got)
+		}
 		t.Logf("go: %s", strings.Join(ref, ", "))
-		if p.got != p.ref {
+		if !alone {
 			t.Logf("blood: %s", strings.Join(got, ", "))
 			if other, ok := intendedLevel[name]; ok {
 				if sameAnswers(other.want, got) && !sameAnswers(ref, got) {
@@ -320,12 +325,23 @@ func compareAnswers(t *testing.T, p *pair, name string, play func(*natsd.Server)
 		if sameAnswers(ref, got) {
 			return
 		}
-		// The same loss as in compareOrder.
-		last := []string{ref[len(ref)-1], got[len(got)-1]}
-		if attempt == 6 || !slices.Contains(last, "end") && sameAnswers(ref, play(p.ref)) {
-			t.Errorf("different\ngo:    %s\n%s: %s", strings.Join(ref, ", "), gotName(), strings.Join(got, ", "))
-			return
+		words := missing(ref, got)
+		if words == nil && alone {
+			words = missing(got, ref)
 		}
+		if words != nil {
+			if attempt < 6 {
+				continue
+			}
+			if neverHeard(t, words) {
+				return
+			}
+		} else if attempt < 6 && missing(got, ref) == nil && !sameAnswers(ref, play(p.ref)) {
+			got = nil // a busy machine
+			continue
+		}
+		t.Errorf("different\ngo:    %s\n%s: %s", strings.Join(ref, ", "), gotName(), strings.Join(got, ", "))
+		return
 	}
 }
 

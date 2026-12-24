@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -42,6 +43,7 @@ func TestMain(m *testing.M) {
 	}
 	code := m.Run()
 	printAccepted()
+	printUnheard()
 	if certsDir != "" {
 		os.RemoveAll(certsDir)
 	}
@@ -260,10 +262,20 @@ func compareOver(t *testing.T, p *pair, sc *wire.Scenario, secure bool, dial fun
 		return
 	}
 	got := play(p.got, quiet, ref)
-	for try := 0; try < 5 && secure && !got.Equal(ref) && got.EqualButEnd(ref); try++ {
-		t.Logf("the last words of a server got lost:\n%s", wire.SideBySide(sc, "go", gotName(), ref, got))
+	alone := p.got == p.ref
+	for range 5 { // only the Go server is asked again: see last_words_test.go
+		byGo, byGot, ok := wire.Lost(ref, got)
+		mute := runtime.GOOS == "windows" && !alone && ref.Wordless() // perhaps both lost them
+		if !ok || len(byGo) == 0 && !mute && (len(byGot) == 0 || !alone) {
+			break
+		}
+		if len(byGo)+len(byGot) > 0 {
+			t.Logf("the last words of the Go server got lost:\n%s", wire.SideBySide(sc, "go", gotName(), ref, got))
+		}
 		ref = play(p.ref, quiet, nil)
-		got = play(p.got, quiet, ref)
+		if alone {
+			got = play(p.got, quiet, ref)
+		}
 	}
 	if why := intendedCut[sc.Name]; secure && why != "" && !got.Equal(ref) {
 		clear, err := wire.Run(wire.Clear(p.clear(t).Addr()), sc, quiet, nil)
@@ -275,6 +287,12 @@ func compareOver(t *testing.T, p *pair, sc *wire.Scenario, secure bool, dial fun
 	}
 	if secure && !got.Equal(ref) && got.Equal(ref.Once(twice)) {
 		t.Logf("intended difference: %s\n%s", whyTwice, wire.SideBySide(sc, "go", gotName(), ref, got))
+		return
+	}
+	if byGo, byGot, ok := wire.Lost(ref, got); ok && len(byGo)+len(byGot) > 0 {
+		if len(byGot) > 0 && !alone || !neverHeard(t, append(byGo, byGot...)) {
+			t.Errorf("last words got lost\n%s", wire.SideBySide(sc, "go", gotName(), ref, got))
+		}
 		return
 	}
 	if !got.Equal(ref) {
