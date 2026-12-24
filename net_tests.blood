@@ -1,0 +1,23 @@
+namespace nats
+
+test "refused clients get their places in turn, and the oldest gives way" {
+    let p = Partings {}
+    for i in 0..PARTING_MAX { assert p.add(i) == i }
+    assert p.all.len() == PARTING_MAX
+    assert p.is_over(0, PARTING_NS)
+    assert !p.is_over(1, PARTING_NS)
+    assert p.add(PARTING_NS) == 0
+    assert !p.is_over(0, PARTING_NS)
+    assert p.add(PARTING_NS) == 1
+    assert p.all.len() == PARTING_MAX
+}
+
+test "a refused client may only send so much, and whoever follows starts anew" {
+    let p = Partings {}
+    let i = p.add(0)
+    assert p.take(i, PARTING_BYTES - 1)
+    assert !p.take(i, 1)
+    for _ in 1..PARTING_MAX { let _ = p.add(0) }
+    assert p.add(0) == i
+    assert p.take(i, PARTING_BYTES - 1)
+}

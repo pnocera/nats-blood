@@ -11,7 +11,6 @@ priv const HTTP_FIRST: u64 = LISTENER + 3
 
 priv const READ_MIN: u64 = 512
 priv const READ_MAX: u64 = 65_536
-priv const DISCARD_READS: u64 = 32
 /// Windows starts from a small receive window, and a fast publisher then spends most of its time
 /// waiting for it. Accepted sockets inherit this size.
 priv const WINDOWS_RECEIVE_BUFFER: i32 = 1_048_576
@@ -50,6 +49,14 @@ priv const HTTP_LINGER_NS: u64 = 2 * SECOND
 /// After an answer that took `t` to make, the next one waits `HTTP_REST * t`, so monitoring
 /// takes a tenth of the server's time at most.
 priv const HTTP_REST: u64 = 9
+
+/// Refused clients that may still read the last `-ERR`. One more takes the place of the oldest.
+priv const PARTING_MAX: u64 = 256
+/// How long such a client may take to close; it is noticed up to a second later.
+priv const PARTING_NS: u64 = 2 * SECOND
+/// How much it may still send.
+priv const PARTING_BYTES: u64 = 2_097_152
+priv const PARTING_FIRST: u64 = HTTP_FIRST + HTTP_MAX
 
 /// What the queue reports about a descriptor.
 @derive(Copy, Eq)
@@ -116,6 +123,36 @@ priv struct HttpConn {
     watch: Watch = .Input
 }
 
+@derive(Copy)
+priv struct Parting {
+    until: u64 = 0
+    left: u64 = 0
+}
+
+/// The limits of the refused clients. All get the same time, so the places in turn go by age.
+pub struct Partings {
+    priv all: Vec<Parting> = []
+    priv next: u64 = 0
+}
+
+/// The place for one more. If it is in use, that one is the oldest.
+pub fn Partings.add(mut p: Partings, now: u64) -> u64 {
+    let i = p.next
+    p.next = (i + 1) % PARTING_MAX
+    let one = Parting { until: now + PARTING_NS, left: PARTING_BYTES }
+    if i < p.all.len() { p.all[i] = one } else { p.all.push(one) }
+    i
+}
+
+/// Counts what came from `i`. False when that was too much.
+pub fn Partings.take(mut p: Partings, i: u64, n: u64) -> bool {
+    if n >= p.all[i].left { return false }
+    p.all[i].left -= n
+    true
+}
+
+pub fn Partings.is_over(p: Partings, i: u64, now: u64) -> bool { now >= p.all[i].until }
+
 pub linear struct Server {
     priv poll: std.sys.Poller
     priv listener: std.os.Fd
@@ -124,6 +161,9 @@ pub linear struct Server {
     priv links: Vec<Link>
     /// Slots not read from before their `paused_until`.
     priv paused: Vec<u32>
+    priv partings: Partings = Partings {}
+    /// Goes with `partings`.
+    priv parting_fds: Vec<Option<std.os.Fd>>
 
     /// Set if clients may use TLS. `secure` then goes with `fds`.
     priv identity: Option<tls.TlsServer>
@@ -200,6 +240,7 @@ pub fn Server.open(mut cfg: Config) -> Server needs { std.sys.Net, std.sys.Poll,
         fds: Vec.new_linear<Option<std.os.Fd>>()
         links: []
         paused: []
+        parting_fds: Vec.new_linear<Option<std.os.Fd>>()
         identity: .None
         secure: Vec.new_linear<Secure>()
         shaking: []
@@ -248,7 +289,7 @@ priv fn close_all(move fds: Vec<Option<std.os.Fd>>) needs { std.sys.Net } {
 
 /// `failed` is set when the engine could not bring everything to the disk.
 pub fn Server.close(move s: Server, mut b: Broker, log: Log, mut failed: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
-    let Server { poll, listener, fds, http_listener, http_fds, identity, secure, engine, .. } = move s
+    let Server { poll, listener, fds, parting_fds, http_listener, http_fds, identity, secure, engine, .. } = move s
     // First, while the port still tells a new server that this one is there.
     for js in move engine {
         for problem in js.close(mut b) {
@@ -260,6 +301,7 @@ pub fn Server.close(move s: Server, mut b: Broker, log: Log, mut failed: bool) n
     std.sys.Net.close_quiet(move listener)
     if move http_listener is .Some(fd) { std.sys.Net.close_quiet(move fd) }
     close_all(move fds)
+    close_all(move parting_fds)
     close_all(move http_fds)
     Vec.drain_with<Secure>(move secure) { move c => c.wipe() }
     if move identity is .Some(server) { server.close() }
@@ -300,6 +342,8 @@ pub fn Server.run(mut s: Server, mut b: Broker, log: Log)
                 accept = true
             } else if id == HTTP_LISTENER {
                 http_accept = true
+            } else if id >= PARTING_FIRST {
+                s.on_parting_event(id - PARTING_FIRST, ev.error)
             } else if id >= HTTP_FIRST {
                 s.on_http_event(id - HTTP_FIRST, now)
             } else if id != STOP_SIGNAL {
@@ -329,6 +373,7 @@ pub fn Server.run(mut s: Server, mut b: Broker, log: Log)
         }
         if now >= next_second {
             s.expire_http(now)
+            s.expire_partings(now)
             s.listen_again()
             if s.refused > HANDSHAKE_NOTES_MAX { s.notes.push(("ERR", "TLS handshake error: ${s.refused - HANDSHAKE_NOTES_MAX} more in the last second")) }
             s.refused = 0
@@ -496,7 +541,7 @@ priv fn Server.flush(mut s: Server, mut b: Broker, slot: u64, now: u64) needs { 
         .Closing => {
             if s.write(mut b, slot, now) {
                 s.say_goodbye(slot)
-                s.discard_input(mut b, slot)
+                if !s.has_output(b, slot) { return s.part(mut b, slot, now) }
             }
             false
         }
@@ -534,14 +579,46 @@ priv fn Server.write(mut s: Server, mut b: Broker, slot: u64, now: u64) -> bool 
     alive
 }
 
-/// Closing a socket with unread input resets the connection, and Windows then takes the last
-/// `-ERR` back from the peer. A client that keeps sending is only listened to for so long.
-priv fn Server.discard_input(s: Server, mut b: Broker, slot: u64) needs { std.sys.Net } {
-    let .Some(fd) = s.fds[slot] else { return }
-    for _ in 0..DISCARD_READS {
-        b.clients[slot].rx.clear()
-        let n = std.sys.Net.recv_upto(fd, mut b.clients[slot].rx, READ_MAX) ?? 0
-        if n == 0 { return }
+/// Ends our side of a connection only. Its slot is free, but the socket stays until the peer has
+/// closed too: input that comes after a close resets the connection, and Windows then takes the last
+/// `-ERR` back from the peer. Many clients send `PING` just after `CONNECT`, so that is common.
+priv fn Server.part(mut s: Server, mut b: Broker, slot: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let taken = s.forget_client(mut b, slot)
+    if move taken is .Some(fd) {
+        std.sys.Net.shutdown_write(fd) ?? ()
+        let i = s.partings.add(now)
+        if i == s.parting_fds.len() { s.parting_fds.push_linear(.None) }
+        s.drop_parting(i)
+        let watched = (try std.sys.Poll.register_fd(mut s.poll, fd.borrow(), std.sys.Token { raw: PARTING_FIRST + i }, std.sys.Interest.of(.Readable))) is .Ok(_)
+        let old = std.mem.replace<Option<std.os.Fd>>(mut s.parting_fds[i], .Some(move fd))
+        if move old is .Some(stale) { std.sys.Net.close_quiet(move stale) }
+        if !watched { s.drop_parting(i) }
+    }
+}
+
+priv fn Server.on_parting_event(mut s: Server, i: u64, failed: bool) needs { std.sys.Net, std.sys.Poll } {
+    if i >= s.parting_fds.len() { return }
+    let .Some(fd) = s.parting_fds[i] else { return }
+    s.spare_in.clear()
+    let on = match (try std.sys.Net.recv_upto(fd, mut s.spare_in, READ_MAX)) {
+        .Ok(n) => n > 0 && s.partings.take(i, n)
+        .Err(e) => is_retry(e) && !failed
+    }
+    s.spare_in.clear()
+    if !on { s.drop_parting(i) }
+}
+
+priv fn Server.expire_partings(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..s.parting_fds.len() {
+        if s.parting_fds[i] is .Some(_) && s.partings.is_over(i, now) { s.drop_parting(i) }
+    }
+}
+
+priv fn Server.drop_parting(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let taken = std.mem.replace<Option<std.os.Fd>>(mut s.parting_fds[i], .None)
+    if move taken is .Some(fd) {
+        std.sys.Poll.deregister_fd(mut s.poll, fd.borrow()) ?? ()
+        std.sys.Net.close_quiet(move fd)
     }
 }
 
@@ -838,15 +915,18 @@ priv fn set_watch(mut poll: std.sys.Poller, fd: std.os.Fd, id: u64, old: Watch, 
 }
 
 priv fn Server.drop_client(mut s: Server, mut b: Broker, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    let taken = s.forget_client(mut b, slot)
+    if move taken is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+/// Frees the slot of a client and gives its socket, which the queue no longer reports.
+priv fn Server.forget_client(mut s: Server, mut b: Broker, slot: u64) -> Option<std.os.Fd> needs { std.sys.Poll } {
     s.log_closed(b, slot)
     b.close(slot)
     if s.links[slot].stage != .Clear { s.secure[slot].reset() }
     s.links[slot] = Link {}
-    let taken = std.mem.replace<Option<std.os.Fd>>(mut s.fds[slot], .None)
-    if move taken is .Some(fd) {
-        std.sys.Poll.deregister_fd(mut s.poll, fd.borrow()) ?? ()
-        std.sys.Net.close_quiet(move fd)
-    }
+    if s.fds[slot] is .Some(fd) { std.sys.Poll.deregister_fd(mut s.poll, fd.borrow()) ?? () }
+    std.mem.replace<Option<std.os.Fd>>(mut s.fds[slot], .None)
 }
 
 /// `ip:port - cid:n`, as much of it as is known.
