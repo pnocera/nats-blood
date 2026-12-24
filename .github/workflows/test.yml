@@ -1,0 +1,187 @@
+name: Test
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call: # release.yml publishes the files that passed here
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # The server that the suite compares with, github.com/nats-io/nats-server.
+  NATS_SERVER: a46044961ecde6ae63d625c8903392ea42cf3fa9
+
+jobs:
+  go:
+    name: gofmt and vet
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: conformance/go.mod
+          cache-dependency-path: '**/go.sum'
+      - name: gofmt
+        run: |
+          bad=$(gofmt -l conformance tools)
+          if [ -n "$bad" ]; then echo "$bad"; exit 1; fi
+      - name: go vet
+        run: |
+          for os in linux windows; do
+            GOOS=$os go -C conformance vet ./...
+            GOOS=$os go -C tools vet ./...
+          done
+      - name: Tables of the bench
+        run: go -C conformance test ./cmd/bench
+
+  units:
+    name: Unit tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - run: blood --no-color test --timeout 180
+
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Not ubuntu-latest: the binary must start on systems with an older glibc.
+          - { target: linux-x86_64, os: ubuntu-24.04, exe: nats-blood }
+          - { target: windows-x86_64, os: windows-latest, exe: nats-blood.exe }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      EXE: ${{ matrix.exe }}
+      BLOOD_NO_RELR: 1 # else a build on a recent Linux needs glibc 2.36
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+        id: blood
+      - run: |
+          mkdir -p out/licenses/blood
+          blood --no-color build nats.main --release -o "out/$EXE"
+      - name: Start it once
+        run: |
+          "out/$EXE" --version
+          "out/$EXE" --help
+      - name: Needs no glibc newer than 2.34
+        if: runner.os == 'Linux'
+        run: |
+          # GLIBC_ABI_DT_RELR, of glibc 2.36, sorts after the numbers.
+          newest=$(objdump -p "out/$EXE" | grep -o 'GLIBC_[0-9A-Z_.]*' | sort -Vu | tail -1)
+          echo "$newest"
+          [ "$(printf '%s\n' GLIBC_2.34 "$newest" | sort -V | tail -1)" = GLIBC_2.34 ]
+      # The binary contains parts of Blood's library, whose licences ask for these texts.
+      - name: Add the licences of Blood
+        env:
+          BLOOD: ${{ steps.blood.outputs.home }}
+        run: cp "$BLOOD/LICENSE" "$BLOOD/THIRD-PARTY-NOTICES.md" "$BLOOD/UNICODE-LICENSE.txt" out/licenses/blood/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nats-blood-${{ matrix.target }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  conformance:
+    name: Conformance (${{ matrix.os }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x86_64, os: ubuntu-latest, ext: '' }
+          - { target: windows-x86_64, os: windows-latest, ext: .exe }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      EXT: ${{ matrix.ext }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: conformance/go.mod
+          cache-dependency-path: conformance/go.sum
+      - id: server
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/nats-server
+          key: nats-server-${{ env.NATS_SERVER }}-${{ matrix.target }}
+      - name: Build nats-server
+        if: steps.server.outputs.cache-hit != 'true'
+        run: GOBIN="$RUNNER_TEMP/nats-server" go install "github.com/nats-io/nats-server/v2@$NATS_SERVER"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nats-blood-${{ matrix.target }}
+          path: ${{ runner.temp }}/nats-blood
+      # The default run. -js-all, -tls-all and -with-js take too long and depend too much on time for a
+      # shared machine: run them by hand before a release.
+      - run: |
+          chmod +x "$RUNNER_TEMP/nats-blood/nats-blood$EXT"
+          go -C conformance test . -timeout 25m \
+            -go "$RUNNER_TEMP/nats-server/nats-server$EXT" \
+            -blood "$RUNNER_TEMP/nats-blood/nats-blood$EXT"
+
+  crash:
+    name: Crash test (${{ matrix.os }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x86_64, os: ubuntu-latest, ext: '' }
+          - { target: windows-x86_64, os: windows-latest, ext: .exe }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      EXT: ${{ matrix.ext }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: tools/go.mod
+          cache-dependency-path: tools/go.sum
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nats-blood-${{ matrix.target }}
+          path: ${{ runner.temp }}/nats-blood
+      - run: |
+          chmod +x "$RUNNER_TEMP/nats-blood/nats-blood$EXT"
+          go -C tools run ./crash -server "$RUNNER_TEMP/nats-blood/nats-blood$EXT" \
+            -time 1m -seed 20261224 -dir "$RUNNER_TEMP/crash"
+      - name: Keep the store and the log
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crash-${{ matrix.target }}
+          path: ${{ runner.temp }}/crash
+          retention-days: 7

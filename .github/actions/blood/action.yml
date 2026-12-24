@@ -1,0 +1,78 @@
+name: Install Blood
+description: Installs the pinned Blood compiler, after checking the checksum of its archive.
+
+# To change the version: both checksums (SHA256SUMS.txt of the Blood release), then `blood pkg update`,
+# because package.lock ties pkg/tls to the compiler.
+
+outputs:
+  home:
+    description: The folder with the unpacked release
+    value: ${{ steps.install.outputs.home }}
+
+runs:
+  using: composite
+  steps:
+    - id: pin
+      shell: bash
+      run: |
+        version=0.0.22
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64)
+            file=blood-$version-linux-x86_64.tar.gz
+            sum=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b ;;
+          Windows-X64)
+            file=blood-$version-windows-x86_64.zip
+            sum=52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff ;;
+          *) echo "::error::no Blood for $RUNNER_OS-$RUNNER_ARCH"; exit 1 ;;
+        esac
+        {
+          echo "file=$file"
+          echo "sum=$sum"
+          echo "url=https://github.com/anomalyco/blood/releases/download/v$version/$file"
+        } >> "$GITHUB_OUTPUT"
+
+    - id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/blood-archive
+        key: blood-${{ steps.pin.outputs.sum }}
+
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        FILE: ${{ steps.pin.outputs.file }}
+        URL: ${{ steps.pin.outputs.url }}
+      run: |
+        mkdir -p "$RUNNER_TEMP/blood-archive"
+        curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/blood-archive/$FILE" "$URL"
+
+    # The checksum is checked every time, so a damaged cache is found too.
+    - id: install
+      shell: bash
+      env:
+        FILE: ${{ steps.pin.outputs.file }}
+        SUM: ${{ steps.pin.outputs.sum }}
+      run: |
+        cd "$RUNNER_TEMP/blood-archive"
+        echo "$SUM  $FILE" | sha256sum -c -
+        mkdir "$RUNNER_TEMP/blood"
+        if [ "$RUNNER_OS" = Windows ]; then
+          /c/Windows/System32/tar.exe -xf "$FILE" -C "$(cygpath -w "$RUNNER_TEMP/blood")"
+          cygpath -w "$RUNNER_TEMP/blood/bin" >> "$GITHUB_PATH"
+          printf '%s\n' 'BLOOD_CC=C:\Program Files\LLVM\bin\clang.exe' >> "$GITHUB_ENV"
+          "/c/Program Files/LLVM/bin/clang.exe" --version
+        else
+          tar -xzf "$FILE" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          # The folder that holds lld next to clang.
+          llvm=$(dirname "$(readlink -f "$(command -v clang)")")
+          echo "BLOOD_CC=$llvm/clang" >> "$GITHUB_ENV"
+          "$llvm/clang" --version
+          "$llvm/ld.lld" --version
+        fi
+        echo "home=$RUNNER_TEMP/blood" >> "$GITHUB_OUTPUT"
+
+    - shell: bash
+      run: |
+        blood --version
+        blood pkg fetch
