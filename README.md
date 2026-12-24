@@ -16,10 +16,28 @@ Do not rely on it to protect anything of value. Blood is a pre-release, and its 
 cryptography and TLS as unaudited. Without TLS, passwords, tokens and messages cross the network in
 clear text.
 
+## Download
+
+Pre-releases for Linux and Windows (x86-64) are on the
+[releases page](https://github.com/pnocera/nats-blood/releases). Unpack the archive and start
+`nats-blood`; there is nothing to install. Check the file first with
+`sha256sum -c --ignore-missing SHA256SUMS`.
+
+- The processor needs AVX2 (Intel Haswell, AMD Zen, or newer).
+- Linux: glibc 2.34 or newer, as in Ubuntu 22.04, Debian 12 or RHEL 9. Alpine has none.
+- Windows 10 or 11. The file is not signed, so Windows may warn before the first start.
+
+Before publication the source passes its unit tests, and each file the conformance suite and a crash test on
+its own system. `licenses/blood` in the archive holds the notices of the Blood library, which is part of the
+binary. For another system, build it yourself as below.
+
 ## Run
 
+    blood pkg fetch
     blood build nats.main --release -o nats-blood
     ./nats-blood -a 127.0.0.1 -p 4222
+
+Build with Blood 0.0.22: `package.lock` is tied to that version of the compiler.
 
 Without `authorization` in a file, `--user` or `--auth`, anyone who can reach the port can use the
 server. `--help` lists the flags. On Windows, `BLOOD_CC` must name a `clang.exe`.
@@ -95,10 +113,26 @@ object stores work with the usual clients.
 
 - **Name a `store_dir`.** Without one the streams go to the temporary folder, as in nats-server, and
   can be gone after a reboot.
-- **What a confirmation means.** A message is written to its file before the publisher gets its
-  confirmation, so it survives the death of the server process. By default the disk is flushed every
-  2 minutes, as in nats-server: a power loss or a crash of the operating system can lose the last
-  confirmed messages. `sync_interval: always` flushes before each confirmation, at the price of speed.
+- **What a confirmation means.** It depends on `sync_interval`, as in nats-server:
+
+  | | Default (2 minutes) | `sync_interval: always` |
+  |---|---|---|
+  | The server crashes or is killed | nothing confirmed is lost | nothing confirmed is lost |
+  | Power loss, or the operating system crashes | **the latest confirmed messages can be lost** | nothing confirmed is lost, if the disk keeps its word |
+  | Speed | limited by the processor | limited by the disk |
+
+  By default a message is handed to the operating system before its confirmation, and forced to the disk
+  soon after it. What can be lost is the end of a stream, up to about 64 MiB of it and 256 MiB of all
+  streams together, never a hole in the middle; the log reports it. Use `always` for data that you cannot
+  send again: each confirmation then waits for an `fsync`, which all messages that arrive together share. If
+  it fails, none of them is confirmed, and the stream refuses messages until the next start.
+- **What no server can promise.** `fsync` asks the disk to empty its cache, and the disk answers that it did.
+  Some consumer drives and virtual disks answer too early. For data that matters use a drive with power loss
+  protection. One server is also one copy: there is no replication yet. Power losses were simulated for the
+  tests, not tried on real hardware.
+- **Messages without a confirmation.** They are not guaranteed, so publish with `js.Publish`, or check the
+  confirmations of `PublishAsync`. When one is missing, send the message again with the same `Nats-Msg-Id`:
+  the server keeps it once. Delivery is at least once, so a consumer must cope with seeing a message twice.
 - **The files are not those of nats-server.** They are in `nats-blood` below `store_dir`. Neither server
   reads the streams of the other. One server at a time can use a folder; a second one refuses to start.
 - **Permissions.** Clients that consume must be allowed to publish to `$JS.ACK.>`. The subject of an
@@ -148,6 +182,7 @@ replies, then runs both through `nats.go`.
 | `store.blood`, `msgindex.blood` | the messages of a stream, in files or in memory, and their index |
 | `journal.blood` | the file with the state of a consumer |
 | `monitor.blood` | the HTTP pages |
+| `disk.blood` | the thread that makes, syncs and removes files, one job after the other |
 | `net.blood` | sockets and the event loop, one thread |
 | `main.blood` | flags, identity, logs |
 
@@ -176,8 +211,14 @@ replies, then runs both through `nats.go`.
 - Without `max_file_store` there is no limit. The Go server takes three quarters of the free disk space.
 - An unknown call below `$JS.API` is answered with 503 at once. The Go server leaves the client waiting.
 - A pull request with `no_wait` that is held back by `max_ack_pending` waits; the Go server can end it early.
-- One thread does everything, so a long operation holds up all clients: listing 100,000 subjects of a stream
-  can take 0.4 s.
+- One thread serves all clients, so a long operation holds them all up: listing 100,000 subjects of a stream
+  can take 0.4 s. A second thread does most of the waiting for the disk. All clients still wait for a disk
+  that hangs with `sync_interval: always`, or once 256 MiB wait to be forced to it.
+- A pull request, an acknowledgement or an answer about flow control goes ahead of requests to the JetStream
+  API that its client sent earlier, unless one of those concerns the same stream or may concern it. Answers to
+  API requests and publish acknowledgements keep the order in which the client sent them.
+- If the disk refuses to store a new stream or consumer, then refuses to remove its settings file as well, and
+  the server is killed after that, the refused one is there at the next start. The log warns about it.
 - Sequences end at 2^64 - 2, and then publishing is refused. The Go server starts again at 0.
 - As in the Go server, a work-queue consumer whose filter gets a new subject does not receive the older
   messages of that subject, and they are removed at the next start.
@@ -191,7 +232,7 @@ replies, then runs both through `nats.go`.
 - `strict: false` and a negative `sync_interval` are refused.
 - `opt_start_time` of a consumer is shown in UTC, without the offset that the client wrote.
 - `/jsz` lacks `compress_ok` and the counts of raft leaders.
-- Making or deleting a stream or a durable consumer waits for the disk every time, one at a time. The Go
+- Making or deleting a stream or a consumer kept in files waits for the disk every time, one at a time. The Go
   server waits only with `sync_interval: always`.
 - On Windows each wait costs time for every open connection (`WSAPoll`). Prefer Linux for thousands
   of clients.

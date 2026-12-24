@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -90,6 +91,8 @@ func takePort() (int, error) {
 func findPort() int {
 	portsMu.Lock()
 	defer portsMu.Unlock()
+	syscall.ForkLock.RLock() // a process that starts now would hold a copy of the socket for a moment
+	defer syscall.ForkLock.RUnlock()
 	for p := lo; p <= hi; p++ {
 		if inUse[p] {
 			continue

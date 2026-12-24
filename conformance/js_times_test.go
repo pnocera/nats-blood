@@ -14,15 +14,20 @@ import (
 // TestJSTimes checks rules of time that hold on a busy machine too, on each server by itself. Nothing
 // may come before its time, counted from before the request was sent, and everything must come: each
 // delivery once, with the right count. How late it may be is only logged.
+//
+// Each server is measured with the clock that it counts with, so that no tolerance is needed. On Windows
+// that is time.Now for the Go server: it moves on at each tick of the system only, about 1 ms, and by the
+// performance counter that server was up to 0.41 ms early. The Blood server counts with the performance
+// counter, see clock.
 func TestJSTimes(t *testing.T) {
 	t.Parallel()
 	for _, path := range []string{*goPath, *bloodPath} {
 		if path == "" {
 			continue
 		}
-		name := "blood"
+		name, now := "blood", clock
 		if path == *goPath {
-			name = "go"
+			name, now = "go", time.Now
 		}
 		for _, storage := range storages() {
 			// The requests of one connection wait for each other, those of others need not.
@@ -33,7 +38,7 @@ func TestJSTimes(t *testing.T) {
 				}
 				t.Run(name+"/"+storage+"/"+busy, func(t *testing.T) {
 					t.Parallel()
-					times(t, startJS(t, path, ""), storage, own)
+					times(t, startJS(t, path, ""), storage, own, now)
 				})
 			}
 		}
@@ -48,7 +53,7 @@ type arrival struct {
 	head  string
 }
 
-func times(t *testing.T, s interface{ URL() string }, storage string, own bool) {
+func times(t *testing.T, s interface{ URL() string }, storage string, own bool, now func() time.Time) {
 	nc, err := nats.Connect(s.URL())
 	must(t, err)
 	defer nc.Close()
@@ -98,7 +103,7 @@ func times(t *testing.T, s interface{ URL() string }, storage string, own bool) 
 		full := make(chan struct{})
 		in := nats.NewInbox()
 		sub, err := nc.Subscribe(in, func(m *nats.Msg) {
-			a := arrival{at: time.Now(), head: m.Header.Get("Status")}
+			a := arrival{at: now(), head: m.Header.Get("Status")}
 			if meta, err := m.Metadata(); err == nil {
 				a.seq, a.count = meta.Sequence.Stream, meta.NumDelivered
 			}
@@ -115,7 +120,7 @@ func times(t *testing.T, s interface{ URL() string }, storage string, own bool) 
 		must(t, err)
 		defer sub.Unsubscribe()
 		must(t, nc.Flush())
-		begin := time.Now()
+		begin := now()
 		must(t, nc.PublishRequest("$JS.API.CONSUMER.MSG.NEXT."+name+".C", in, []byte(pull)))
 		select {
 		case <-full:
@@ -176,7 +181,7 @@ func times(t *testing.T, s interface{ URL() string }, storage string, own bool) 
 		const delay = 300 * time.Millisecond
 		sent := map[[2]uint64]time.Time{}
 		begin, list := run("N", `"max_deliver":3`, `{"batch":200,"expires":25000000000}`, 3*messages, func(m *nats.Msg, a arrival) {
-			sent[[2]uint64{a.seq, a.count}] = time.Now()
+			sent[[2]uint64{a.seq, a.count}] = now()
 			m.Respond([]byte(`-NAK {"delay":300000000}`))
 		})
 		check(t, list, 3, func(a arrival) time.Time {
@@ -191,7 +196,7 @@ func times(t *testing.T, s interface{ URL() string }, storage string, own bool) 
 		sent := map[uint64]time.Time{}
 		begin, list := run("P", `"ack_wait":500000000,"max_deliver":2`, `{"batch":200,"expires":25000000000}`, 2*messages, func(m *nats.Msg, a arrival) {
 			if a.count == 1 {
-				sent[a.seq] = time.Now()
+				sent[a.seq] = now()
 				m.Respond([]byte("+WPI"))
 			}
 		})

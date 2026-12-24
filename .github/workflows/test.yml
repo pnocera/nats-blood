@@ -45,7 +45,7 @@ jobs:
             GOOS=$os go -C tools vet ./...
           done
       - name: Tables of the bench
-        run: go -C conformance test ./cmd/bench
+        run: go -C conformance test ./cmd/bench ./internal/natsd
 
   units:
     name: Unit tests (${{ matrix.os }})

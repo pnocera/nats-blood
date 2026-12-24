@@ -9,6 +9,7 @@ Checks a NATS server binary from outside and compares it with the Go server.
     go test . -with-js -go PATH -blood PATH # everything else with JetStream switched on
     go test . -run 'TestWire/unsub' -v -go PATH -blood PATH
     go test ./cmd/bench                     # the tables of the bench
+    go test ./internal/natsd                # the search for free ports
     go run ./cmd/bench -server Go=PATH -server Blood=PATH -rounds 5 -time 700ms -markdown
 
 The bench measures the servers one after the other in each round, and prints the median, the extremes
@@ -63,7 +64,8 @@ anywhere else than on loopback is not started: on Windows it opens a firewall di
   they confirmed. Everywhere else too, a server that ends unasked, or not cleanly after a request to stop,
   fails the run: `internal/natsd` keeps a list, printed at the end.
 - `js_times_test.go`: nothing early, nothing missing, nothing twice, on a server kept busy by others,
-  over the same connection or over their own.
+  over the same connection or over their own. Each server is measured with the clock it counts with:
+  by a finer one, the Go server is up to a tick early on Windows.
   `-v` prints how late the latest message was. A delivery scenario that may differ only by lateness
   is played again alone, and fails if it differs again.
 - `js_held_windows_test.go`: a purge while another program holds the files of the stream.
