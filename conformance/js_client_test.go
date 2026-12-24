@@ -340,6 +340,43 @@ func newStreams(t *testing.T, nc *nats.Conn, say func(string, ...any)) {
 	say("deleted %v %v", js.DeleteStream(ctx, "S"), js.DeleteStream(ctx, "S"))
 }
 
+// deliveries checks the messages of one consumer: each comes once, in the order of the stream, and
+// again only after a NAK, with the next count.
+type deliveries struct {
+	begin        time.Time
+	count, again uint64
+	last         uint64            // the last message that came for the first time
+	nak          map[uint64]uint64 // the count of a refused message
+	wrong        []string
+}
+
+func (d *deliveries) add(m *jetstream.MsgMetadata) {
+	if d.count++; d.count == 1 {
+		d.begin = time.Now()
+	}
+	next := d.last + 1
+	ok := m.Sequence.Consumer == d.count
+	if m.NumDelivered == 1 {
+		ok = ok && m.Sequence.Stream == next
+		d.last = max(d.last, m.Sequence.Stream)
+	} else {
+		d.again++
+		ok = ok && d.nak[m.Sequence.Stream] == m.NumDelivered-1
+		delete(d.nak, m.Sequence.Stream)
+	}
+	if !ok && len(d.wrong) < 10 {
+		d.wrong = append(d.wrong, fmt.Sprintf("delivery %d after %v: message %d, consumer sequence %d, count %d, pending %d; the next new message is %d",
+			d.count, time.Since(d.begin).Round(time.Microsecond), m.Sequence.Stream, m.Sequence.Consumer, m.NumDelivered, m.NumPending, next))
+	}
+}
+
+func (d *deliveries) refused(m *jetstream.MsgMetadata) {
+	if d.nak == nil {
+		d.nak = map[uint64]uint64{}
+	}
+	d.nak[m.Sequence.Stream] = m.NumDelivered
+}
+
 func newConsumers(t *testing.T, nc *nats.Conn, say func(string, ...any)) {
 	js, err := jetstream.New(nc)
 	must(t, err)
@@ -363,21 +400,21 @@ func newConsumers(t *testing.T, nc *nats.Conn, say func(string, ...any)) {
 	// Consume in three ways, one after the other, each from where the last one stopped.
 	var mu sync.Mutex
 	seen := map[string]int{}
-	inOrder, last := true, uint64(0)
+	var order deliveries
 	enough := make(chan struct{})
 	cc, err := c.Consume(func(m jetstream.Msg) {
 		mu.Lock()
 		defer mu.Unlock()
 		meta, _ := m.Metadata()
-		inOrder = inOrder && meta.Sequence.Stream == last+1
-		last = meta.Sequence.Stream
+		order.add(meta)
 		if seen[string(m.Data())]++; len(seen) == 700 {
 			close(enough)
 		}
 		if len(seen) <= 700 {
 			m.Ack()
 		} else {
-			m.Nak()
+			m.Nak() // comes again, perhaps before the end of Consume
+			order.refused(meta)
 		}
 	}, jetstream.PullMaxMessages(100))
 	must(t, err)
@@ -390,7 +427,11 @@ func newConsumers(t *testing.T, nc *nats.Conn, say func(string, ...any)) {
 	<-cc.Closed()
 	must(t, nc.Flush())
 	mu.Lock()
-	say("consumed at least 700: %v, in order %v", len(seen) >= 700, inOrder)
+	say("consumed at least 700: %v, in order %v", len(seen) >= 700, order.wrong == nil)
+	t.Logf("%d deliveries, %d of them again after a NAK", order.count, order.again)
+	for _, w := range order.wrong {
+		t.Log(w)
+	}
 	mu.Unlock()
 	info, err := c.Info(ctx)
 	must(t, err)
@@ -841,4 +882,34 @@ func largeObjects(t *testing.T, nc *nats.Conn, say func(string, ...any)) {
 	st, err := o.Status(ctx)
 	must(t, err)
 	say("%d bytes", st.Size())
+}
+
+func TestDeliveries(t *testing.T) {
+	t.Parallel()
+	type one struct{ stream, consumer, count uint64 }
+	for _, c := range []struct {
+		name  string
+		came  []one // the third one is refused
+		wrong int
+	}{
+		{"in order", []one{{1, 1, 1}, {2, 2, 1}, {3, 3, 1}, {4, 4, 1}}, 0},
+		{"again after a NAK", []one{{1, 1, 1}, {2, 2, 1}, {3, 3, 1}, {4, 4, 1}, {3, 5, 2}, {5, 6, 1}}, 0},
+		{"again twice after one NAK", []one{{1, 1, 1}, {2, 2, 1}, {3, 3, 1}, {3, 4, 2}, {3, 5, 3}}, 1},
+		{"again without a NAK", []one{{1, 1, 1}, {2, 2, 1}, {3, 3, 1}, {1, 4, 2}}, 1},
+		{"twice as new", []one{{1, 1, 1}, {2, 2, 1}, {3, 3, 1}, {3, 4, 1}}, 1},
+		{"swapped", []one{{1, 1, 1}, {3, 2, 1}, {2, 3, 1}, {4, 4, 1}}, 2},
+		{"one lost on the way", []one{{1, 1, 1}, {2, 3, 1}, {3, 4, 1}}, 2},
+		{"one left out", []one{{1, 1, 1}, {3, 2, 1}, {4, 3, 1}}, 1},
+	} {
+		var d deliveries
+		for i, o := range c.came {
+			m := &jetstream.MsgMetadata{Sequence: jetstream.SequencePair{Stream: o.stream, Consumer: o.consumer}, NumDelivered: o.count}
+			if d.add(m); i == 2 {
+				d.refused(m)
+			}
+		}
+		if len(d.wrong) != c.wrong {
+			t.Errorf("%s: %d wrong instead of %d: %q", c.name, len(d.wrong), c.wrong, d.wrong)
+		}
+	}
 }

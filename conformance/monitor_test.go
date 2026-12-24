@@ -106,6 +106,7 @@ func (s *site) object(t *testing.T, path string) map[string]any {
 func (s *site) load(t *testing.T) {
 	t.Helper()
 	open := func(fields func(nonce string) string, lines string) *raw {
+		time.Sleep(50 * time.Millisecond) // no two clients of one age: the clock of Windows has coarse ticks
 		c := dialRaw(t, s.Server)
 		_, info := parseInfo(t, c.line(t))
 		nonce, _ := info["nonce"].(string)
